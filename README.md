@@ -1,6 +1,6 @@
 # Assay
 
-**Assay — falsification-first mechanistic interpretability and neuron-level auditing for open-weight LLMs.**
+**Assay: Falsification-first mechanistic interpretability and neuron-level auditing for open-weight LLMs.**
 
 Assay tests claims about individual MLP neurons in open-weight language models. A claim like "neuron `L16 N570`
 steers the model toward X" becomes a measurement. Each measurement is ranked against matched controls: random neurons
