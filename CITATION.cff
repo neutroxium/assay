@@ -1,0 +1,31 @@
+cff-version: 1.2.0
+message: "If you use Assay in your research, please cite it using these metadata."
+title: "Assay: falsification-first mechanistic interpretability and neuron-level auditing for open-weight LLMs"
+type: software
+authors:
+  - name: "neutrox"
+repository-code: "https://github.com/neutroxium/assay"
+version: 0.4.0
+date-released: "2026-11-26"
+license: Apache-2.0
+abstract: >-
+  Assay is an open-source, CPU-first Python package and command-line tool for
+  testing claims about individual MLP neurons in open-weight language models.
+  It provides six instruments: a four-axis recipe audit (natural activation
+  range, random same-layer neurons, Haar-rotated write-norm-matched mixtures,
+  and a prompt-versus-generation split); ablation against an exchangeable
+  own-top-K null; dose-response curves and two-neuron dose landscapes with
+  leave-one-out max-statistic p-values; weight-space coupling, double-gated
+  pair synergy and contrastive-vector decomposition; a SwiGLU gate/up
+  oscilloscope with an unembedding-energy meter; and a check that hooked
+  edits equal the same edits compiled into weights, with SHA-256 restoration.
+  Doses are calibrated in median residual-norm units, every p-value uses one
+  conservative empirical estimator, and batched controls match the plain
+  hooked forward pass to float64 rounding.
+keywords:
+  - mechanistic interpretability
+  - neurons
+  - falsification
+  - large language models
+  - null calibration
+  - reproducibility

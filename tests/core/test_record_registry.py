@@ -1,0 +1,129 @@
+import pytest
+import torch
+
+from assay.core.hooks import NeuronRef, record
+from assay.core.registry import detect_family, get_adapter
+from assay.core.testing import TINY_FAMILIES, ByteTokenizer
+
+TEXTS = ["Hello there, world.", "a", "Neurons all the way down!"]
+
+
+@pytest.mark.parametrize("family", TINY_FAMILIES)
+def test_registry_detection_and_shapes(make_tiny, family):
+    h = make_tiny(family)
+    expect = {"gpt_neox": "gpt_neox"}.get(family, family)
+    assert h.family == expect == detect_family(h.model)
+    assert get_adapter(h.model).family == expect
+    assert h.n_layers == 2 and h.d_model == 64 and h.d_mlp == 128
+    g, u = h.w_in(0)
+    assert u.shape == (128, 64) and h.w_out(1).shape == (64, 128)
+    assert (g is None) == (family in ("gpt2", "gpt_neox"))
+    if g is not None:
+        assert g.shape == (128, 64)
+    assert h.unembed(torch.zeros(3, 64)).shape == (3, h.vocab_size)
+
+
+@pytest.mark.parametrize("family", TINY_FAMILIES)
+def test_hook_point_is_down_proj_input(make_tiny, family):
+    """Recorded activation == act(x W_gate^T) * (x W_up^T) (or act(x W_up^T + b) for non-gated)."""
+    h = make_tiny(family)
+    mlp_in = {}
+    hd = h.adapter.mlp(1).register_forward_pre_hook(lambda m, a: mlp_in.__setitem__("x", a[0].detach()))
+    try:
+        acts = record(h, TEXTS, layers=[1])
+    finally:
+        hd.remove()
+    x = mlp_in["x"]
+    g, u = h.w_in(1)
+    act = h.adapter.act_fn(1)
+    up = x @ u.T
+    b_up = getattr(h.adapter.up_proj(1), "bias", None)
+    if b_up is not None:
+        up = up + b_up
+    want = act(x @ g.T) * up if g is not None else act(up)
+    m = acts["mask"]
+    torch.testing.assert_close(acts[1][m], want[m].float(), atol=1e-6, rtol=1e-6)
+    # residual write of neuron n is a[n] * W_down[:, n] (+ bias)
+    out = want @ h.w_out(1).T
+    b = h.adapter.b_down(1)
+    if b is not None:
+        out = out + b
+    torch.testing.assert_close(out, h.adapter.down_proj(1)(want), atol=1e-10, rtol=1e-10)
+
+
+def test_tied_embeddings(make_tiny):
+    for fam in ("qwen3", "qwen3_5", "gemma2", "gpt2"):
+        assert make_tiny(fam).adapter.tied, fam
+    assert not make_tiny("llama").adapter.tied
+
+
+@pytest.mark.parametrize("family", ["qwen3", "qwen3_5", "llama", "gpt2"])
+def test_record_shapes_and_masking(make_tiny, family):
+    h = make_tiny(family)
+    acts = record(h, TEXTS, layers=[0, 1], resid=True, return_logits=True)
+    m = acts["mask"]
+    B, T = m.shape
+    assert B == 3 and acts[0].shape == (B, T, h.d_mlp) and acts[0].dtype == torch.float32
+    assert acts["resid"][1].shape == (B, T, h.d_model)
+    assert acts["logits"].shape == (B, T, h.vocab_size)
+    assert torch.all(acts[1][~m] == 0)
+    lens = [len(h.tokenizer.encode(t)) for t in TEXTS]
+    assert m.sum(1).tolist() == lens
+    for i, t in enumerate(TEXTS):
+        single = record(h, [t], layers=[1])
+        torch.testing.assert_close(acts[1][i, : lens[i]], single[1][0], atol=1e-5, rtol=1e-5)
+    # positions
+    last = record(h, TEXTS, layers=[1], positions="last")
+    assert last[1].shape == (B, h.d_mlp)
+    for i in range(B):
+        torch.testing.assert_close(last[1][i], acts[1][i, lens[i] - 1])
+    sel = record(h, TEXTS, layers=[1], positions=[0, -1, 5])
+    assert sel[1].shape == (B, 3, h.d_mlp)
+    torch.testing.assert_close(sel[1][:, 0], acts[1][:, 0])
+    assert torch.all(sel[1][1, 2] == 0)  # "a" has only 2 tokens -> out of range -> zeros
+    # batch_size chunking gives identical results
+    chunked = record(h, TEXTS, layers=[1], batch_size=1)
+    torch.testing.assert_close(chunked[1], acts[1], atol=1e-5, rtol=1e-5)
+
+
+def test_record_left_padding(make_tiny):
+    h = make_tiny("qwen3")
+    right = record(h, TEXTS, layers=[1], positions="last")
+    h.tokenizer.padding_side = "left"
+    left = record(h, TEXTS, layers=[1], positions="last")
+    torch.testing.assert_close(left[1], right[1], atol=1e-5, rtol=1e-5)
+
+
+def test_neuronref_parse():
+    r = NeuronRef.parse("L10 N7757 +1.3")
+    assert (r.layer, r.neuron, r.pole, r.value) == (10, 7757, "+", 1.3)
+    assert str(r) == "L10 N7757 +1.3"
+    r = NeuronRef.parse("L3 N5 -")
+    assert (r.pole, r.value, r.sign) == ("-", None, -1) and str(r) == "L3 N5 -"
+    r = NeuronRef.parse("L3 N5 -2")
+    assert r.value == -2.0 and r.pole == "-"
+    r = NeuronRef.parse("L0 N1")
+    assert r.pole == "+" and r.value is None and str(r) == "L0 N1 +"
+    r = NeuronRef.parse("Qwen/Qwen3-0.6B L10 N7757 +", model=None)
+    assert r.model == "Qwen/Qwen3-0.6B"
+    assert NeuronRef.parse("L1/N2+0.5").value == 0.5
+    assert NeuronRef("m", 10, 7757, "+").key == (10, 7757, "+")
+    assert str(NeuronRef("m", 10, 7757, "-")) == "L10 N7757 -"
+    iv = NeuronRef.parse("L1 N2 -0.5").intervention()
+    assert (iv.layer, iv.neurons, iv.mode, iv.value) == (1, [2], "add", -0.5)
+    for bad in ["N5 L3", "L3", "layer 3 neuron 5", "L3 N5 *2"]:
+        with pytest.raises(ValueError):
+            NeuronRef.parse(bad)
+    with pytest.raises(ValueError):
+        NeuronRef(None, 1, 2, "x")
+
+
+def test_byte_tokenizer_roundtrip():
+    tok = ByteTokenizer()
+    s = "héllo 世界"
+    ids = tok.encode(s)
+    assert ids[0] == tok.bos_token_id
+    assert tok.decode(ids, skip_special_tokens=True) == s
+    enc = tok(["ab", "abcd"], return_tensors="pt", padding=True)
+    assert enc["input_ids"].shape == (2, 5) and enc["attention_mask"].sum().item() == 8
+    assert tok.convert_ids_to_tokens(ord("a") + 4) == "a"

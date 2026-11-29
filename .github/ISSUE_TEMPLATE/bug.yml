@@ -1,0 +1,62 @@
+name: Bug report
+description: Something in Assay is broken or behaves unexpectedly.
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please do not include API keys, tokens or private data.
+        Do not post security problems here; SECURITY.md says how to ask for a private channel.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Minimal commands or code. If possible, reproduce with `assay.core.testing.tiny_model` or `--tiny`.
+      render: python
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error output (set ASSAY_DEBUG=1 for a traceback)
+      render: shell
+  - type: input
+    id: version
+    attributes:
+      label: Assay version or commit
+      placeholder: "0.4.0 or git commit hash"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model
+      placeholder: "Qwen/Qwen3-0.6B"
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options: [Windows, Linux, macOS, Other]
+    validations:
+      required: true
+  - type: dropdown
+    id: device
+    attributes:
+      label: Device
+      options: [CPU, CUDA GPU, Apple MPS, Other]
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      description: Output of `python -c "import sys, torch, transformers; print(sys.version, torch.__version__, transformers.__version__)"` and your RAM.
+      render: shell

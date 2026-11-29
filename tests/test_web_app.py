@@ -1,0 +1,676 @@
+"""The local workbench (`assay serve`): binding, request defences, jobs, and the static page. Offline, tiny models."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import re
+import shutil
+import subprocess
+import threading
+import time
+from html.parser import HTMLParser
+from pathlib import Path
+
+import pytest
+import torch
+
+from assay import cli
+from assay.web import runner as runner_mod
+from assay.web import server as server_mod
+from assay.web.runner import JobRunner, build_namespace
+from assay.web.server import CSP, MAX_INSPECT_BODY, MAX_RUN_BODY, create_server, load_preload
+
+STATIC = Path(server_mod.__file__).parent / "static"
+TERMINAL = {"done", "error", "cancelled"}
+
+
+# ---------------------------------------------------------------- helpers
+def _start(**kwargs):
+    server = create_server(port=0, **kwargs)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    return server, thread
+
+
+def _stop(server, thread):
+    server.shutdown()
+    server.close()
+    thread.join(10)
+
+
+@pytest.fixture
+def server():
+    s, t = _start()
+    yield s
+    _stop(s, t)
+
+
+@pytest.fixture(scope="module")
+def shared():
+    """One server for the end-to-end jobs, so tiny models are loaded once per kind."""
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("ASSAY_RAM_GB", "32")
+        s, t = _start()
+        yield s
+        _stop(s, t)
+
+
+def request(server, method, path, body=None, headers=None, *, hosts=None, token=None):
+    """One raw HTTP exchange: the path is sent exactly as given and every header is under the test's control."""
+    conn = http.client.HTTPConnection("127.0.0.1", server.port, timeout=60)
+    try:
+        conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        for host in [f"127.0.0.1:{server.port}"] if hosts is None else hosts:
+            conn.putheader("Host", host)
+        headers = dict(headers or {})
+        if token is not None:
+            headers["X-Assay-Token"] = token
+        if body is not None:
+            headers.setdefault("Content-Type", "application/json")
+            headers.setdefault("Content-Length", str(len(body)))
+        for name, value in headers.items():
+            conn.putheader(name, value)
+        conn.endheaders()
+        if body is not None:
+            conn.send(body)
+        resp = conn.getresponse()
+        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, resp.read()
+    finally:
+        conn.close()
+
+
+def strict(blob):
+    return json.loads(blob, parse_constant=lambda c: pytest.fail(f"non-RFC 8259 constant {c!r} over HTTP"))
+
+
+def get(server, path, **kw):
+    status, _, body = request(server, "GET", path, **kw)
+    return status, strict(body)
+
+
+def post(server, path, payload, **kw):
+    body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
+    kw.setdefault("token", server.token)
+    status, _, raw = request(server, "POST", path, body, **kw)
+    assert b"Traceback" not in raw and b'File "' not in raw
+    return status, strict(raw)
+
+
+def run(server, verb, params):
+    return post(server, "/api/run", {"verb": verb, "params": params})
+
+
+def wait(server, job_id, timeout=180.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        status, payload = get(server, f"/api/jobs/{job_id}")
+        assert status == 200
+        if payload["job"]["status"] in TERMINAL:
+            return payload["job"]
+        time.sleep(0.05)
+    pytest.fail("the job did not finish")
+
+
+def finished(server, verb, params):
+    status, payload = run(server, verb, params)
+    assert status == 202, payload
+    return wait(server, payload["job"]["id"])
+
+
+# ---------------------------------------------------------------- binding and CLI
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.20", "example.com", "127.0.0.2", ""])
+def test_non_loopback_hosts_are_refused(host, capsys):
+    with pytest.raises(ValueError, match="local only"):
+        create_server(host, 0)
+    assert cli.main(["serve", "--host", host, "--port", "0", "--no-browser"]) == 2
+    err = capsys.readouterr().err
+    assert "local only" in err and "Traceback" not in err
+
+
+def test_localhost_binds_the_ipv4_loopback_address():
+    s = create_server("localhost", 0)
+    try:
+        assert s.server_address[0] == "127.0.0.1" and s.url == f"http://127.0.0.1:{s.port}/"
+    finally:
+        s.close()
+
+
+@pytest.mark.parametrize("command", ["serve", "ui"])
+def test_cli_passes_its_flags_to_the_server(command, monkeypatch, tmp_path):
+    seen = {}
+
+    def fake(host, port, **kwargs):
+        seen.update(host=host, port=port, **kwargs)
+        return 0
+
+    monkeypatch.setattr(server_mod, "serve", fake)
+    assert cli.main([command]) == 0
+    assert seen == {"host": "127.0.0.1", "port": 7860, "preload": [], "open_browser": True,
+                    "trust_remote_code": False, "allow_pickle": False}
+    saved = tmp_path / "run.json"
+    saved.write_text('{"a": NaN}', encoding="utf-8")
+    assert cli.main([command, "--port", "0", "--no-browser", "--preload", str(saved), "--trust-remote-code",
+                     "--allow-pickle"]) == 0
+    assert seen["preload"] == [("run.json", {"a": "nan"})]
+    assert not seen["open_browser"] and seen["trust_remote_code"] and seen["allow_pickle"]
+
+
+@pytest.mark.parametrize("content", [None, "not json", "3", "\x00\x01"])
+def test_cli_bad_preload_exits_2(content, tmp_path, capsys):
+    path = tmp_path / "bad.json"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    assert cli.main(["serve", "--port", "0", "--no-browser", "--preload", str(path)]) == 2
+    err = capsys.readouterr().err
+    assert "--preload" in err and "Traceback" not in err
+
+
+def test_preload_size_limit(tmp_path, monkeypatch):
+    path = tmp_path / "big.json"
+    path.write_text('{"x": "' + "y" * 100 + '"}', encoding="utf-8")
+    monkeypatch.setattr(server_mod, "MAX_PRELOAD_BYTES", 50)
+    with pytest.raises(ValueError, match="limit"):
+        load_preload(path)
+
+
+def test_preloaded_runs_are_listed_and_served(tmp_path):
+    path = tmp_path / "study.json"
+    path.write_text('{"study": "x", "value": Infinity}', encoding="utf-8")
+    s, t = _start(preload=[load_preload(path)])
+    try:
+        _, session = get(s, "/api/session")
+        (entry,) = session["preloaded_runs"]
+        assert entry["name"] == "study.json"
+        _, payload = get(s, f"/api/jobs/{entry['id']}")
+        assert payload["job"]["imported"] and payload["job"]["result"] == {"study": "x", "value": "inf"}
+    finally:
+        _stop(s, t)
+
+
+# ---------------------------------------------------------------- headers, Host, Origin, token
+def _assert_security_headers(headers):
+    assert headers["content-security-policy"] == CSP == (
+        "default-src 'self'; base-uri 'self'; form-action 'none'; frame-ancestors 'none'; "
+        "img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self';")
+    assert headers["x-content-type-options"] == "nosniff"
+    assert headers["x-frame-options"] == "DENY"
+    assert headers["referrer-policy"] == "no-referrer"
+    assert not any(name.startswith("access-control-") for name in headers)
+
+
+def test_security_headers_on_every_response(server):
+    for method, path in [("GET", "/"), ("GET", "/api/session"), ("GET", "/static/app.js"), ("GET", "/nope"),
+                         ("GET", "/api/nope"), ("POST", "/api/run"), ("PUT", "/api/run"), ("OPTIONS", "/api/run")]:
+        status, headers, _ = request(server, method, path)
+        _assert_security_headers(headers)
+        assert headers["cache-control"] == ("no-store" if path.startswith("/api/") else "no-cache"), (path, status)
+        assert headers["server"] == "assay"
+
+
+def test_static_page_and_session(server):
+    status, headers, body = request(server, "GET", "/")
+    assert status == 200 and headers["content-type"] == "text/html; charset=utf-8" and b"Assay" in body
+    for name, kind in [("app.js", "text/javascript"), ("charts.js", "text/javascript"), ("app.css", "text/css")]:
+        status, headers, body = request(server, "GET", f"/static/{name}")
+        assert status == 200 and headers["content-type"].startswith(kind) and body == (STATIC / name).read_bytes()
+    status, session = get(server, "/api/session")
+    assert status == 200 and session["token"] == server.token and len(server.token) >= 43
+    assert session["allow_remote_code"] is False and session["allow_pickle"] is False
+    assert "qwen3" in session["families"] and session["default_model"] == cli.DEFAULT_MODEL
+
+
+def test_each_server_gets_its_own_token(server):
+    other = create_server(port=0)
+    try:
+        assert other.token != server.token
+    finally:
+        other.close()
+
+
+@pytest.mark.parametrize("hosts", [["evil.example"], ["evil.example:{port}"], ["127.0.0.1"], ["127.0.0.1:1"],
+                                   ["127.0.0.1.evil.example:{port}"], [], ["127.0.0.1:{port}", "evil.example"]])
+def test_bad_host_header_is_403(server, hosts):
+    hosts = [h.format(port=server.port) for h in hosts]
+    for method, path in [("GET", "/"), ("GET", "/api/session"), ("GET", "/static/app.js"), ("POST", "/api/run")]:
+        status, headers, body = request(server, method, path, hosts=hosts, token=server.token)
+        assert status == 403, (method, path)
+        assert server.token.encode() not in body
+        _assert_security_headers(headers)
+
+
+@pytest.mark.parametrize("name", ["127.0.0.1", "localhost", "LOCALHOST", "[::1]"])
+def test_loopback_host_names_are_accepted(server, name):
+    assert get(server, "/api/session", hosts=[f"{name}:{server.port}"])[0] == 200
+
+
+@pytest.mark.parametrize("headers", [{"Origin": "http://evil.example"}, {"Origin": "null"},
+                                     {"Origin": "http://127.0.0.1:1"}, {"Sec-Fetch-Site": "cross-site"},
+                                     {"Sec-Fetch-Site": "same-site"}])
+def test_cross_origin_requests_are_403(server, headers):
+    status, _, body = request(server, "GET", "/api/session", headers=headers)
+    assert status == 403 and server.token.encode() not in body
+    status, _ = post(server, "/api/run", {"verb": "oscilloscope", "params": {"tiny": True, "ref": "L1 N5 +"}},
+                     headers=headers)
+    assert status == 403 and not server.runner.jobs()
+
+
+def test_own_origin_is_accepted(server):
+    own = {"Origin": f"http://127.0.0.1:{server.port}", "Sec-Fetch-Site": "same-origin"}
+    assert get(server, "/api/session", headers=own)[0] == 200
+    status, _ = post(server, "/api/inspect-json", {"a": 1}, headers=own)
+    assert status == 200
+
+
+@pytest.mark.parametrize("token", [None, "", "wrong", "é"])
+def test_post_without_the_token_is_403(server, token):
+    payload = {"verb": "oscilloscope", "params": {"tiny": True, "ref": "L1 N5 +"}}
+    for path in ["/api/run", "/api/inspect-json", "/api/jobs/0123456789abcdef/cancel", "/api/anything"]:
+        status, body = post(server, path, payload, token=token)
+        assert status == 403 and "Token" in body["error"]
+    assert not server.runner.jobs()
+
+
+def test_token_prefix_is_not_enough(server):
+    assert post(server, "/api/inspect-json", {}, token=server.token[:-1])[0] == 403
+
+
+# ---------------------------------------------------------------- bodies, paths, sources
+@pytest.mark.parametrize("path,limit", [("/api/run", MAX_RUN_BODY), ("/api/inspect-json", MAX_INSPECT_BODY),
+                                        ("/api/jobs/0123456789abcdef/cancel", 1024)])
+def test_oversized_bodies_are_413(server, path, limit):
+    status, body = post(server, path, b"x" * (limit + 1))
+    assert status == 413 and "limit" in body["error"]
+
+
+def test_malformed_requests_are_400(server):
+    assert post(server, "/api/run", b"{not json")[0] == 400
+    assert post(server, "/api/run", b'{"verb": "steer", "params": {"tiny": true, "ref": "L1 N5", "dose": NaN}}')[0] == 400
+    assert post(server, "/api/run", b"[1]")[0] == 400
+    assert post(server, "/api/run", {"verb": "steer", "params": {}, "extra": 1})[0] == 400
+    assert post(server, "/api/run", b"[" * 100_000 + b"]" * 100_000)[0] == 400
+    assert post(server, "/api/run", {"verb": "audit"}, headers={"Content-Type": "text/plain"})[0] == 400
+    status, _, _ = request(server, "POST", "/api/run", headers={"X-Assay-Token": server.token})
+    assert status == 400  # no Content-Length
+    status, _, _ = request(server, "POST", "/api/run",
+                           headers={"X-Assay-Token": server.token, "Content-Length": "-1"})
+    assert status == 400
+    assert not server.runner.jobs()
+
+
+def test_inspect_json_returns_strict_json(server):
+    status, payload = post(server, "/api/inspect-json", b'{"a": NaN, "b": [-Infinity, 1.5]}')
+    assert status == 200 and payload["data"] == {"a": "nan", "b": ["-inf", 1.5]}
+    assert post(server, "/api/inspect-json", b"7")[0] == 400
+    assert not server.runner.jobs()
+
+
+@pytest.mark.parametrize("path", [
+    "/static/../server.py", "/static/..%2fserver.py", "/static/%2e%2e/server.py", "/static/..%5cserver.py",
+    "/static/%252e%252e/server.py", "/static//etc/passwd", "/static/C:/Windows/win.ini", "/static/%00",
+    "/static/app.js%00.png", "/static/", "/static/.", "/../pyproject.toml", "/server.py", "/static/server.py",
+    "/static/app.js::$DATA", "/static/app.js/..", "/api/../server.py"])
+def test_static_path_traversal_is_refused(server, path):
+    status, _, body = request(server, "GET", path)
+    assert status in (403, 404), path
+    assert b"def " not in body and b"[project]" not in body
+
+
+def test_get_on_post_endpoints_is_404(server):
+    for path in ["/api/run", "/api/inspect-json", "/api/jobs/0123456789abcdef"]:
+        assert get(server, path)[0] == 404
+
+
+@pytest.mark.parametrize("verb,params,match", [
+    ("bogus", {}, "unknown verb"),
+    ("audit", {}, "needs recipe"),
+    ("audit", {"tiny": True, "recipe": "nonsense"}, "recipe|parse|term"),
+    ("audit", {"tiny": True, "recipe": "C:/secrets/recipe.json"}, "file paths are not read"),
+    ("audit", {"tiny": True, "recipe": "../../recipe.json"}, "file paths are not read"),
+    ("audit", {"tiny": True, "recipe": "L1 N5 +1", "out": "x.json"}, "unknown parameter"),
+    ("audit", {"tiny": True, "recipe": "L1 N5 +1", "device": "cuda"}, "unknown parameter"),
+    ("audit", {"tiny": True, "recipe": "L1 N5 +1", "trust_remote_code": True}, "unknown parameter"),
+    ("audit", {"tiny": True, "recipe": "L1 N5 +1", "allow_pickle": True}, "unknown parameter"),
+    ("audit", {"tiny": True, "recipe": "L1 N5 +1", "n_controls": "many"}, "n_controls"),
+    ("audit", {"tiny": True, "recipe": "L1 N5 +1", "n_controls": -3}, "n_controls"),
+    ("audit", {"tiny": "yes", "recipe": "L1 N5 +1"}, "true or false"),
+    ("oscilloscope", {"tiny": True, "ref": "not a neuron"}, "cannot parse"),
+    ("verify", {"tiny": True, "ref": "L1 N5", "mode": "delete"}, "mode"),
+    ("phase_curve", {"tiny": True, "recipe": "L1 N5 +1", "fluency_wall": 0.5}, "fluency_wall"),
+    ("decompose", {"tiny": True, "layer": 1}, "exactly one"),
+    ("transplant", {"tiny": True, "target_model": "Qwen/Qwen3-0.6B"}, "synthetic target"),
+    ("transplant", {"base_model": "Qwen/Qwen3-0.6B-Base"}, "exactly one"),
+    ("transplant", {"tiny": True, "k_fracs": "0,2"}, "k_fracs"),
+])
+def test_invalid_arguments_are_400_without_traceback(server, verb, params, match):
+    status, payload = run(server, verb, params)
+    assert status == 400, payload
+    assert payload["ok"] is False and re.search(match, payload["error"]), payload["error"]
+    assert not server.runner.jobs()
+
+
+HOSTILE_SOURCES = ["https://evil.example/owner/model", "file:///etc/passwd", "ftp://host/model",
+                   "https://huggingface.co.evil.example/a/b", "http://169.254.169.254/latest/meta-data",
+                   "https://user:pw@huggingface.co/a/b"]
+
+
+@pytest.mark.parametrize("source", HOSTILE_SOURCES)
+def test_hostile_model_urls_are_400(server, source):
+    for verb, params in [("oscilloscope", {"model": source, "ref": "L1 N5 +"}),
+                         ("transplant", {"base_model": "Qwen/Qwen3-0.6B-Base", "target_model": source}),
+                         ("transplant", {"base_model": source, "target_model": "Qwen/Qwen3-0.6B"}),
+                         ("transplant", {"base_model": "Qwen/Qwen3-0.6B-Base", "adapter": source})]:
+        status, payload = run(server, verb, params)
+        assert status == 400, (verb, payload)
+    assert not server.runner.jobs()
+
+
+def test_pickled_checkpoints_and_adapters_are_400(server, tmp_path):
+    model = tmp_path / "model"
+    model.mkdir()
+    (model / "config.json").write_text('{"model_type": "qwen3"}', encoding="utf-8")
+    (model / "pytorch_model.bin").write_bytes(b"\x80\x04.")
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    (adapter / "adapter_config.json").write_text("{}", encoding="utf-8")
+    (adapter / "adapter_model.bin").write_bytes(b"\x80\x04.")
+    assert run(server, "oscilloscope", {"model": str(model), "ref": "L1 N5 +"})[0] == 400
+    assert run(server, "transplant", {"base_model": "Qwen/Qwen3-0.6B-Base", "adapter": str(adapter)})[0] == 400
+    assert not server.runner.jobs()
+
+
+def test_a_recipe_never_reads_a_file(tmp_path, monkeypatch):
+    """A recipe file in the working directory is not read, whatever the request calls it."""
+    monkeypatch.chdir(tmp_path)
+    for name in ("recipe.json", "recipe.txt"):
+        (tmp_path / name).write_text('{"recipe": "L1 N5 +1"}', encoding="utf-8")
+        for text in (name, str(tmp_path / name)):
+            with pytest.raises(cli.CLIError, match="recipe:"):
+                build_namespace("audit", {"tiny": True, "recipe": text})
+    spec = build_namespace("audit", {"tiny": True, "recipe": '{"recipe": "L1 N5 +1"}'}).recipe
+    assert [(t.layer, t.neuron) for t in spec.terms] == [(1, 5)]
+
+
+def test_requests_cannot_raise_security_settings():
+    ns = build_namespace("audit", {"tiny": True, "recipe": "L1 N5 +1"})
+    assert (ns.trust_remote_code, ns.allow_pickle, ns.device, ns.out, ns.json) == (False, False, "cpu", None, True)
+    ns = build_namespace("audit", {"tiny": True, "recipe": "L1 N5 +1"}, trust_remote_code=True, allow_pickle=True)
+    assert ns.trust_remote_code and ns.allow_pickle
+
+
+# ---------------------------------------------------------------- end-to-end jobs
+JOBS = {
+    "transplant": ({"tiny": True, "n_controls": 4}, {"components", "weight_diff", "integrity"}),
+    "audit": ({"tiny": True, "recipe": "L1 N5 +1.0", "n_controls": 4, "n_mixtures": 4, "gen_tokens": 4},
+              {"dose_audit", "random_neuron_controls", "rotated_mixture_controls"}),
+    "oscilloscope": ({"tiny": True, "ref": "L1 N5 +", "max_tokens": 24}, {"tokens", "activation"}),
+    "steer": ({"tiny": True, "ref": "L1 N5 +1.3", "max_new_tokens": 4, "top_k": 4}, {"rows", "dose", "ref"}),
+    "phase_curve": ({"tiny": True, "recipe": "L1 N5 +1.0", "n_mixtures": 4, "scales": [-1, 0, 1]},
+                    {"points", "p_sweep"}),
+    "phase_landscape": ({"tiny": True, "neuron_a": "L0 N5 +1", "neuron_b": "L1 N7 -1", "n_controls": 4,
+                         "doses_a": "-1,0,1", "doses_b": "-1,0,1"}, {"cells", "p_grid"}),
+    "verify": ({"tiny": True, "ref": "L1 N5,9", "value": -0.5, "n_controls": 4}, {"equality", "controls"}),
+    "ablate": ({"tiny": True, "ref": "L1 N5 +", "n_controls": 4}, {"control_deltas", "p"}),
+    "interactions_coupled": ({"tiny": True, "src_layer": 0, "k": 4}, {"pairs", "src_layer"}),
+    "interactions_synergy": ({"tiny": True, "neuron_a": "L0 N5 +1", "neuron_b": "L1 N7 -1", "n_controls": 4},
+                             {"kl_interaction", "control_kl_interactions"}),
+    "decompose": ({"tiny": True, "layer": 1, "preset": "injection", "k": 4, "n_rotations": 2, "n_random": 2,
+                   "gen_tokens": 2}, {"conditions", "top_neurons"}),
+}
+
+
+def test_every_api_verb_has_an_end_to_end_job():
+    assert set(JOBS) == set(runner_mod.VERBS)
+
+
+@pytest.mark.parametrize("verb", list(JOBS))
+def test_job_runs_end_to_end(shared, verb):
+    params, keys = JOBS[verb]
+    job = finished(shared, verb, params)
+    assert job["status"] == "done" and job["exit_code"] == 0, job["error"]
+    assert keys <= set(job["result"])
+    assert job["name"].startswith(verb.replace("_", " ")) and job["name"].endswith("tiny")
+    assert job["forwards"] > 0 or verb == "interactions_coupled"
+    json.dumps(job["result"], allow_nan=False)
+    if verb == "transplant":
+        integrity = job["result"]["integrity"]
+        assert integrity["base_restored_bit_for_bit"] and integrity["target_restored_bit_for_bit"]
+        assert integrity["base_sha256_before"] == integrity["base_sha256_after"]
+    if verb == "verify":
+        assert job["result"]["equality"]["restored"] and job["result"]["equality"]["equal"]
+
+
+def test_job_result_matches_the_command_line(shared, capsys):
+    job = finished(shared, "oscilloscope", {"tiny": True, "ref": "L1 N5 +", "max_tokens": 24})
+    assert cli.main(["oscilloscope", "L1 N5 +", "--tiny", "--max-tokens", "24", "--json"]) == 0
+    assert strict(capsys.readouterr().out) == job["result"]
+
+
+def test_decompose_accepts_inline_prompts(shared):
+    job = finished(shared, "decompose", {"tiny": True, "layer": 1, "k": 4, "n_rotations": 2, "n_random": 2,
+                                         "gen_tokens": 2, "pos_texts": ["red red", "blood"],
+                                         "neg_texts": ["blue blue", "sky"]})
+    assert job["status"] == "done", job["error"]
+
+
+def test_the_model_is_loaded_once_and_reused(shared):
+    params = {"tiny": True, "ref": "L1 N5 +", "max_tokens": 8}
+    finished(shared, "oscilloscope", params)
+    second = finished(shared, "oscilloscope", params)
+    assert "using the cached model" in [line["message"] for line in second["log"]]
+
+
+def test_out_of_range_neuron_is_a_job_error_without_traceback(shared):
+    job = finished(shared, "oscilloscope", {"tiny": True, "ref": "L99 N0 +"})
+    assert job["status"] == "error" and job["result"] is None and job["exit_code"] == 2
+    assert job["error"] and "Traceback" not in job["error"] and "\n" not in job["error"]
+    assert finished(shared, "oscilloscope", {"tiny": True, "ref": "L1 N5 +"})["status"] == "done"
+
+
+def test_unexpected_errors_are_redacted(server, monkeypatch, capsys):
+    monkeypatch.delenv("ASSAY_DEBUG", raising=False)
+    secret = "hf_" + "a1" * 17
+
+    def boom(args):
+        raise RuntimeError(f"failed with {secret}\nsecond line")
+
+    monkeypatch.setattr(cli, "_cmd_oscilloscope", boom)
+    job = finished(server, "oscilloscope", {"tiny": True, "ref": "L1 N5 +"})
+    assert job["status"] == "error" and job["exit_code"] == 1
+    assert secret not in json.dumps(job) and "\n" not in job["error"] and "Traceback" not in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- queue and cancellation
+def _blocking_command(release, running, peak):
+    lock = threading.Lock()
+
+    def command(args):
+        with lock:
+            running.append(1)
+            peak.append(len(running))
+        try:
+            assert release.wait(30)
+        finally:
+            with lock:
+                running.pop()
+        args.result_sink({"ok": True})
+        return 0
+
+    return command
+
+
+def test_one_job_at_a_time_queue_limit_and_cancel(server, monkeypatch):
+    release, running, peak = threading.Event(), [], []
+    monkeypatch.setattr(cli, "_cmd_oscilloscope", _blocking_command(release, running, peak))
+    params = {"tiny": True, "ref": "L1 N5 +"}
+    try:
+        first = run(server, "oscilloscope", params)[1]["job"]["id"]
+        end = time.monotonic() + 10
+        while not running and time.monotonic() < end:
+            time.sleep(0.01)
+        waiting = [run(server, "oscilloscope", params)[1]["job"]["id"] for _ in range(JobRunner.MAX_PENDING)]
+        status, payload = run(server, "oscilloscope", params)
+        assert status == 409 and "waiting" in payload["error"]
+        status, payload = post(server, f"/api/jobs/{waiting[0]}/cancel", {})
+        assert status == 200 and payload["job"]["status"] == "cancelled"
+        assert post(server, f"/api/jobs/{waiting[0]}/cancel", {})[0] == 409
+        assert post(server, "/api/jobs/0123456789abcdef/cancel", {})[0] == 404
+    finally:
+        release.set()
+    assert wait(server, first)["status"] == "done"
+    assert [wait(server, j)["status"] for j in waiting] == ["cancelled"] + ["done"] * (JobRunner.MAX_PENDING - 1)
+    assert max(peak) == 1
+    assert len(get(server, "/api/jobs")[1]["jobs"]) == 1 + JobRunner.MAX_PENDING
+
+
+def test_a_running_job_is_cancelled_at_the_next_layer(server, monkeypatch):
+    started = threading.Event()
+    handles = []
+
+    def endless(args):
+        h = cli._load(args)
+        handles.append(h)
+        ids = torch.tensor([[1, 2, 3]])
+        end = time.monotonic() + 60
+        while time.monotonic() < end:
+            with torch.no_grad():
+                h.model(input_ids=ids)
+            started.set()
+            time.sleep(0.01)
+        raise AssertionError("never cancelled")
+
+    monkeypatch.setattr(cli, "_cmd_oscilloscope", endless)
+    job_id = run(server, "oscilloscope", {"tiny": True, "ref": "L1 N5 +"})[1]["job"]["id"]
+    assert started.wait(60)
+    assert post(server, f"/api/jobs/{job_id}/cancel", {})[0] == 200
+    job = wait(server, job_id, timeout=30)
+    assert job["status"] == "cancelled" and job["result"] is None and job["forwards"] > 0
+    modules = [handles[0].model, *(handles[0].adapter.layer(i) for i in range(handles[0].n_layers))]
+    left = [f.__qualname__ for m in modules for f in m._forward_pre_hooks.values()]
+    assert not [name for name in left if name.startswith("JobRunner.")], left  # ModelHandle keeps its own
+    assert server.runner.cache.key is None  # an interrupted model is not reused
+
+
+# ---------------------------------------------------------------- the page
+class _Tags(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.tags: list[tuple[str, dict]] = []
+        self.script_text = ""
+        self._in_script = False
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append((tag, dict(attrs)))
+        self._in_script = tag == "script"
+
+    def handle_endtag(self, tag):
+        self._in_script = False
+
+    def handle_data(self, data):
+        if self._in_script:
+            self.script_text += data
+
+
+def test_index_html_has_no_inline_code_or_external_resources():
+    page = (STATIC / "index.html").read_text(encoding="utf-8")
+    parser = _Tags()
+    parser.feed(page)
+    assert not parser.script_text.strip()
+    for tag, attrs in parser.tags:
+        assert tag != "style", "inline style element"
+        assert "style" not in attrs, (tag, attrs)
+        assert not [a for a in attrs if a.startswith("on")], (tag, attrs)
+        if tag == "script":
+            assert attrs["src"].startswith("/static/")
+        for name in ("src", "href", "action"):
+            value = attrs.get(name) or ""
+            assert not re.match(r"(?i)\s*(https?:|//|javascript:)", value), (tag, value)
+    ids = [attrs["id"] for _, attrs in parser.tags if "id" in attrs]
+    assert len(ids) == len(set(ids))
+
+
+def test_page_scripts_never_write_markup_or_reach_outside():
+    for name in ("app.js", "charts.js"):
+        source = (STATIC / name).read_text(encoding="utf-8")
+        assert not re.search(r"innerHTML|outerHTML|insertAdjacentHTML|document\.write|\beval\(|new Function|"
+                             r"\.style\b|[\"']style[\"']|XMLHttpRequest|sendBeacon|WebSocket|importScripts", source)
+        assert set(re.findall(r"https?://[^\s\"'`)]+", source)) <= {"http://www.w3.org/2000/svg"}
+    css = (STATIC / "app.css").read_text(encoding="utf-8")
+    assert "@import" not in css and "url(" not in css and "http" not in css
+
+
+def test_every_form_field_is_one_the_api_accepts():
+    page = (STATIC / "index.html").read_text(encoding="utf-8")
+    shared_fields = {"tiny", "model", "dtype"}  # the model row cloned into each form
+    for verb, block in re.findall(r'<form [^>]*data-verb="(\w+)".*?>(.*?)</form>', page, re.S):
+        names = set(re.findall(r'data-param="(\w+)"', block))
+        accepted = set(runner_mod.VERBS[verb][2]) | ({"pos_texts", "neg_texts"} if verb == "decompose" else set())
+        assert names <= accepted, (verb, names - accepted)
+        assert set(runner_mod.VERBS[verb][3]) <= names, verb
+        if 'class="model-row"' in block:
+            assert shared_fields <= accepted, verb
+    assert set(re.findall(r'<form [^>]*data-verb="(\w+)"', page)) == set(runner_mod.VERBS)
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+@pytest.mark.parametrize("name", ["app.js", "charts.js"])
+def test_javascript_parses(name):
+    done = subprocess.run([shutil.which("node"), "--check", str(STATIC / name)], capture_output=True, text=True,
+                          timeout=120)
+    assert done.returncode == 0, done.stderr
+
+
+def test_nonzero_exit_code_evicts_cached_model(monkeypatch):
+    from assay.core.testing import tiny_model
+
+    def fake_verify(args):
+        args.model_provider(args, "single", lambda a: tiny_model("qwen3", n_layers=2, d_model=16, d_mlp=32))
+        args.result_sink({"weights_restored": False})
+        return 1
+
+    runner = JobRunner()
+    try:
+        monkeypatch.setattr(cli, "_cmd_verify", fake_verify)
+        job = runner.submit("verify", {"tiny": True, "ref": "L0 N0", "mode": "add", "value": 1.0})
+        deadline = time.time() + 15.0
+        while time.time() < deadline:
+            done = runner.job(job["id"])
+            if done["status"] in TERMINAL:
+                break
+            time.sleep(0.02)
+        assert done["status"] == "done" and done["exit_code"] == 1
+        assert runner.cache.key is None
+    finally:
+        runner.close()
+
+
+def test_overflow_float_in_run_body_rejected_and_echo_is_json_safe(server):
+    raw = (b'{"verb":"decompose","params":{"tiny":true,"layer":0,'
+           b'"roles":{"a":{"pos":["red"],"neg":["blue"],"x":1e999},"b":{"pos":["cat"],"neg":["dog"]}}}}')
+    status, data = post(server, "/api/run", raw)
+    assert status == 400 and data["ok"] is False
+    echoed = runner_mod._echo({"x": float("inf"), "nested": {"y": float("nan")}})
+    json.dumps(echoed, allow_nan=False)
+
+
+@pytest.mark.parametrize("verb,field,val", [
+    ("transplant", "k_fracs", ",".join(["0.1"] * 257)),
+    ("phase_curve", "scales", ",".join(["0.5"] * 257)),
+    ("phase_landscape", "doses_a", ",".join(["0.5"] * 257)),
+    ("phase_landscape", "doses_b", ",".join(["0.5"] * 257)),
+])
+def test_string_number_lists_enforced_to_256_entries(verb, field, val):
+    base: dict[str, object] = {"tiny": True, field: val}
+    if verb == "phase_curve":
+        base["recipe"] = "L0 N0 +1.0"
+    elif verb == "phase_landscape":
+        base.update({"neuron_a": "L0 N0 +1.0", "neuron_b": "L1 N0 +1.0"})
+    with pytest.raises(cli.CLIError, match="256"):
+        build_namespace(verb, base)
+
+
+@pytest.mark.parametrize("alias", ["/static/APP.JS", "/static/app.js.", "/static/app.js%20", "/static/INDEX~1.HTM"])
+def test_static_allowlist_rejects_windows_aliases_and_sets_frame_ancestors(server, alias):
+    status, headers, _ = request(server, "GET", alias)
+    assert status == 404
+    assert "frame-ancestors 'none'" in headers.get("content-security-policy", "")

@@ -1,0 +1,1073 @@
+"""``assay`` command line: nine falsification-first verbs on open-weight models.
+
+    assay audit "L16 N570 +1.3"                 natural range, random neurons, Haar-rotated mixtures, PositionGate split
+    assay ablate "L16 N570 +"                   own-top-K ablation KL vs matched random same-layer neurons
+    assay steer "L16 N570 +1.3"                 signed dose steering (-dose / 0 / +dose), next-token top-k shift
+    assay phase curve "L10 N7 +1.0"             1D dose-response curve against a rotated-mixture null envelope
+    assay phase landscape "L9 N8 -1" "L10 N17 +1"   2D pair dose landscape, double-gated synergy per cell
+    assay interactions coupled --src-layer 10   norm-folded weight coupling between two layers (weights only)
+    assay interactions synergy "L10 N1 +1" "L11 N2 +1"   causal pair synergy vs random pairs, double-gated
+    assay decompose --layer 10 --preset injection   contrastive vector -> sparse MLP neurons vs rotated basis
+    assay oscilloscope "L10 N7 +"               SwiGLU gate/up attribution, unembedding meter, circuit neighbours
+    assay verify "L10 N5,9" --mode add --value 1   compile an edit into down_proj: hook == weights, SHA-256 restored
+    assay transplant --model BASE --target TUNED   Base -> Target weight diff: component / quartile / neuron transplants
+    assay serve (alias: assay ui)                  local web workbench on 127.0.0.1 over the same commands
+
+Every command takes ``--model`` (Hugging Face id or local path), ``--device``, ``--dtype``, ``--json`` and
+``--out PATH``. JSON is strict (``allow_nan=False``; non-finite numbers are written as the strings "nan" / "inf").
+Errors print ``assay <command>: <message>`` on stderr without a traceback: exit code 2 for bad arguments (unparsable
+recipes and neuron references, non-finite numbers, layer or neuron indices out of range), 1 for a failed run (a model
+that cannot be loaded, a corrupt checkpoint, a numerical failure). ``ASSAY_DEBUG=1`` re-raises for debugging.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+DEFAULT_MODEL = "Qwen/Qwen3-0.6B"
+DEFAULT_TRANSPLANT_BASE = "Qwen/Qwen3-0.6B-Base"
+
+
+class CLIError(Exception):
+    """A bad argument found after parsing (exit code 2)."""
+
+
+# Library errors that are reported as a clean one-line message; matched by class name so that optional
+# dependencies (safetensors, huggingface_hub) need not be importable for the CLI to start.
+_HANDLED = (OSError, ValueError, IndexError, KeyError, TypeError, FloatingPointError, RuntimeError, MemoryError,
+            json.JSONDecodeError)
+_HANDLED_NAMES = frozenset({"SafetensorError", "StrictDataclassClassValidationError",
+                            "StrictDataclassFieldValidationError", "HFValidationError"})
+
+
+def _is_handled(e: BaseException) -> bool:
+    return isinstance(e, _HANDLED) or any(c.__name__ in _HANDLED_NAMES for c in type(e).__mro__)
+
+
+# ============================================================================ argument types
+def _finite_float(s: str) -> float:
+    try:
+        v = float(s)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {s!r}") from None
+    if not math.isfinite(v):
+        raise argparse.ArgumentTypeError(f"must be a finite number, got {s!r}")
+    return v
+
+
+def _positive_float(s: str) -> float:
+    v = _finite_float(s)
+    if v <= 0:
+        raise argparse.ArgumentTypeError(f"must be > 0, got {s!r}")
+    return v
+
+
+def _int_in(lo: int, hi: int):
+    def parse(s: str) -> int:
+        try:
+            v = int(s)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"not an integer: {s!r}") from None
+        if not lo <= v <= hi:
+            raise argparse.ArgumentTypeError(f"must be in {lo}..{hi}, got {v}")
+        return v
+
+    parse.__name__ = f"int[{lo}..{hi}]"
+    return parse
+
+
+def _floats(s: str, flag: str) -> list[float]:
+    parts = [p for p in re.split(r"[,;\s]+", (s or "").strip()) if p]
+    if not parts:
+        raise CLIError(f"{flag} needs at least one number")
+    out = []
+    for p in parts:
+        try:
+            v = float(p)
+        except ValueError:
+            raise CLIError(f"{flag}: not a number: {p!r}") from None
+        if not math.isfinite(v):
+            raise CLIError(f"{flag}: values must be finite, got {p!r}")
+        out.append(v)
+    return out
+
+
+# ============================================================================ shared helpers
+# The command functions below are also run by the local workbench (``assay.web``). It sets three optional attributes on
+# the namespace: ``result_sink(payload)`` (instead of printing), ``model_provider(args, kind, loader)`` (its one-model
+# cache) and ``warn_sink(message)``. The command line sets none of them.
+def _warn(args: argparse.Namespace, message: str) -> None:
+    sink = getattr(args, "warn_sink", None)
+    if sink is not None:
+        sink(message)
+        return
+    print(f"assay {args.command}: warning: {message}", file=sys.stderr)
+
+
+def _load(args: argparse.Namespace):
+    provider = getattr(args, "model_provider", None)
+    if provider is not None:
+        return provider(args, "single", _load_fresh)
+    return _load_fresh(args)
+
+
+def _load_fresh(args: argparse.Namespace):
+    if args.safetensors_only and args.allow_pickle:
+        raise CLIError("--safetensors-only and --allow-pickle contradict each other")
+    if args.adapter_revision and not args.adapter:
+        raise CLIError("--adapter-revision needs --adapter")
+    if args.family is not None:
+        from assay.core.registry import FAMILIES, FAMILY_ALIASES
+
+        fam = FAMILY_ALIASES.get(args.family.lower(), args.family.lower())
+        if fam not in FAMILIES:
+            raise CLIError(f"unknown family {args.family!r}; known: {sorted(FAMILIES)}")
+    if args.tiny:
+        from assay.core.testing import tiny_model
+
+        return tiny_model("qwen3", n_layers=4, d_model=64, d_mlp=256)
+    from assay.core.model import load_model
+
+    # safetensors-only is the default; --allow-pickle lets Hugging Face fall back to pickled .bin weights
+    return load_model(args.model, device=args.device, dtype=args.dtype, revision=args.revision,
+                      trust_remote_code=args.trust_remote_code, tokenizer=args.tokenizer, family=args.family,
+                      adapter=args.adapter, adapter_revision=args.adapter_revision, allow_pickle=args.allow_pickle,
+                      use_safetensors=None if args.allow_pickle else True)
+
+
+def _model_label(args: argparse.Namespace, h) -> str:
+    return "tiny-qwen3 (random weights)" if args.tiny else h.name
+
+
+def _warn_mismatch(args: argparse.Namespace, recipe_model: str | None, h) -> None:
+    from assay.analysis.audit import model_mismatch_warning
+
+    msg = model_mismatch_warning(recipe_model, h.name)
+    if msg:
+        _warn(args, msg)
+
+
+def _dumps(payload: Any) -> str:
+    from assay.core.stats import json_safe
+
+    return json.dumps(json_safe(payload), indent=2, allow_nan=False)
+
+
+def _emit(args: argparse.Namespace, payload: Any, text: str) -> None:
+    """Human-readable ``text``, or strict JSON with ``--json``; ``--out PATH`` also writes the JSON to PATH."""
+    sink = getattr(args, "result_sink", None)
+    if sink is not None:
+        sink(payload)
+        return
+    blob = _dumps(payload)
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with open(out, "w", encoding="utf-8", newline="\n") as f:
+            f.write(blob + "\n")
+    print(blob if args.json else text)
+    if args.out and not args.json:
+        print(f"Saved {args.out}")
+
+
+def _check_out(args: argparse.Namespace) -> None:
+    v = getattr(args, "out", None)
+    if v is None:
+        return
+    if not str(v).strip():
+        raise CLIError("--out needs a file path")
+    p = Path(v)
+    if p.is_dir():
+        raise CLIError(f"--out {v!r} is a directory")
+
+
+def _read_recipe(src: str):
+    """A recipe string, Neuronary-style JSON text, or the path of a local .json file (URLs are never fetched).
+
+    Anything that does not parse is a bad argument (exit code 2). An already parsed ``RecipeSpec`` passes through."""
+    from assay.analysis.audit import RecipeSpec, parse_neuronary_json, parse_recipe
+
+    if isinstance(src, RecipeSpec):
+        return src
+    s = src.strip()
+    try:
+        if s.startswith(("{", "[")):
+            return parse_neuronary_json(s)
+        if s.lower().endswith(".json") or (len(s) < 4096 and Path(s).is_file()):
+            return parse_neuronary_json(Path(s))
+        return parse_recipe(s)
+    except (ValueError, TypeError, OSError) as e:
+        raise CLIError(f"recipe: {e}") from None
+
+
+def _texts(args: argparse.Namespace, attr: str = "text"):
+    given = [t for t in (getattr(args, attr, None) or []) if t.strip()]
+    if given:
+        return given
+    from assay.analysis.audit import heldout_passages
+
+    return heldout_passages(0)
+
+
+def _neuron_ref(s: str):
+    from assay.core.hooks import NeuronRef
+
+    try:
+        return NeuronRef.parse(s)
+    except (ValueError, TypeError) as e:
+        raise CLIError(f"neuron reference: {e}") from None
+
+
+def _single_term(s: str, what: str):
+    """``"L0 N3 +1.5"`` -> a single-neuron RecipeTerm, or a bad-argument error."""
+    from assay.analysis.interactions import _as_term
+
+    try:
+        return _as_term(s, what)
+    except (ValueError, TypeError) as e:
+        raise CLIError(f"{what}: {e}") from None
+
+
+# ============================================================================ 1. audit
+def _audit_text(r) -> str:
+    d, rn, rm, ps = r.dose_audit, r.random_neuron_controls, r.rotated_mixture_controls, r.position_split
+    lines = [f"Recipe {r.recipe.canonical_str} on {r.model}", "",
+             f"(a) natural range: worst regime {d.overall_ood_regime}, max |da|/peak {d.max_abs_ratio:.3g} "
+             f"(median {d.median_abs_ratio:.3g}) over {d.n_calib_tokens} calibration tokens ({d.calib_source})"]
+    for t in d.terms:
+        lines.append(f"    {t.term:<16} dose {t.dose_resid:+.4g} resid  da {t.delta_act_raw:+.4g}  natural |a| peak "
+                     f"{t.natural_abs_peak:.4g}  ratio {t.abs_dose_to_abs_peak_ratio:.3g}  {t.ood_regime}")
+    lines += [f"(b) random neurons ({rn.n_controls}): prompt KL {rn.prompt_kl_recipe:.4g} p={rn.p_prompt_kl:.3g}; "
+              f"eval KL {rn.kl_recipe:.4g} p={rn.p_eval_kl:.3g}; delta loss {rn.delta_loss_recipe:+.4f} "
+              f"p={rn.p_abs_delta_loss:.3g}",
+              f"(c) rotated mixtures ({rm.n_mixtures}): prompt KL p={rm.p_prompt_kl:.3g}; eval KL p={rm.p_eval_kl:.3g}"]
+    if ps is not None:
+        lines.append(f"(d) position split: KL from clean all {ps.kl_all_from_clean:.4g}, prefix only "
+                     f"{ps.kl_prefix_from_clean:.4g}, generation only {ps.kl_gen_from_clean:.4g}; prefix persistence "
+                     f"share {ps.prefix_persistence_share:.1%}; boundary parity {ps.boundary_parity_max_diff:.1e}")
+    f = r.verdict_flags
+    lines.append(f"flags: ood_free={f['ood_free']} beats_random_neurons={f['beats_random_neurons_prompt']} "
+                 f"beats_rotated_mixtures={f['beats_rotated_mixtures_prompt']} "
+                 f"prefix_sufficient={f['prefix_sufficient']}")
+    lines += [f"warning: {w}" for w in r.warnings]
+    lines += ["", r.caveat]
+    return "\n".join(lines)
+
+
+def _cmd_audit(args: argparse.Namespace) -> None:
+    from assay.analysis.audit import audit_recipe
+
+    spec = _read_recipe(args.recipe)
+    h = _load(args)
+    _warn_mismatch(args, spec.model, h)
+    r = audit_recipe(h, spec, prompts=args.prompt or ["Who are you?"], n_controls=args.n_controls,
+                     n_mixtures=args.n_mixtures, gen_tokens=args.gen_tokens,
+                     run_position_split=not args.no_position_split, use_chat_template=args.chat_template,
+                     seed=args.seed, condition_batch_size=args.condition_batch_size, chunk_rows=args.chunk_rows)
+    _emit(args, r, _audit_text(r))
+
+
+# ============================================================================ 2. ablate
+def _cmd_ablate(args: argparse.Namespace) -> None:
+    from assay.analysis.causal import ablation_test
+
+    ref = _neuron_ref(args.ref)
+    if args.focus == "own_top_k" and args.metric != "kl":
+        raise CLIError("--focus own_top_k scores KL(P_clean || P_ablated): use --metric kl (or --focus all)")
+    texts = _texts(args)
+    h = _load(args)
+    _warn_mismatch(args, ref.model, h)
+    r = ablation_test(h, texts, ref.layer, ref.neuron, n_controls=args.n_controls, mode=args.mode, seed=args.seed,
+                      metric=args.metric, focus_mode="own_top_k" if args.focus == "own_top_k" else None,
+                      sign=ref.sign)
+    what = ("mean KL(P_clean || P_ablated) at each neuron's own top-K firing positions"
+            if r.focus_mode == "own_top_k" else
+            ("mean KL(P_clean || P_ablated) over all next-token positions" if args.metric == "kl"
+             else "change in mean next-token loss"))
+    lines = [f"Ablate L{r.layer} N{r.neuron} ({r.mode}) on {_model_label(args, h)}: {what}",
+             f"  target {r.delta:.6g}; rank {r.rank} of {r.n_controls + 1}; p = {r.p:.3g} "
+             f"(smallest possible {1 / (r.n_controls + 1):.3g})"]
+    if r.k_fire is not None:
+        lines.append(f"  K_fire = {r.k_fire}, target positions used {r.n_focus_target}")
+    if r.control_deltas:
+        cs = sorted(r.control_deltas)
+        lines.append(f"  {r.n_controls} random same-layer controls: min {cs[0]:.6g}, median {cs[len(cs) // 2]:.6g}, "
+                     f"max {cs[-1]:.6g}")
+    lines += ["", f"Exploratory: {len(texts)} passage(s), one seed; a claim needs fresh passages and a frozen "
+                  "pre-registration."]
+    _emit(args, {"ref": str(ref), "n_passages": len(texts), **asdict(r), "n_controls": r.n_controls},
+          "\n".join(lines))
+
+
+# ============================================================================ 3. steer
+def _cmd_steer(args: argparse.Namespace) -> None:
+    from assay.analysis.causal import steer
+    from assay.core.hooks import NeuronRef
+
+    ref = _neuron_ref(args.ref)
+    dose = args.dose if args.dose is not None else (abs(ref.value) if ref.value is not None else 1.0)
+    if not (math.isfinite(dose) and dose > 0):
+        raise CLIError(f"the dose must be a positive finite number, got {dose!r}")
+    base = NeuronRef(ref.model, ref.layer, ref.neuron, ref.pole)
+    h = _load(args)
+    _warn_mismatch(args, ref.model, h)
+    if not (0 <= ref.layer < h.n_layers and 0 <= ref.neuron < h.d_mlp):
+        raise IndexError(f"{base} out of range (n_layers={h.n_layers}, d_mlp={h.d_mlp})")
+    prompt = args.prompt
+    if not isinstance(prompt, str) or not prompt.strip():
+        raise CLIError("--prompt must be non-empty")
+    if args.chat_template:
+        from assay.analysis.audit import _format_prompts
+
+        prompt = _format_prompts(h, [prompt], True)[0]
+    rows = steer(h, prompt, base, doses=(-dose, 0.0, dose), max_new_tokens=args.max_new_tokens, k=args.top_k)
+    lines = [f"Steer {base} on {_model_label(args, h)}: doses -{dose:g} / 0 / +{dose:g} (residual-norm units, signed "
+             f"by the pole)", f"prompt: {args.prompt!r}", ""]
+    for row in rows:
+        top = ", ".join(f"{t!r} {p:.3f}" for t, p in row["top"][:5])
+        lines += [f"dose {row['dose']:+g}: next-token top {top}", f"    {row['text']!r}"]
+    lines += ["", "Exploratory: one prompt, greedy decoding; compare against `assay audit` before reading meaning "
+                  "into a shift."]
+    _emit(args, {"ref": str(base), "prompt": args.prompt, "dose": dose, "rows": rows}, "\n".join(lines))
+
+
+# ============================================================================ 4. phase
+def _cmd_phase(args: argparse.Namespace) -> None:
+    from assay.analysis import phase as P
+
+    if args.fluency_wall <= 1.0:
+        raise CLIError("--fluency-wall must be > 1")
+    if args.subaction == "curve":
+        spec = _read_recipe(args.recipe)
+        scales = _floats(args.scales, "--scales") if args.scales else list(P.DEFAULT_PHASE_SCALES)
+        h = _load(args)
+        _warn_mismatch(args, spec.model, h)
+        r = P.sweep_dose_phase(h, spec, scales=scales, prompts=args.prompt or list(P.DEFAULT_PHASE_PROMPTS),
+                               n_mixtures=args.n_mixtures, fluency_wall_ratio=args.fluency_wall,
+                               use_chat_template=args.chat_template, seed=args.seed,
+                               condition_batch_size=args.condition_batch_size, chunk_rows=args.chunk_rows)
+        best = "none" if r.best_scale is None else f"{r.best_scale:+g} ({r.best_scale_regime})"
+        lines = [f"Dose-response of {r.recipe.canonical_str} on {r.model}: regime {r.phase_regime} at alpha = "
+                 f"{r.regime_scale:g}; best working dose {best}; sweep max-statistic p_sweep = {r.p_sweep:.3g} "
+                 f"(rank {r.rank_sweep} of {r.n_mixtures + 1})", ""]
+        for p in r.points:
+            lines.append(f"    alpha {p.scale:+7g}  prompt KL {p.prompt_kl:.4g}  null median {p.null_median:.4g}  "
+                         f"p {p.p_rotated_prompt:.3g}{' breaks out' if p.breaks_out else ''}  ppl x{p.ppl_ratio:.3g}"
+                         f"  dH {p.prompt_delta_entropy:+.3g}  {p.ood_regime}")
+        _emit(args, r, "\n".join(lines + [f"warning: {w}" for w in r.warnings] + ["", r.caveat]))
+        return
+    da, db = _floats(args.doses_a, "--doses-a"), _floats(args.doses_b, "--doses-b")
+    na, nb = _single_term(args.neuron_a, "neuron_a"), _single_term(args.neuron_b, "neuron_b")
+    r = P.sweep_pair_landscape(_load(args), na, nb, doses_a=da, doses_b=db, focus=args.focus,
+                               n_controls=args.n_controls, fluency_wall_ratio=args.fluency_wall, seed=args.seed,
+                               condition_batch_size=args.condition_batch_size)
+    rc = r.regime_counts
+    lines = [f"Pair dose landscape {r.neuron_a_ref} x {r.neuron_b_ref} on {r.model}: {len(r.doses_a)} x "
+             f"{len(r.doses_b)} doses, {r.n_controls} random control pairs; grid max-statistic p_grid = {r.p_grid:.3g} "
+             f"(rank {r.rank_grid})",
+             "  off-axis cells: " + ", ".join(f"{k} {rc.get(k, 0)}" for k in (*P.PAIR_CLASSES, "fluency_collapsed")),
+             ""]
+    for c in r.off_axis_cells():
+        lines.append(f"    ({c.dose_a:+g}, {c.dose_b:+g})  {c.interaction_class:<30} KL_int {c.kl_interaction:.4g}  "
+                     f"p {c.p_interaction:.3g} / {c.p_normalized_interaction:.3g}  ppl x{c.ppl_ratio:.3g}"
+                     f"{'  fluency collapsed' if c.fluency_collapsed else ''}")
+    _emit(args, r, "\n".join(lines + [f"warning: {w}" for w in r.warnings] + ["", r.caveat]))
+
+
+# ============================================================================ 5. interactions
+def _cmd_interactions(args: argparse.Namespace) -> None:
+    from assay.analysis import interactions as IX
+
+    if args.subaction == "coupled":
+        neurons = None
+        if args.src_neurons:
+            from assay.analysis.verify import parse_neurons
+
+            try:
+                neurons = list(parse_neurons(args.src_neurons))
+            except ValueError as e:
+                raise CLIError(f"--src-neurons: {e}") from None
+        dst = args.src_layer + 1 if args.dst_layer is None else args.dst_layer
+        pairs = IX.find_coupled_pairs(_load(args), args.src_layer, dst, src_neurons=neurons, src_pole=args.pole,
+                                      k=args.k, metric=args.metric)
+        rows = [{**asdict(p), "source": p.source, "target": p.target} for p in pairs]
+        text = "\n".join([f"Top {len(pairs)} weight-coupled pairs L{args.src_layer} ({args.pole}) -> L{dst} by "
+                          f"robust-z-scored |{args.metric}| (weight-only leads, not circuits):"]
+                         + [f"  {p.source:<12} -> {p.target:<10} cos {p.cos_score:+.4f}  z {p.z_score:.2f}  "
+                            f"{p.effect_type}" for p in pairs])
+        _emit(args, {"src_layer": args.src_layer, "dst_layer": dst, "metric": args.metric, "pole": args.pole,
+                     "pairs": rows}, text)
+        return
+    na, nb = _single_term(args.neuron_a, "neuron_a"), _single_term(args.neuron_b, "neuron_b")
+    r = IX.measure_pair_synergy(_load(args), na, nb, focus=args.focus,
+                                n_controls=args.n_controls, seed=args.seed)
+    text = (f"{r.neuron_a} with {r.neuron_b} (doses as written, resid units): {r.classification}\n"
+            f"  KL(joint || additive) {r.kl_interaction:.4g}, rank {r.rank_interaction} of {r.n_controls + 1}, "
+            f"raw p = {r.p_interaction:.3g}\n"
+            f"  potency-normalised KL_int / (max(KL_A, 1e-4) * max(KL_B, 1e-4)) {r.normalized_kl_interaction:.4g}, "
+            f"rank {r.rank_normalized_interaction} of {r.n_controls + 1}, normalised p = "
+            f"{r.p_normalized_interaction:.3g} (synergistic / antagonistic needs both p <= 0.05)\n"
+            f"  single-neuron KL A {r.kl_a:.4g}, B {r.kl_b:.4g}; nonlinear KL gain {r.nonlinear_kl_gain:+.4g}; "
+            f"scalar KL excess {r.scalar_kl_excess:+.4g}\n"
+            + "".join(f"warning: {w}\n" for w in r.warnings) + f"\n{r.caveat}")
+    _emit(args, r, text)
+
+
+# ============================================================================ 6. decompose
+MAX_TEXT_FILE_BYTES = 2 * 1024 * 1024
+
+
+def _read_text_file(path: str, flag: str) -> str:
+    """A small regular UTF-8 file: size and type are checked before anything is read, and the read is bounded."""
+    import stat
+
+    p = Path(path)
+    try:
+        st = p.stat()
+    except OSError as e:
+        raise CLIError(f"{flag} {path}: {e.strerror or e}") from None
+    if not stat.S_ISREG(st.st_mode):
+        raise CLIError(f"{flag} {path} is not a regular file")
+    if st.st_size > MAX_TEXT_FILE_BYTES:
+        raise CLIError(f"{flag} {path} is {st.st_size} bytes, over the {MAX_TEXT_FILE_BYTES}-byte (2 MiB) limit")
+    with open(p, "rb") as f:
+        raw = f.read(MAX_TEXT_FILE_BYTES + 1)
+    if len(raw) > MAX_TEXT_FILE_BYTES:
+        raise CLIError(f"{flag} {path} is over the {MAX_TEXT_FILE_BYTES}-byte (2 MiB) limit")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        raise CLIError(f"{flag} {path} is not UTF-8 text") from None
+
+
+def _read_lines(path: str, flag: str = "--pos-file/--neg-file") -> list[str]:
+    return [ln.strip() for ln in _read_text_file(path, flag).splitlines() if ln.strip()]
+
+
+def _roles_file(path: str) -> dict[str, tuple[list[str], list[str]]]:
+    try:
+        data = json.loads(_read_text_file(path, "--roles-json"))
+    except json.JSONDecodeError as e:
+        raise CLIError(f"--roles-json {path}: not valid JSON ({e})") from None
+    return _check_roles(data)
+
+
+def _check_roles(data: Any) -> dict[str, tuple[list[str], list[str]]]:
+    if not isinstance(data, dict) or len(data) < 2:
+        raise CLIError('--roles-json must map at least 2 role names to {"pos": [...], "neg": [...]}')
+    roles = {}
+    for name, v in data.items():
+        if not isinstance(name, str) or not name.strip() or len(name) > 120:
+            raise CLIError("role names must be non-empty strings of at most 120 characters")
+        if not isinstance(v, dict) or not all(isinstance(v.get(k), list) for k in ("pos", "neg")):
+            raise CLIError(f'role {name!r} needs "pos" and "neg" lists of prompts')
+        if not all(isinstance(x, str) for x in v["pos"] + v["neg"]):
+            raise CLIError(f"role {name!r}: prompts must be strings")
+        roles[name] = (v["pos"], v["neg"])
+    return roles
+
+
+def _decomp_text(name: str, r) -> str:
+    from assay.analysis.interactions import remainder_label
+
+    c = r.conditions
+    auroc = "n/a" if r.heldout_auroc is None else f"{r.heldout_auroc:.2f}"
+    nec = "n/a" if r.necessity_drop_fraction is None else f"{r.necessity_drop_fraction:.1%}"
+    lines = [f"{name}: layer {r.target_layer} ({r.scope}, {r.position}) |v| {r.vector_norm:.4g}, held-out AUROC "
+             f"{auroc}; MLP share {r.mlp_proj_fraction:.1%}, remainder ({remainder_label(r.scope, r.target_layer)}) "
+             f"{r.rem_proj_fraction:.1%}; top {r.k_used} carry {r.top_k_proj_fraction:.1%}; privileged-basis gap "
+             f"{r.privileged_basis_gap:+.3f}; necessity drop {nec}; privilege gate "
+             f"{'PASS' if r.passes_privilege_gate else 'fail'}"]
+    for k in ("full_vector", "top_k_neurons", "rotated_top_k", "random_neurons"):
+        m = c[k]
+        lines.append(f"    {k:<15} logit cosine {m.logit_cosine:+.3f}  logit projection {m.logit_recovery:+.3f}  "
+                     f"KL recovery {m.kl_recovery:+.3f}  unrelated d loss {m.unrelated_loss_delta:+.4f}")
+    lines.append("    top neurons: " + ", ".join(n.ref for n in r.top_neurons[:min(10, r.k_used)]))
+    return "\n".join(lines)
+
+
+def _cmd_decompose(args: argparse.Namespace) -> None:
+    from assay.analysis import interactions as IX
+
+    inline = getattr(args, "inline_roles", None)  # (roles, split by role): the workbench sends prompts, not paths
+    given = [bool(args.preset), bool(args.pos_file or args.neg_file), bool(args.roles_json), inline is not None]
+    if sum(given) != 1:
+        raise CLIError("give exactly one of --preset injection, --pos-file/--neg-file, --roles-json")
+    by_role = bool(args.roles_json)
+    if inline is not None:
+        roles, by_role = inline
+    elif args.roles_json:
+        roles = _roles_file(args.roles_json)
+    elif args.preset:
+        roles = {"injection": (list(IX.INJECTION_A), list(IX.INJECTION_B))}
+    else:
+        if not (args.pos_file and args.neg_file):
+            raise CLIError("--pos-file and --neg-file go together")
+        roles = {"contrast": (_read_lines(args.pos_file, "--pos-file"), _read_lines(args.neg_file, "--neg-file"))}
+    kw = dict(k=args.k, scale=args.scale, scope=args.scope, position=args.position, n_rotations=args.n_rotations,
+              n_random=args.n_random, gen_tokens=args.gen_tokens, seed=args.seed)
+    h = _load(args)
+    res = {name: IX.decompose_persona_vector(h, pos, neg, args.layer, **kw) for name, (pos, neg) in roles.items()}
+    split = IX.split_shared_vs_specific(res) if by_role else None
+    text = "\n".join(_decomp_text(n, r) for n, r in res.items())
+    if split is not None:
+        text += (f"\n\nShared across >= {split.shared_min_roles} roles (top {split.k}): "
+                 + (", ".join(s["ref"] for s in split.shared_poles[:15]) or "none"))
+    text += "\n\n" + next(iter(res.values())).caveat
+    data = (next(iter(res.values())) if split is None
+            else {"roles": res, "split": split})
+    _emit(args, data, text)
+
+
+# ============================================================================ 7. oscilloscope
+def _cmd_oscilloscope(args: argparse.Namespace) -> None:
+    from assay.analysis.oscilloscope import DEFAULT_OSC_TEXT, inspect_neuron_oscilloscope
+
+    ref = _neuron_ref(args.ref)
+    r = inspect_neuron_oscilloscope(_load(args), ref, args.text or DEFAULT_OSC_TEXT, span=args.span, k=args.k,
+                                    max_tokens=args.max_tokens)
+    m = r.unembed_meter
+    lines = [f"{r.ref} on {r.model} ({r.family}, {'gated ' + r.act_fn_name if r.gated else r.act_fn_name}), "
+             f"{len(r.tokens)} tokens: {r.channel_selectivity}; reconstruction max |err| "
+             f"{r.reconstruction_max_abs_err:.2e}",
+             f"  body peak {r.body_peak_val:+.4g} at token {r.body_peak_pos}; position-0 massive activation "
+             f"{'yes' if r.is_pos0_sink else 'no'} ({r.pos0_to_body_peak_ratio:.3g}x body peak)",
+             f"  eta_U {m.eta_u:.3f} ({m.output_role}); vocab kurtosis {m.vocab_kurtosis:.3g}",
+             "  upstream gate writers: " + (", ".join(n.ref for n in r.upstream_gate) or "none"),
+             "  upstream up writers: " + (", ".join(n.ref for n in r.upstream_up) or "none"),
+             "  downstream readers: " + (", ".join(n.ref for n in r.downstream) or "none"), "", r.caveat]
+    _emit(args, r, "\n".join(lines))
+
+
+# ============================================================================ 8. verify
+_VERIFY_REF_RE = re.compile(r"^\s*L(?P<layer>\d+)\s*(?:[/:]\s*)?N(?P<neurons>.+?)\s*$", re.ASCII)
+
+
+def _cmd_verify(args: argparse.Namespace) -> int:
+    from assay.analysis.verify import Procedure, check_range, equality_check, parse_neurons, run_procedure
+
+    m = _VERIFY_REF_RE.match(args.ref)
+    if m is None:
+        raise CLIError(f"cannot parse {args.ref!r}; expected like 'L10 N5' or 'L10 N5,9,12-15'")
+    try:
+        neurons = parse_neurons(m.group("neurons"))
+    except ValueError as e:
+        raise CLIError(f"neurons: {e}") from None
+    if args.mode == "mean":
+        if args.value is not None:
+            raise CLIError("--mode mean replaces activations with their mean; drop --value")
+        value = None
+    else:
+        value = 1.0 if args.value is None else args.value
+    proc = Procedure(layer=int(m.group("layer")), neurons=neurons, mode=args.mode, value=value)
+    texts = _texts(args)
+    h = _load(args)
+    try:
+        check_range(h, proc)
+    except ValueError as e:
+        raise CLIError(str(e)) from None
+    eq = equality_check(h, proc, texts)
+    pr = run_procedure(h, proc, texts, n_controls=args.n_controls, seed=args.seed) if args.n_controls else None
+    ok = bool(eq.equal and eq.restored)
+    lines = [f"Verify {eq.procedure} on {_model_label(args, h)} ({eq.dtype})",
+             f"  hook == compiled weights: {'YES' if eq.equal else 'NO'} (max |logit diff| {eq.max_abs_diff:.3e}, "
+             f"tolerance {eq.tolerance:g}; the edit itself moves logits by up to {eq.edit_effect:.3e})",
+             f"  weights restored bit for bit: {'YES' if eq.restored else 'NO'} (sha256 {eq.fingerprint_before[:16]} "
+             f"-> {eq.fingerprint_after[:16]})",
+             "  changed while compiled: " + "; ".join(eq.changed)]
+    if pr is not None:
+        lines.append(f"  edit KL {pr.kl:.4g}, delta loss {pr.delta_loss:+.4g}; rank {pr.rank} of {pr.n_controls + 1} "
+                     f"against random same-size same-layer edits, p = {pr.p:.3g}")
+    lines += ["", eq.caveat()] + ([pr.caveat()] if pr is not None else [])
+    payload = {"procedure": eq.procedure, "verified": ok, "equality": asdict(eq),
+               "controls": None if pr is None else {**asdict(pr), "delta_loss": pr.delta_loss}}
+    _emit(args, payload, "\n".join(lines))
+    if not ok:
+        print(f"assay verify: verification FAILED ({'logits differ' if not eq.equal else 'weights not restored'})",
+              file=sys.stderr)
+        return 1
+    return 0
+
+
+# ============================================================================ 9. transplant
+def _check_source(value: str, flag: str, revision: str | None, *, weights: bool, allow_pickle: bool) -> None:
+    """Validate a checkpoint / adapter / tokenizer source before anything is loaded (bad sources exit 2)."""
+    from assay.core.model import _preflight_local_dir, normalize_model_source
+
+    try:
+        src, _, is_local = normalize_model_source(value, revision=revision)
+        if is_local and weights:
+            _preflight_local_dir(Path(src), require_safetensors=not allow_pickle, kind="checkpoint")
+    except (ValueError, FileNotFoundError) as e:
+        raise CLIError(f"{flag}: {e}") from None
+
+
+def _load_pair(args: argparse.Namespace):
+    """(Base, Target): ``--model`` and either ``--target`` or ``--model`` + ``--adapter`` (or the tiny pair)."""
+    provider = getattr(args, "model_provider", None)
+    if provider is not None:
+        return provider(args, "pair", _load_pair_fresh)
+    return _load_pair_fresh(args)
+
+
+def _load_pair_fresh(args: argparse.Namespace):
+    if args.tiny:
+        if args.target or args.adapter:
+            raise CLIError("--tiny builds its own synthetic target; drop --target / --adapter")
+        from assay.core.testing import tiny_transplant_pair
+
+        return tiny_transplant_pair("qwen3", n_layers=4, d_model=64, d_mlp=256)
+    if args.safetensors_only and args.allow_pickle:
+        raise CLIError("--safetensors-only and --allow-pickle contradict each other")
+    if bool(args.target) == bool(args.adapter):
+        raise CLIError("give exactly one of --target (a fine-tuned checkpoint) or --adapter (a LoRA merged onto a "
+                       "copy of --model)")
+    if args.target_revision and not args.target:
+        raise CLIError("--target-revision needs --target")
+    if args.adapter_revision and not args.adapter:
+        raise CLIError("--adapter-revision needs --adapter")
+    if args.family is not None:
+        from assay.core.registry import FAMILIES, FAMILY_ALIASES
+
+        if FAMILY_ALIASES.get(args.family.lower(), args.family.lower()) not in FAMILIES:
+            raise CLIError(f"unknown family {args.family!r}; known: {sorted(FAMILIES)}")
+    if args.target:
+        _check_source(args.target, "--target", args.target_revision, weights=True, allow_pickle=args.allow_pickle)
+    if args.adapter:
+        _check_source(args.adapter, "--adapter", args.adapter_revision, weights=False, allow_pickle=False)
+    for flag, v in (("--tokenizer", args.tokenizer), ("--target-tokenizer", args.target_tokenizer)):
+        if v:
+            _check_source(v, flag, None, weights=False, allow_pickle=False)
+    from assay.core.model import load_model
+
+    common = dict(device=args.device, dtype=args.dtype, trust_remote_code=args.trust_remote_code, family=args.family,
+                  allow_pickle=args.allow_pickle, use_safetensors=None if args.allow_pickle else True)
+    base = load_model(args.model, revision=args.revision, tokenizer=args.tokenizer, **common)
+    # Resolve target with Base's actual dtype so `--dtype auto` never loads Base in float32 and Target in bfloat16
+    # after Base reduces free RAM.
+    target_common = {**common, "dtype": str(base.dtype).replace("torch.", "")}
+    # When --chat-template is requested with --target and no --target-tokenizer, let target load its own tokenizer
+    # (for its chat_template) while token ids still always come from the Base tokenizer inside TransplantScorer.
+    tok_t = args.target_tokenizer or (None if (args.chat_template and args.target) else base.tokenizer)
+    if args.adapter:
+        target = load_model(args.model, revision=args.revision, tokenizer=tok_t, adapter=args.adapter,
+                            adapter_revision=args.adapter_revision, **target_common)
+    else:
+        target = load_model(args.target, revision=args.target_revision, tokenizer=tok_t, **target_common)
+    return base, target
+
+
+def _f(v: Any, spec: str = "+.4f") -> str:
+    return "n/a" if v is None else format(v, spec)
+
+
+def _transplant_text(r, label_b: str, label_t: str) -> str:
+    ref, wd = r.reference, r.weight_diff
+    lines = [f"Transplant audit: base {label_b} -> target {label_t} ({r.family}, {r.n_layers} layers, d_mlp {r.d_mlp}, "
+             f"{'gated' if r.gated else 'non-gated'} MLP)",
+             f"  weight diff: ||dW||_F {wd.total.diff_frob:.4g} (rel {wd.total.rel_frob:.3g}); "
+             f"{wd.total.n_modified:,} of {wd.total.n_params:,} parameters changed",
+             f"  reference on {ref['n_target_prompts']} target prompt(s) ({ref['n_target_positions']} positions): "
+             f"KL(P_T || P_B) {ref['kl_base_to_target']:.4g}, base top-1 match {ref['top1_match_base']:.1%}; "
+             f"target's own drift on {ref['n_base_texts']} base text(s) KL(P_B || P_T) "
+             f"{ref['collateral_reference_kl']:.4g}",
+             f"  sanity: full transplant kl_recovery {_f(r.sanity['full_transplant_kl_recovery'], '.6f')}, "
+             f"full revert kl_knockout {_f(r.sanity['full_revert_kl_knockout'], '.6f')} (both should be 1)", "",
+             "Components      rel_frob  suff kl_rec  top1   collateral  nec knockout  efficiency"]
+    for c, a in r.components.items():
+        s, n = a.sufficiency, a.necessity
+        lines.append(f"  {c:<13} {a.rel_frob:9.3g}  {s.kl_recovery:+11.4f}  {s.top1_match_target:5.1%}  "
+                     f"{_f(s.collateral_kl_base, '10.4g')}  {_f(n.kl_knockout if n else None, '12.4f')}  "
+                     f"{a.efficiency:+10.3g}{'  (no diff)' if a.zero_diff else ''}")
+    nmc = r.norm_matched_channels
+    if nmc is not None:
+        lines.append("")
+        if "skipped" in nmc:
+            lines.append(f"Norm-matched SwiGLU channels: skipped ({nmc['skipped']})")
+        else:
+            lines.append(f"Norm-matched SwiGLU channels (each dW scaled to ||dW||_F = f_min = {nmc['f_min']:.4g}):")
+            for c, a in nmc["channels"].items():
+                ne = a["necessity"]
+                lines.append(f"  {c:<9} scale {a['scale']:.3g}  ||dW||_F {a['diff_frob']:.4g}  suff kl_rec "
+                             f"{a['sufficiency']['kl_recovery']:+.4f}  nec knockout "
+                             f"{_f(ne['kl_knockout'] if ne else None)}")
+    if r.depth_quartiles:
+        lines += ["", "Depth quartiles"]
+        for q in r.depth_quartiles:
+            span = f"L{q.layers[0]}-{q.layers[-1]}"
+            lines.append(f"  {q.quartile} {span:<9} rel_frob {q.rel_frob:.3g}  suff kl_rec "
+                         f"{q.sufficiency.kl_recovery:+.4f}  collateral {_f(q.sufficiency.collateral_kl_base, '.4g')}  "
+                         f"nec knockout {_f(q.necessity.kl_knockout if q.necessity else None)}")
+    if r.neuron_transplants:
+        n_c = r.neuron_transplants[0].n_controls
+        lines += ["", f"Top-k% neuron transplants ({n_c} draws per null; smallest p {1 / (1 + n_c):.3g})"]
+        for t in r.neuron_transplants:
+            lines.append(f"  {t.frac:6.1%}  k={t.k:<7} dW share {t.frob_fraction_of_mlp:6.1%}  kl_rec "
+                         f"{t.kl_recovery:+.4f}  p_rnd {t.p_random_subset:.3g}  p_perm {t.p_permuted_index:.3g}  "
+                         f"collateral {_f(t.collateral_kl_base, '.4g')}")
+    rec = r.recruitment
+    if rec is not None:
+        qs = ", ".join(f"{k} {_f(v, '+.3f')}" for k, v in rec.spearman_rho_quartiles.items())
+        lines += ["", f"Recruitment ({rec.n_passages} Base passages, {rec.n_tokens} tokens): Spearman rho(Base peak "
+                      f"|a|, neuron diff norm) {_f(rec.spearman_rho, '+.3f')} ({qs}); median within-layer Base-peak "
+                      f"percentile of the top-1% moved {_f(rec.median_base_peak_percentile_top1pct, '.1f')}, top-5% "
+                      f"{_f(rec.median_base_peak_percentile_top5pct, '.1f')}"]
+    ig = r.integrity
+    lines += ["", f"Weights restored bit for bit: base {'YES' if ig['base_restored_bit_for_bit'] else 'NO'}, target "
+                  f"{'YES' if ig['target_restored_bit_for_bit'] else 'NO'} (sha256 {ig['base_sha256_after'][:16]} / "
+                  f"{ig['target_sha256_after'][:16]})"]
+    lines += [f"warning: {w}" for w in r.warnings]
+    lines += ["", r.caveat]
+    return "\n".join(lines)
+
+
+def _cmd_transplant(args: argparse.Namespace) -> int:
+    from assay.analysis.audit import _format_prompts
+    from assay.analysis.transplant import DEFAULT_TARGET_PROMPTS, DEFAULT_TARGET_QUESTIONS, audit_transplant
+
+    fracs = _floats(args.k_fracs, "--k-fracs")
+    if any(not 0 < f <= 1 for f in fracs):
+        raise CLIError("--k-fracs: every fraction must lie in (0, 1]")
+    prompts = [p for p in (args.prompt or []) if p.strip()]
+    base_texts = [t for t in (args.base_text or []) if t.strip()] or None
+    h_base, h_target = _load_pair(args)
+    if args.ut_step is not None and not 1 <= args.ut_step <= h_base.adapter.loop_steps:
+        raise CLIError(f"--ut-step must lie in 1..{h_base.adapter.loop_steps} for {h_base.family}, got {args.ut_step}")
+    if args.chat_template:
+        if getattr(h_target.tokenizer, "chat_template", None):
+            prompts = _format_prompts(h_target, prompts or list(DEFAULT_TARGET_QUESTIONS), True)
+        else:
+            _warn(args, "the target tokenizer has no chat template; prompts are used as written")
+    r = audit_transplant(h_base, h_target, target_prompts=prompts or list(DEFAULT_TARGET_PROMPTS),
+                         base_texts=base_texts, k_fracs=fracs, n_controls=args.n_controls,
+                         run_necessity=not args.no_necessity, run_depth_quartiles=not args.no_quartiles,
+                         run_neuron_transplant=not args.no_neurons, run_recruitment=not args.no_recruitment,
+                         chunk_rows=args.chunk_rows, ut_step=args.ut_step, seed=args.seed)
+    lb = "tiny-qwen3 (random weights)" if args.tiny else h_base.name
+    lt = "tiny-qwen3 + synthetic diff" if args.tiny else (
+        f"{h_base.name} + LoRA {args.adapter}" if args.adapter else h_target.name)
+    _emit(args, r, _transplant_text(r, lb, lt))
+    if not r.restored:
+        print("assay transplant: weights were NOT restored bit for bit", file=sys.stderr)
+        return 1
+    return 0
+
+
+# ============================================================================ 10. serve
+def _cmd_serve(args: argparse.Namespace) -> int:
+    from assay.web.server import LOOPBACK_HOSTS, load_preload, serve
+
+    if args.host not in LOOPBACK_HOSTS:
+        raise CLIError(f"--host {args.host!r} is refused: the workbench is local only "
+                       f"({', '.join(LOOPBACK_HOSTS)}) and is never exposed to a network")
+    preload = []
+    for path in args.preload or []:
+        try:
+            preload.append(load_preload(path))
+        except (OSError, ValueError) as e:
+            raise CLIError(f"--preload {path}: {e}") from None
+    return serve(args.host, args.port, preload=preload, open_browser=not args.no_browser,
+                 trust_remote_code=args.trust_remote_code, allow_pickle=args.allow_pickle)
+
+
+# ============================================================================ parser
+def build_parser() -> argparse.ArgumentParser:
+    from assay import __version__
+
+    p = argparse.ArgumentParser(prog="assay", description="Falsification-first mechanistic interpretability and "
+                                "neuron-level auditing for open-weight LLMs.")
+    p.add_argument("--version", action="version", version=f"assay {__version__}")
+    sub = p.add_subparsers(dest="command", metavar="<command>")
+
+    def model_flags(q: argparse.ArgumentParser, default_model: str = DEFAULT_MODEL,
+                    adapter_help: str = "PEFT LoRA adapter (adapter_config.json + adapter_model.safetensors) merged "
+                                        "into the weights; never unpickled") -> None:
+        g = q.add_argument_group("model and output")
+        g.add_argument("--model", default=default_model,
+                       help=f"Hugging Face id, https://huggingface.co/<owner>/<repo> URL or local checkpoint "
+                            f"directory (default {default_model})")
+        g.add_argument("--revision", default=None, help="model revision (branch, tag or commit)")
+        g.add_argument("--tokenizer", metavar="HF_ID_URL_OR_PATH", default=None,
+                       help="load the tokenizer from here instead of from --model")
+        g.add_argument("--adapter", metavar="HF_ID_URL_OR_PATH", default=None, help=adapter_help)
+        g.add_argument("--adapter-revision", metavar="REV", default=None, help="revision of --adapter")
+        g.add_argument("--family", metavar="NAME", default=None,
+                       help="architecture family (e.g. qwen3, llama, gpt2) when auto-detection fails")
+        g.add_argument("--device", default="cpu", help="cpu (default) or cuda")
+        g.add_argument("--dtype", default="auto", choices=["auto", "float32", "bfloat16", "float16", "float64"],
+                       help="auto (default): float32 if it fits in 60%% of RAM, else bfloat16")
+        g.add_argument("--safetensors-only", action="store_true",
+                       help="refuse pickled .bin weights (now the default; kept for compatibility)")
+        g.add_argument("--allow-pickle", action="store_true",
+                       help="allow pickled .bin/.pt model weights (only for checkpoints you trust)")
+        g.add_argument("--trust-remote-code", action="store_true",
+                       help="run the checkpoint's own Python code (off by default)")
+        g.add_argument("--json", action="store_true", help="print the full result as strict JSON")
+        g.add_argument("--out", metavar="PATH", help="also write the JSON result to PATH")
+        g.add_argument("--tiny", action="store_true", help=argparse.SUPPRESS)
+
+    batch_help = "conditions per batched forward (memory grows with it; results do not)"
+    chunk_help = "rows unembedded at a time (peak logits memory about 2 x rows x vocab floats; results do not change)"
+
+    ad = sub.add_parser("audit", help="4-axis recipe audit: natural range, random neurons, rotated mixtures, "
+                                      "position split")
+    ad.add_argument("recipe", help='e.g. "L13N7956-1.0 L14N8949+1.0", or a local Neuronary-style .json file')
+    ad.add_argument("--prompt", action="append", help='steering prompt (repeatable; default "Who are you?")')
+    ad.add_argument("--chat-template", action="store_true", help="wrap prompts in the model's chat template")
+    ad.add_argument("--n-controls", type=_int_in(1, 10_000), default=19, help="random same-layer neuron controls")
+    ad.add_argument("--n-mixtures", type=_int_in(1, 10_000), default=19, help="norm-matched Haar-rotated mixtures")
+    ad.add_argument("--gen-tokens", type=_int_in(2, 1024), default=24, help="generated tokens for the position split")
+    ad.add_argument("--no-position-split", action="store_true", help="skip axis (d)")
+    ad.add_argument("--condition-batch-size", type=_int_in(1, 256), default=8, help=batch_help)
+    ad.add_argument("--chunk-rows", type=_int_in(1, 1_000_000), default=64, help=chunk_help)
+    ad.add_argument("--seed", type=int, default=0)
+    model_flags(ad)
+    ad.set_defaults(func=_cmd_audit)
+
+    ab = sub.add_parser("ablate", help="ablation effect vs matched random same-layer neurons (exchangeable own-top-K "
+                                       "null by default)")
+    ab.add_argument("ref", help='e.g. "L16 N570 +" (the pole sets which side counts as firing)')
+    ab.add_argument("--text", action="append", help="passage (repeatable; default: 12 built-in held-out passages)")
+    ab.add_argument("--metric", choices=["kl", "loss"], default="kl")
+    ab.add_argument("--focus", choices=["own_top_k", "all"], default="own_top_k",
+                    help="own_top_k (default): every neuron scored at its own top-K firing positions; all: every "
+                         "next-token position")
+    ab.add_argument("--mode", choices=["mean", "zero"], default="mean", help="clamp to the mean (default) or zero")
+    ab.add_argument("--n-controls", type=_int_in(1, 10_000), default=19)
+    ab.add_argument("--seed", type=int, default=0)
+    model_flags(ab)
+    ab.set_defaults(func=_cmd_ablate)
+
+    st = sub.add_parser("steer", help="signed dose steering (-dose / 0 / +dose) with the next-token top-k shift")
+    st.add_argument("ref", help='e.g. "L16 N570 +1.3" (a value on the ref sets the dose)')
+    st.add_argument("--prompt", default="Who are you?")
+    st.add_argument("--dose", type=_positive_float, default=None,
+                    help="dose magnitude in residual-norm units (default: the ref's value, else 1)")
+    st.add_argument("--chat-template", action="store_true", help="wrap the prompt in the model's chat template")
+    st.add_argument("--max-new-tokens", type=_int_in(1, 1024), default=32)
+    st.add_argument("--top-k", type=_int_in(1, 100), default=10)
+    model_flags(st)
+    st.set_defaults(func=_cmd_steer)
+
+    ph = sub.add_parser("phase", help="dose-response curve of a recipe, or the dose landscape of a neuron pair")
+    phs = ph.add_subparsers(dest="subaction", required=True, metavar="<curve|landscape>")
+    pc = phs.add_parser("curve", help="sweep one recipe over signed multipliers against rotated mixtures")
+    pc.add_argument("recipe", help='e.g. "L24 N1796 +1.0" (the dose at alpha = 1)')
+    pc.add_argument("--scales", help='comma-separated multipliers (default "-2,-1,-0.5,-0.25,0,0.25,0.5,1,2"; '
+                                     "0 is always added)")
+    pc.add_argument("--prompt", action="append", help="steering prompt (repeatable; default: 3 built-in prompts)")
+    pc.add_argument("--chat-template", action="store_true", help="wrap prompts in the model's chat template")
+    pc.add_argument("--n-mixtures", type=_int_in(1, 10_000), default=19, help="norm-matched rotated mixtures")
+    pc.add_argument("--fluency-wall", type=_positive_float, default=1.5, help="held-out perplexity ratio wall")
+    pc.add_argument("--condition-batch-size", type=_int_in(1, 256), default=8, help=batch_help)
+    pc.add_argument("--chunk-rows", type=_int_in(1, 1_000_000), default=64, help=chunk_help)
+    pc.add_argument("--seed", type=int, default=0)
+    model_flags(pc)
+    pc.set_defaults(func=_cmd_phase)
+    pl = phs.add_parser("landscape", help="the double-gated synergy test at every cell of a signed 2D dose grid")
+    pl.add_argument("neuron_a", help='e.g. "L9 N8 -1.0"')
+    pl.add_argument("neuron_b", help='e.g. "L10 N17 +1.0"')
+    pl.add_argument("--doses-a", default="-1,-0.5,0,0.5,1")
+    pl.add_argument("--doses-b", default="-1,-0.5,0,0.5,1")
+    pl.add_argument("--focus", choices=["all", "last"], default="all")
+    pl.add_argument("--n-controls", type=_int_in(1, 10_000), default=19)
+    pl.add_argument("--fluency-wall", type=_positive_float, default=1.5)
+    pl.add_argument("--condition-batch-size", type=_int_in(1, 256), default=8, help=batch_help)
+    pl.add_argument("--seed", type=int, default=0)
+    model_flags(pl)
+    pl.set_defaults(func=_cmd_phase)
+
+    ix = sub.add_parser("interactions", help="norm-folded weight coupling, or double-gated causal pair synergy")
+    ixs = ix.add_subparsers(dest="subaction", required=True, metavar="<coupled|synergy>")
+    cp = ixs.add_parser("coupled", help="top weight-space coupled pairs between two layers (weights only)")
+    cp.add_argument("--src-layer", type=_int_in(0, 100_000), required=True)
+    cp.add_argument("--dst-layer", type=_int_in(0, 100_000), help="default: src-layer + 1")
+    cp.add_argument("--src-neurons", help='"5", "5, 9" or "5-8" (default: every neuron)')
+    cp.add_argument("--pole", choices=["+", "-"], default="+")
+    cp.add_argument("--metric", choices=["cosine", "product"], default="cosine")
+    cp.add_argument("--k", type=_int_in(1, 100_000), default=25)
+    model_flags(cp)
+    cp.set_defaults(func=_cmd_interactions)
+    sy = ixs.add_parser("synergy", help="do two neuron edits add up? (against random pairs at the same doses)")
+    sy.add_argument("neuron_a", help='e.g. "L0 N3 +1.5"')
+    sy.add_argument("neuron_b", help='e.g. "L1 N7 +0.5"')
+    sy.add_argument("--focus", choices=["all", "last"], default="all")
+    sy.add_argument("--n-controls", type=_int_in(1, 10_000), default=19)
+    sy.add_argument("--seed", type=int, default=0)
+    model_flags(sy)
+    sy.set_defaults(func=_cmd_interactions)
+
+    dc = sub.add_parser("decompose", help="contrastive / persona vector -> sparse MLP neurons vs a Haar-rotated "
+                                          "basis and random neurons")
+    dc.add_argument("--layer", type=_int_in(0, 100_000), required=True, help="target layer of the contrastive vector")
+    dc.add_argument("--preset", choices=["injection"], help="prompt injection vs matched benign prompts")
+    dc.add_argument("--pos-file", metavar="PATH", help="positive prompts, one per non-empty line")
+    dc.add_argument("--neg-file", metavar="PATH", help="negative prompts, one per non-empty line")
+    dc.add_argument("--roles-json", metavar="PATH",
+                    help='{"role": {"pos": [...], "neg": [...]}, ...}: one decomposition per role plus the '
+                         "shared-vs-specific split")
+    dc.add_argument("--k", type=_int_in(1, 100_000), default=50)
+    dc.add_argument("--scale", type=_finite_float, default=1.0,
+                    help="median residual-norm units at the target layer (default 1.0; >= 1.5 saturates the final "
+                         "norm)")
+    dc.add_argument("--scope", choices=["up_to_layer", "single_layer"], default="up_to_layer")
+    dc.add_argument("--position", choices=["last", "mean"], default="last")
+    dc.add_argument("--n-rotations", type=_int_in(1, 1000), default=5)
+    dc.add_argument("--n-random", type=_int_in(1, 1000), default=5)
+    dc.add_argument("--gen-tokens", type=_int_in(1, 1024), default=20)
+    dc.add_argument("--seed", type=int, default=0)
+    model_flags(dc)
+    dc.set_defaults(func=_cmd_decompose)
+
+    os_ = sub.add_parser("oscilloscope", help="SwiGLU gate/up attribution, radial-projected unembedding meter and "
+                                              "circuit neighbours of one neuron")
+    os_.add_argument("ref", help='e.g. "L24 N1796 +"')
+    os_.add_argument("--text", default=None, help="text to trace (default: a built-in 3-sentence passage)")
+    os_.add_argument("--span", type=_int_in(1, 6), default=2, help="layers searched for neighbours (1..6)")
+    os_.add_argument("--k", type=_int_in(1, 20), default=5, help="neighbours per direction (1..20)")
+    os_.add_argument("--max-tokens", type=_int_in(8, 256), default=96, help="token cap on the text (8..256)")
+    model_flags(os_)
+    os_.set_defaults(func=_cmd_oscilloscope)
+
+    vf = sub.add_parser("verify", help="compile a neuron procedure into down_proj; prove hook == weights and "
+                                       "bit-for-bit SHA-256 restoration")
+    vf.add_argument("ref", help='layer and neurons, e.g. "L10 N5" or "L10 N5,9,12-15"')
+    vf.add_argument("--mode", choices=["add", "mul", "clamp", "mean"], default="add")
+    vf.add_argument("--value", type=_finite_float, default=None,
+                    help="add: dose in residual-norm units; mul: factor; clamp: raw activation (default 1; none for "
+                         "mean)")
+    vf.add_argument("--text", action="append", help="passage (repeatable; default: 12 built-in held-out passages)")
+    vf.add_argument("--n-controls", type=_int_in(0, 10_000), default=19,
+                    help="random same-size same-layer edits to rank against (0 skips)")
+    vf.add_argument("--seed", type=int, default=0)
+    model_flags(vf)
+    vf.set_defaults(func=_cmd_verify)
+
+    tp = sub.add_parser("transplant", help="diff a Base and a fine-tuned Target checkpoint; transplant components, "
+                                           "depth quartiles and top-k%% neurons against nulls")
+    tp.add_argument("--target", metavar="HF_ID_URL_OR_PATH", default=None,
+                    help="the fine-tuned Target checkpoint (same architecture as --model)")
+    tp.add_argument("--target-revision", metavar="REV", default=None, help="revision of --target")
+    tp.add_argument("--target-tokenizer", metavar="HF_ID_URL_OR_PATH", default=None,
+                    help="tokenizer whose chat template --chat-template uses (default: the Base tokenizer); token ids "
+                         "always come from the Base tokenizer")
+    tp.add_argument("--prompt", action="append",
+                    help="target prompt where Base and Target differ (repeatable; default: 8 built-in instructions)")
+    tp.add_argument("--base-text", action="append",
+                    help="pretraining-style text for collateral drift (repeatable; default: 12 held-out passages)")
+    tp.add_argument("--chat-template", action="store_true",
+                    help="wrap the prompts in the target tokenizer's chat template")
+    tp.add_argument("--k-fracs", default="0.01,0.05,0.10,0.25",
+                    help='top-k%% neuron fractions (default "0.01,0.05,0.10,0.25")')
+    tp.add_argument("--n-controls", type=_int_in(1, 10_000), default=19, help="draws per neuron null")
+    tp.add_argument("--no-necessity", action="store_true", help="skip the knockout (Target - dW) runs")
+    tp.add_argument("--no-neurons", action="store_true", help="skip the top-k%% neuron transplants")
+    tp.add_argument("--no-quartiles", action="store_true", help="skip the depth quartiles")
+    tp.add_argument("--no-recruitment", action="store_true", help="skip the dormant-vs-active recruitment analysis")
+    tp.add_argument("--chunk-rows", type=_int_in(1, 1_000_000), default=64, help=chunk_help)
+    tp.add_argument("--ut-step", type=_int_in(1, 128), default=None,
+                    help="recurrent pass to score on looped transformers (1..total_ut_steps; default: final pass)")
+    tp.add_argument("--seed", type=int, default=0)
+    model_flags(tp, default_model=DEFAULT_TRANSPLANT_BASE,
+                adapter_help="PEFT LoRA adapter merged onto a copy of --model to make the Target (instead of "
+                             "--target); never unpickled")
+    tp.set_defaults(func=_cmd_transplant)
+
+    sv = sub.add_parser("serve", aliases=["ui"], help="local web workbench on 127.0.0.1 (alias: ui)",
+                        description="Serve the workbench on a loopback address only. Jobs run one at a time and the "
+                                    "last loaded model (or Base + Target pair) stays in memory.")
+    sv.add_argument("--port", type=_int_in(0, 65535), default=7860, help="TCP port (default 7860; 0: any free port)")
+    sv.add_argument("--host", default="127.0.0.1",
+                    help="127.0.0.1 (default), ::1 or localhost; any other address is refused")
+    sv.add_argument("--no-browser", action="store_true", help="do not open the default web browser")
+    sv.add_argument("--preload", action="append", metavar="PATH",
+                    help="an `assay --json` output file to show in the workbench at start (repeatable)")
+    sv.add_argument("--trust-remote-code", action="store_true",
+                    help="let workbench jobs run checkpoint code (off by default)")
+    sv.add_argument("--allow-pickle", action="store_true",
+                    help="let workbench jobs load pickled .bin/.pt weights (off by default)")
+    sv.set_defaults(func=_cmd_serve)
+    return p
+
+
+_NUMERIC_FLAGS = ("--scales", "--doses-a", "--doses-b", "--value", "--scale", "--dose")
+_NEGATIVE_VALUE = re.compile(r"^-(?:[0-9.]|inf|nan)", re.IGNORECASE)
+
+
+def _join_dose_values(argv: list[str]) -> list[str]:
+    """``--scales -1,-0.5,0`` -> ``--scales=-1,-0.5,0``: argparse would read ``-1,``, ``-1e-3`` or ``-inf`` as an option
+    (the value is then validated, so ``--value -inf`` gets a clear "must be finite" error)."""
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in _NUMERIC_FLAGS and i + 1 < len(argv) and _NEGATIVE_VALUE.match(argv[i + 1]):
+            out.append(f"{a}={argv[i + 1]}")
+            i += 2
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+def _safe_streams() -> None:
+    """Never die on a character the console cannot encode (token strings can be any Unicode)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def _exit_code(code: Any) -> int:
+    if code is None:
+        return 0
+    return code if isinstance(code, int) else 2
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Run the CLI; returns the exit code (0 ok, 1 failed run, 2 bad arguments) and never prints a traceback."""
+    _safe_streams()
+    parser = build_parser()
+    try:
+        args = parser.parse_args(_join_dose_values(list(sys.argv[1:] if argv is None else argv)))
+    except SystemExit as e:  # --help / --version (0) and argparse usage errors (2), already printed
+        return _exit_code(e.code)
+    if not getattr(args, "func", None):
+        parser.print_help()
+        return 0
+    cmd = " ".join(x for x in (args.command, getattr(args, "subaction", None)) if x)
+    try:
+        _check_out(args)
+        return int(args.func(args) or 0)
+    except CLIError as e:
+        print(f"assay {cmd}: {e}", file=sys.stderr)
+        return 2
+    except IndexError as e:  # a layer or neuron index outside the loaded model: a bad argument, not a failed run
+        if os.environ.get("ASSAY_DEBUG"):
+            raise
+        print(f"assay {cmd}: {str(e).strip() or 'index out of range'}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print(f"assay {cmd}: interrupted", file=sys.stderr)
+        return 130
+    except Exception as e:  # noqa: BLE001 - the CLI's contract is a clean message, never a traceback
+        if os.environ.get("ASSAY_DEBUG"):
+            raise
+        msg = str(e).strip() or type(e).__name__
+        if not _is_handled(e):
+            msg = f"unexpected {type(e).__name__}: {msg}"
+        print(f"assay {cmd}: {msg}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

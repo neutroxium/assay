@@ -1,0 +1,47 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "assay"
+version = "0.4.0"
+description = "Falsification-first mechanistic interpretability and neuron-level auditing for open-weight LLMs"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+authors = [{ name = "neutrox" }]
+dependencies = [
+    "torch",
+    "transformers>=5.2",
+    "numpy",
+    "safetensors",
+    "huggingface_hub>=0.24",
+]
+
+[project.optional-dependencies]
+dev = ["pytest", "scipy", "ruff>=0.8"]
+corpus = ["datasets"]
+
+[project.scripts]
+assay = "assay.cli:main"
+
+[tool.hatch.build.targets.wheel]
+# Hatch ships every non-ignored file under the package, so the workbench's web/static/ files need no extra entry.
+packages = ["src/assay"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["hf-cache", ".claude"]
+
+[tool.ruff.lint]
+# Explicit so CI does not change behaviour when ruff's defaults change.
+select = ["E4", "E7", "E9", "F", "I", "B", "UP"]
+ignore = ["E731", "E741", "B905"]  # lambdas, `l` for layer, zip(strict=) everywhere
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["B011", "E402"]  # importorskip before imports

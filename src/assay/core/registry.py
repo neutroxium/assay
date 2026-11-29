@@ -1,0 +1,428 @@
+"""Model-family adapters.
+
+An :class:`Adapter` answers "where does X live?" for one loaded causal LM:
+decoder layers, the MLP of each layer, the MLP output projection (``down_proj``
+or equivalent) whose *input* is the neuron activation vector, the MLP input
+weights, the final norm, the unembedding (``lm_head``) and the token embedding.
+
+Canonical weight shapes returned by the adapter (regardless of whether the
+family stores them as ``nn.Linear`` or GPT-2 style ``Conv1D``)::
+
+    w_gate(layer) -> Tensor[d_mlp, d_model] or None (non-gated MLP)
+    w_up(layer)   -> Tensor[d_mlp, d_model]
+    w_down(layer) -> Tensor[d_model, d_mlp]
+
+The neuron activation at layer L is the input of ``down_proj(L)``:
+
+* gated families (Qwen3, Qwen3.5, Llama, Mistral, Gemma2/3, OLMo):
+  ``act_fn(gate_proj(x)) * up_proj(x)``
+* GPT-2 / GPT-NeoX (Pythia): ``act(c_fc(x))`` / ``act(dense_h_to_4h(x))``
+
+so that the MLP output is ``W_down @ a (+ b_down)`` and neuron ``n`` writes
+``a[n] * W_down[:, n]`` into the residual stream (for Gemma, followed by the
+post-feedforward RMSNorm).
+
+Detection is automatic (:func:`get_adapter`) from the model class name /
+``config.model_type``, with a structural fallback for unknown llama-like models.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+import torch
+from torch import nn
+
+__all__ = [
+    "FamilySpec",
+    "Adapter",
+    "FAMILIES",
+    "get_adapter",
+    "detect_family",
+    "register_family",
+]
+
+
+@dataclass(frozen=True)
+class FamilySpec:
+    """Attribute paths (dotted, relative to the causal-LM module) for a family.
+
+    Each ``*_paths`` entry is a tuple of candidates; the first that resolves wins.
+    """
+
+    name: str
+    layers_paths: tuple[str, ...]
+    mlp_attr: str
+    down_attr: str
+    up_attr: str
+    gate_attr: str | None
+    act_attr: str
+    norm_paths: tuple[str, ...]
+    embed_paths: tuple[str, ...]
+    lm_head_paths: tuple[str, ...]
+    conv1d: bool = False          # GPT-2 Conv1D: weight stored as [in, out]
+    gated: bool = True
+    parallel_residual: bool = False
+    post_mlp_norm_attr: str | None = None   # Gemma2/3 post_feedforward_layernorm
+    model_types: tuple[str, ...] = ()
+    class_prefixes: tuple[str, ...] = ()
+
+
+_LLAMA_LIKE = dict(
+    layers_paths=("model.layers", "model.language_model.layers", "language_model.model.layers"),
+    mlp_attr="mlp",
+    down_attr="down_proj",
+    up_attr="up_proj",
+    gate_attr="gate_proj",
+    act_attr="act_fn",
+    norm_paths=("model.norm", "model.language_model.norm", "language_model.model.norm"),
+    embed_paths=(
+        "model.embed_tokens",
+        "model.language_model.embed_tokens",
+        "language_model.model.embed_tokens",
+    ),
+    lm_head_paths=("lm_head", "language_model.lm_head"),
+)
+
+FAMILIES: dict[str, FamilySpec] = {}
+
+
+def register_family(spec: FamilySpec) -> FamilySpec:
+    """Register (or override) a family spec. Later registrations win."""
+    FAMILIES[spec.name] = spec
+    return spec
+
+
+register_family(FamilySpec(name="qwen3", model_types=("qwen3",), class_prefixes=("Qwen3For",), **_LLAMA_LIKE))
+register_family(
+    FamilySpec(
+        name="qwen3_5",
+        model_types=("qwen3_5", "qwen3_5_text"),
+        class_prefixes=("Qwen3_5For",),
+        **_LLAMA_LIKE,
+    )
+)
+register_family(FamilySpec(name="qwen2", model_types=("qwen2",), class_prefixes=("Qwen2For",), **_LLAMA_LIKE))
+register_family(FamilySpec(name="llama", model_types=("llama",), class_prefixes=("LlamaFor",), **_LLAMA_LIKE))
+register_family(FamilySpec(name="mistral", model_types=("mistral",), class_prefixes=("MistralFor",), **_LLAMA_LIKE))
+register_family(
+    FamilySpec(
+        name="olmo",
+        model_types=("olmo", "olmo2", "olmo3"),
+        class_prefixes=("OlmoFor", "Olmo2For", "Olmo3For"),
+        post_mlp_norm_attr="post_feedforward_layernorm",  # OLMo2/3 only; absent on OLMo v1
+        **_LLAMA_LIKE,
+    )
+)
+register_family(
+    FamilySpec(
+        name="ouro",
+        model_types=("ouro",),
+        class_prefixes=("OuroFor",),
+        post_mlp_norm_attr="post_attention_layernorm_2",
+        **_LLAMA_LIKE,
+    )
+)
+register_family(
+    FamilySpec(
+        name="gemma",
+        model_types=("gemma",),
+        class_prefixes=("GemmaFor",),
+        **_LLAMA_LIKE,
+    )
+)
+register_family(
+    FamilySpec(
+        name="gemma2",
+        model_types=("gemma2",),
+        class_prefixes=("Gemma2For",),
+        post_mlp_norm_attr="post_feedforward_layernorm",
+        **_LLAMA_LIKE,
+    )
+)
+register_family(
+    FamilySpec(
+        name="gemma3",
+        model_types=("gemma3", "gemma3_text"),
+        class_prefixes=("Gemma3For",),
+        post_mlp_norm_attr="post_feedforward_layernorm",
+        **_LLAMA_LIKE,
+    )
+)
+register_family(
+    FamilySpec(
+        name="gpt2",
+        model_types=("gpt2",),
+        class_prefixes=("GPT2",),
+        layers_paths=("transformer.h",),
+        mlp_attr="mlp",
+        down_attr="c_proj",
+        up_attr="c_fc",
+        gate_attr=None,
+        act_attr="act",
+        norm_paths=("transformer.ln_f",),
+        embed_paths=("transformer.wte",),
+        lm_head_paths=("lm_head",),
+        conv1d=True,
+        gated=False,
+    )
+)
+register_family(
+    FamilySpec(
+        name="gpt_neox",
+        model_types=("gpt_neox",),
+        class_prefixes=("GPTNeoX",),
+        layers_paths=("gpt_neox.layers",),
+        mlp_attr="mlp",
+        down_attr="dense_4h_to_h",
+        up_attr="dense_h_to_4h",
+        gate_attr=None,
+        act_attr="act",
+        norm_paths=("gpt_neox.final_layer_norm",),
+        embed_paths=("gpt_neox.embed_in",),
+        lm_head_paths=("lm_head", "embed_out"),
+        gated=False,
+        parallel_residual=True,  # actual value read from config at runtime
+    )
+)
+
+# aliases accepted by detect_family / tiny_model
+FAMILY_ALIASES = {
+    "pythia": "gpt_neox",
+    "neox": "gpt_neox",
+    "gptneox": "gpt_neox",
+    "qwen3.5": "qwen3_5",
+    "qwen35": "qwen3_5",
+    "olmo2": "olmo",
+    "olmo3": "olmo",
+    "gemma3_text": "gemma3",
+    "qwen3_5_text": "qwen3_5",
+}
+
+
+def _resolve(root: nn.Module, path: str) -> Any:
+    obj: Any = root
+    for part in path.split("."):
+        if not hasattr(obj, part):
+            return None
+        obj = getattr(obj, part)
+    return obj
+
+
+def _first(root: nn.Module, paths: tuple[str, ...]) -> tuple[str, Any] | tuple[None, None]:
+    for p in paths:
+        obj = _resolve(root, p)
+        if obj is not None:
+            return p, obj
+    return None, None
+
+
+def detect_family(model: nn.Module) -> str:
+    """Return the registered family name for a causal-LM module.
+
+    Order: class-name prefix, then ``config.model_type``, then a structural probe
+    (``model.layers[i].mlp.{gate,up,down}_proj`` -> "llama").
+    """
+    cls = type(model).__name__
+    for spec in FAMILIES.values():
+        if any(cls.startswith(p) for p in spec.class_prefixes):
+            return spec.name
+    cfg = getattr(model, "config", None)
+    mt = getattr(cfg, "model_type", None)
+    if mt:
+        mt = FAMILY_ALIASES.get(mt, mt)
+        for spec in FAMILIES.values():
+            if mt == spec.name or mt in spec.model_types:
+                return spec.name
+    # structural fallback
+    for name, spec in FAMILIES.items():
+        _, layers = _first(model, spec.layers_paths)
+        if isinstance(layers, nn.ModuleList) and len(layers) > 0:
+            mlp = getattr(layers[0], spec.mlp_attr, None)
+            if mlp is not None and hasattr(mlp, spec.down_attr) and hasattr(mlp, spec.up_attr):
+                if spec.gate_attr is None or hasattr(mlp, spec.gate_attr):
+                    return name
+    raise ValueError(
+        f"Unsupported model class {cls} (model_type={mt!r}). "
+        f"Known families: {sorted(FAMILIES)}. Register one with assay.core.registry.register_family."
+    )
+
+
+@dataclass
+class Adapter:
+    """Resolved family adapter bound to one model instance."""
+
+    spec: FamilySpec
+    model: nn.Module
+    layers_path: str = ""
+    _layers: nn.ModuleList | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        path, layers = _first(self.model, self.spec.layers_paths)
+        if layers is None:
+            raise ValueError(f"Could not find decoder layers for family {self.spec.name} in {type(self.model).__name__}")
+        self.layers_path = path
+        self._layers = layers
+
+    # ------------------------------------------------------------------ basics
+    @property
+    def family(self) -> str:
+        return self.spec.name
+
+    @property
+    def gated(self) -> bool:
+        return self.spec.gated
+
+    @property
+    def conv1d(self) -> bool:
+        return self.spec.conv1d
+
+    @property
+    def config(self) -> Any:
+        return getattr(self.model, "config", None)
+
+    @property
+    def text_config(self) -> Any:
+        cfg = self.config
+        return getattr(cfg, "text_config", None) or cfg
+
+    @property
+    def parallel_residual(self) -> bool:
+        if self.spec.name == "gpt_neox":
+            return bool(getattr(self.text_config, "use_parallel_residual", True))
+        return self.spec.parallel_residual
+
+    @property
+    def has_post_mlp_norm(self) -> bool:
+        a = self.spec.post_mlp_norm_attr
+        return a is not None and getattr(self.layers()[0], a, None) is not None
+
+    @property
+    def loop_steps(self) -> int:
+        """Recurrent passes through ``layers`` per forward (1 for standard transformers; e.g. 4 for Ouro LoopLM)."""
+        v = getattr(self.text_config, "total_ut_steps", None)
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+            return 1
+        return int(v)
+
+    def layers(self) -> nn.ModuleList:
+        assert self._layers is not None
+        return self._layers
+
+    @property
+    def n_layers(self) -> int:
+        return len(self.layers())
+
+    def layer(self, i: int) -> nn.Module:
+        return self.layers()[i]
+
+    def mlp(self, i: int) -> nn.Module:
+        return getattr(self.layer(i), self.spec.mlp_attr)
+
+    def down_proj(self, i: int) -> nn.Module:
+        """Module whose forward *input* is the neuron activation vector [.., d_mlp]."""
+        return getattr(self.mlp(i), self.spec.down_attr)
+
+    def up_proj(self, i: int) -> nn.Module:
+        return getattr(self.mlp(i), self.spec.up_attr)
+
+    def gate_proj(self, i: int) -> nn.Module | None:
+        if self.spec.gate_attr is None:
+            return None
+        return getattr(self.mlp(i), self.spec.gate_attr)
+
+    def act_fn(self, i: int) -> nn.Module:
+        return getattr(self.mlp(i), self.spec.act_attr)
+
+    def post_mlp_norm(self, i: int) -> nn.Module | None:
+        a = self.spec.post_mlp_norm_attr
+        return getattr(self.layer(i), a, None) if a else None
+
+    # ----------------------------------------------------------------- weights
+    def _canon_in(self, mod: nn.Module) -> torch.Tensor:
+        # returns [d_mlp, d_model]
+        w = mod.weight
+        return w.t() if self.spec.conv1d else w
+
+    def w_gate(self, i: int) -> torch.Tensor | None:
+        g = self.gate_proj(i)
+        return None if g is None else self._canon_in(g)
+
+    def w_up(self, i: int) -> torch.Tensor:
+        return self._canon_in(self.up_proj(i))
+
+    def w_down(self, i: int) -> torch.Tensor:
+        """[d_model, d_mlp] view (no copy) of the output projection weight."""
+        w = self.down_proj(i).weight
+        return w.t() if self.spec.conv1d else w
+
+    def b_down(self, i: int) -> torch.Tensor | None:
+        return getattr(self.down_proj(i), "bias", None)
+
+    @property
+    def d_mlp(self) -> int:
+        return int(self.w_down(0).shape[1])
+
+    @property
+    def d_model(self) -> int:
+        return int(self.w_down(0).shape[0])
+
+    # ------------------------------------------------------- norm / embed / head
+    def final_norm(self) -> nn.Module:
+        _, m = _first(self.model, self.spec.norm_paths)
+        if m is None:
+            raise ValueError("final norm not found")
+        return m
+
+    def embed(self) -> nn.Module:
+        _, m = _first(self.model, self.spec.embed_paths)
+        if m is None:
+            raise ValueError("embedding not found")
+        return m
+
+    def lm_head(self) -> nn.Module:
+        _, m = _first(self.model, self.spec.lm_head_paths)
+        if m is None:
+            raise ValueError("lm_head not found")
+        return m
+
+    @property
+    def tied(self) -> bool:
+        """True if lm_head shares storage with the input embedding."""
+        try:
+            return self.lm_head().weight.data_ptr() == self.embed().weight.data_ptr()
+        except Exception:
+            return False
+
+    def ensure_tied(self, tie: bool) -> bool:
+        """If ``tie`` and the head is not yet tied, tie lm_head to the embedding.
+
+        Returns True if weights are tied afterwards.
+        """
+        if tie and not self.tied:
+            head, emb = self.lm_head(), self.embed()
+            if head.weight.shape == emb.weight.shape:
+                head.weight = emb.weight
+        return self.tied
+
+    @property
+    def logit_softcap(self) -> float | None:
+        v = getattr(self.text_config, "final_logit_softcapping", None)
+        return float(v) if v else None
+
+    def unembed(self, x: torch.Tensor) -> torch.Tensor:
+        """final norm + lm_head (+ Gemma final-logit softcap)."""
+        y = self.lm_head()(self.final_norm()(x))
+        cap = self.logit_softcap
+        if cap:
+            y = torch.tanh(y / cap) * cap
+        return y
+
+
+def get_adapter(model: nn.Module, family: str | None = None) -> Adapter:
+    """Build an :class:`Adapter` for ``model`` (auto-detected unless ``family`` given)."""
+    fam = FAMILY_ALIASES.get(family, family) if family else detect_family(model)
+    if fam not in FAMILIES:
+        raise ValueError(f"unknown family {family!r}; known: {sorted(FAMILIES)}")
+    return Adapter(FAMILIES[fam], model)

@@ -1,0 +1,44 @@
+name: Feature request
+description: Suggest a new method, model family or improvement.
+title: "[feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What are you trying to do, and what gets in the way today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: What should Assay do? Include API sketches if useful.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - core (models, families, hooks, engine, statistics)
+        - instrument (audit, ablate/steer, phase, interactions, oscilloscope, verify)
+        - CLI
+        - docs
+        - packaging / install
+        - other
+    validations:
+      required: true
+  - type: textarea
+    id: references
+    attributes:
+      label: References
+      description: Papers, posts or code that describe the method, if any.
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Project constraints
+      options:
+        - label: This works on CPU (a GPU may make it faster but is not required).
+        - label: This can be tested offline with the tiny models in `assay.core.testing`.

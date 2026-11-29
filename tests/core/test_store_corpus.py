@@ -1,0 +1,147 @@
+import numpy as np
+import pytest
+import torch
+
+from assay.core.corpus import Corpus, batch_windows
+from assay.core.hooks import Intervention, intervene, record
+from assay.core.norms import residual_norms, residual_unit
+from assay.core.store import ActivationStore
+
+PLANT_TOKEN = ord("Z") + 4  # ByteTokenizer id of "Z"
+
+
+def _plant(h, layer=0, neuron=7, strength=30.0):
+    """Make `neuron` fire strongly (only) on the token 'Z'."""
+    g = torch.Generator().manual_seed(123)
+    u = torch.randn(h.d_model, generator=g, dtype=torch.float64)
+    u = u / u.norm()
+    with torch.no_grad():
+        h.adapter.embed().weight[PLANT_TOKEN] = strength * u
+        gate, up = h.w_in(layer)
+        gate[neuron] = u * 3
+        up[neuron] = u * 3
+
+
+def _corpus():
+    texts = [
+        "the cat sat on the mat and looked at the bird",
+        "a quiet Zebra walked by the river",
+        "nothing to see here, just ordinary words and spaces",
+        "Zoom Zoom went the little car down the hill",
+        "numbers 1 2 3 4 5 6 7 8 9 and letters a b c",
+        "lazy afternoon with tea and biscuits; then Z.",
+    ] * 2
+    return Corpus.from_texts(texts, name="plant")
+
+
+def test_builtin_corpus():
+    c = Corpus.builtin()
+    assert len(c) >= 120
+    assert {"code", "math", "dialogue", "news", "fiction", "legal", "multilingual", "injection", "lists"} <= set(
+        c.categories
+    )
+    assert len({d["id"] for d in c}) == len(c)
+    assert len(c.filter("code")) == 10 and len(c.sample(5, seed=1)) == 5
+
+
+def test_windows_and_jsonl(tmp_path, make_tiny):
+    h = make_tiny("qwen3")
+    c = Corpus.builtin().filter("code")
+    wins = c.windows(h.tokenizer, ctx=64)
+    assert all(len(w) <= 64 and w.input_ids[0] == h.tokenizer.bos_token_id for w in wins)
+    # windows cover each doc exactly once (non-overlapping)
+    doc0 = [w for w in wins if w.doc == 0]
+    body = [t for w in doc0 for t in w.input_ids[1:]]
+    assert body == h.tokenizer.encode(c[0]["text"], add_special_tokens=False)
+    ids, mask, idx = next(batch_windows(wins, 4))
+    assert ids.shape[0] == 4 and mask.sum(1).tolist() == [len(wins[i]) for i in idx]
+    p = c.save_jsonl(tmp_path / "c.jsonl")
+    c2 = Corpus.from_jsonl(p)
+    assert c2.texts == c.texts and c2[0]["category"] == "code"
+    assert len(c.windows(h, ctx=64, max_windows=3)) == 3
+
+
+def test_store_matches_brute_force_and_planted(make_tiny, tmp_path):
+    h = make_tiny("qwen3", dtype="float32")
+    _plant(h, layer=0, neuron=7)
+    c = _corpus()
+    st = ActivationStore.build(h, c, layers=[0, 1], ctx=16, batch_size=3, k_store=16)
+    # brute force over the same windows
+    wins = c.windows(h.tokenizer, ctx=16)
+    allacts = {0: [], 1: []}
+    for ids, mask, _idx in batch_windows(wins, 5):
+        a = record(h, {"input_ids": ids, "attention_mask": mask}, layers=[0, 1])
+        valid = a["mask"].clone()
+        valid[:, 0] = False  # BOS skipped
+        for l in (0, 1):
+            allacts[l].append(a[l][valid])
+    for l in (0, 1):
+        A = torch.cat(allacts[l])
+        assert st.meta["n_tokens"] == A.shape[0]
+        np.testing.assert_allclose(st.mean(l), A.double().mean(0).numpy(), rtol=1e-5, atol=1e-6)
+        # float32: the store batches windows by 3, the brute force by 5, so padding (and the summation order of
+        # attention) differs; a few ulps of activations up to ~10 need an absolute tolerance, not rtol alone
+        np.testing.assert_allclose(st.max(l), A.max(0).values.numpy(), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(st.min(l), A.min(0).values.numpy(), rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(st.std(l), A.double().std(0, unbiased=False).numpy(), rtol=1e-4, atol=1e-6)
+        topv = A.topk(10, dim=0).values.T.numpy()
+        np.testing.assert_allclose(np.stack([[x["value"] for x in st.top_k(l, n, 10)] for n in range(h.d_mlp)]), topv, rtol=1e-5,
+                                   atol=1e-5)
+        botv = A.topk(10, dim=0, largest=False).values.T.numpy()
+        np.testing.assert_allclose(
+            np.stack([[x["value"] for x in st.top_k(l, n, 10, pole="-")] for n in range(h.d_mlp)]), botv, rtol=1e-5,
+            atol=1e-5)
+        assert st.quantiles(l).shape == (h.d_mlp, len(st.quantile_levels))
+        q = st.quantiles(l, 3)
+        assert np.all(np.diff(q) >= -1e-3)  # monotone (fp16 reservoir)
+    # planted neuron: every top hit is a 'Z', and there are exactly as many as Z tokens
+    n_z = sum(t.count("Z") for t in c.texts)
+    hits = st.top_k(0, 7, k=n_z)
+    assert len(hits) == n_z
+    assert all(x["token_id"] == PLANT_TOKEN and x["token"] == "Z" for x in hits)
+    assert hits[0]["value"] > 10 * abs(st.quantiles(0, 7)[5])  # >> median
+    assert "[[Z]]" in hits[0]["context"]
+    # the stored context maps back to the corpus window/position
+    w = wins[hits[0]["window"]]
+    assert w.input_ids[hits[0]["position"]] == PLANT_TOKEN
+    uw = [x["window"] for x in st.top_k(0, 7, k=n_z, unique_windows=True)]
+    assert len(uw) == len(set(uw)) and set(x["window"] for x in hits) <= set(uw) | set(range(len(wins)))
+    # save / load roundtrip
+    st.save(tmp_path / "store")
+    st2 = ActivationStore.load(tmp_path / "store", tokenizer=h)
+    assert st2.meta == st.meta
+    np.testing.assert_array_equal(st2.mean(0), st.mean(0))
+    assert st2.top_k(0, 7, 3) == st.top_k(0, 7, 3)
+    # mean intervention using the store
+    with intervene(h, Intervention(1, 4, "mean"), store=st2):
+        a = record(h, ["Zap"], layers=[1])
+    assert torch.allclose(a[1][0, :, 4], torch.tensor(float(st.mean(1, 4))))
+
+
+def test_residual_norms(make_tiny):
+    h = make_tiny("llama")
+    n = residual_norms(h)
+    assert n.shape == (2,) and np.all(n > 0)
+    assert residual_unit(h, 1) == float(n[1])
+    # calibration ignores active interventions
+    h2 = make_tiny("llama")
+    with intervene(h2, Intervention(0, 1, "clamp", 100.0)):
+        n2 = residual_norms(h2)
+    np.testing.assert_allclose(n2, n)
+    with pytest.raises(IndexError):
+        residual_unit(h, 5)
+
+
+def test_fineweb_reuses_larger_cache_offline(tmp_path, monkeypatch):
+    import json
+
+    from assay.core.corpus import Corpus
+
+    monkeypatch.setenv("ASSAY_CACHE_DIR", str(tmp_path))
+    d = tmp_path / "corpus"
+    d.mkdir(parents=True)
+    rows = [{"id": f"fw-{i}", "text": f"document number {i} " * 20} for i in range(5)]
+    (d / "fineweb_HuggingFaceFW_fineweb-edu_sample-10BT_5.jsonl").write_text("\n".join(json.dumps(r) for r in rows))
+    c = Corpus.fineweb(3)  # no `datasets` call: served from the 5-doc cache
+    assert [x["id"] for x in c.docs] == ["fw-0", "fw-1", "fw-2"] and c.name == "fineweb"
+    assert len(Corpus.fineweb(5)) == 5

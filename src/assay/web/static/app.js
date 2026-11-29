@@ -1,0 +1,378 @@
+/* Workbench page logic: forms, jobs, saved files, routing. Rendering lives in charts.js. */
+(function () {
+  "use strict";
+
+  const { h, badge, renderResult, detectKind } = window.AssayViews;
+  const VIEWS = ["transplant", "audit", "probe", "runs"];
+  const MAX_FILE_BYTES = 16 * 1024 * 1024;
+  const POLL_MS = 600;
+  const PENDING = new Set(["queued", "running"]);
+
+  const $ = (selector, root = document) => root.querySelector(selector);
+  const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  let session = null;
+  const watching = {}; // view -> id of the job whose progress it is showing
+  const localFiles = []; // saved --json files opened in this page; they never leave the browser
+
+  // ------------------------------------------------------------------ API
+  async function api(path, body) {
+    const options = { credentials: "same-origin", cache: "no-store", redirect: "error" };
+    if (body !== undefined) {
+      options.method = "POST";
+      options.headers = { "Content-Type": "application/json", "X-Assay-Token": session ? session.token : "" };
+      options.body = body;
+      // The page's "no-referrer" policy would make the browser send "Origin: null", which the server refuses.
+      options.referrerPolicy = "same-origin";
+    }
+    let response;
+    try {
+      response = await fetch(path, options);
+    } catch (error) {
+      throw new Error("the workbench server is not reachable (is `assay serve` still running?)");
+    }
+    const payload = await response.json().catch(() => null);
+    if (!response.ok || !payload || payload.ok !== true) {
+      const message = payload && payload.error ? payload.error : "HTTP " + response.status;
+      throw new Error(response.status === 403 ? message + " (reload the page if the server was restarted)" : message);
+    }
+    return payload;
+  }
+
+  // ------------------------------------------------------------------ results
+  const resultsOf = (view) => $(`[data-results="${view}"]`);
+  const notice = (message) => h("p", { class: "notice", role: "alert", text: message });
+
+  function exportButton(data, name) {
+    const button = h("button", { type: "button", class: "button-quiet", text: "Export JSON" });
+    button.addEventListener("click", () => {
+      const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2) + "\n"], { type: "application/json" }));
+      const stem = name.replace(/\.json$/i, "").replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 80) || "assay";
+      const link = h("a", { href: url, download: stem + ".json" });
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+    return button;
+  }
+
+  function resultBlock(data, name) {
+    const kind = detectKind(data);
+    return h("div", null,
+      h("div", { class: "result-head" },
+        h("div", null, h("h2", { text: name }),
+          h("p", { class: "subtitle", text: kind === "unknown" ? "unrecognised JSON" : kind.replace(/_/g, " ") })),
+        exportButton(data, name)),
+      renderResult(data));
+  }
+
+  // ------------------------------------------------------------------ jobs
+  const STATUS_KIND = { done: "good", error: "bad", cancelled: "warn" };
+
+  function cancelButton(id, after) {
+    const button = h("button", { type: "button", class: "button-quiet", text: "Cancel" });
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      try {
+        await api(`/api/jobs/${encodeURIComponent(id)}/cancel`, "{}");
+      } catch (error) {
+        button.title = error.message;
+      }
+      if (after) after();
+    });
+    return button;
+  }
+
+  function statusCard(job) {
+    const log = (job.log || []).map((l) => (l.level === "info" ? "" : l.level.toUpperCase() + ": ") + l.message);
+    const seconds = typeof job.elapsed_seconds === "number" ? job.elapsed_seconds.toFixed(1) + " s" : "";
+    const pre = h("pre", { class: "log", text: log.join("\n") });
+    const card = h("div", { class: "panel status-card" },
+      h("div", { class: "status-head" },
+        h("div", { class: "badges" }, badge(job.status, STATUS_KIND[job.status]),
+          h("span", { text: job.name }),
+          h("span", { class: "hint", text: [seconds, job.forwards ? job.forwards + " forward passes" : ""]
+            .filter(Boolean).join(" · ") })),
+        PENDING.has(job.status) ? cancelButton(job.id) : null),
+      job.error ? notice(job.error) : null,
+      job.exit_code && !job.error ? notice("The check failed (exit " + job.exit_code + "): read the result with care.")
+        : null,
+      log.length ? pre : null);
+    queueMicrotask(() => { pre.scrollTop = pre.scrollHeight; });
+    return card;
+  }
+
+  async function watch(id, view) {
+    watching[view] = id;
+    const container = resultsOf(view);
+    container.replaceChildren(h("p", { class: "hint", text: "Submitting…" }));
+    const card = h("div");
+    let shown = "";
+    while (watching[view] === id) {
+      let job;
+      try {
+        job = (await api(`/api/jobs/${encodeURIComponent(id)}`)).job;
+      } catch (error) {
+        if (watching[view] === id) container.replaceChildren(notice(error.message));
+        return;
+      }
+      if (watching[view] !== id) return;
+      const state = JSON.stringify([job.status, job.forwards, job.log.length, job.elapsed_seconds]);
+      if (state !== shown) {
+        shown = state;
+        card.replaceChildren(...(job.imported ? [] : [statusCard(job)])); // a preloaded file never ran
+        if (!card.isConnected) container.replaceChildren(card);
+      }
+      if (!PENDING.has(job.status)) {
+        if (job.result !== null && job.result !== undefined) container.appendChild(resultBlock(job.result, job.name));
+        return;
+      }
+      await sleep(POLL_MS);
+    }
+  }
+
+  // ------------------------------------------------------------------ forms
+  function collect(form) {
+    const params = {};
+    for (const field of $$("[data-param]", form)) {
+      if (field.disabled) continue;
+      const name = field.dataset.param;
+      const kind = field.dataset.kind;
+      if (kind === "flag") {
+        if (field.checked) params[name] = true;
+      } else if (kind === "bool") {
+        params[name] = field.checked;
+      } else if (kind === "lines") {
+        const lines = field.value.split(/\r?\n/).filter((line) => line.trim() !== "");
+        if (lines.length) params[name] = lines;
+      } else if (field.value.trim() !== "") {
+        params[name] = field.value.trim();
+      }
+    }
+    return params;
+  }
+
+  const transplantMode = () => $('#tp-mode input:checked').value;
+
+  function syncTransplantMode() {
+    const mode = transplantMode();
+    for (const label of $$("#view-transplant [data-mode]")) {
+      const active = label.dataset.mode.split(" ").includes(mode);
+      label.hidden = !active;
+      for (const field of $$("[data-param]", label)) field.disabled = !active;
+    }
+  }
+
+  async function submit(form) {
+    const verb = form.dataset.verb;
+    const view = form.closest(".view").id.replace("view-", "");
+    const params = collect(form);
+    if (verb === "transplant" && transplantMode() === "tiny") params.tiny = true;
+    if (verb === "decompose" && !params.pos_texts && !params.neg_texts) params.preset = "injection";
+    const button = $('button[type="submit"]', form);
+    button.disabled = true;
+    try {
+      const { job } = await api("/api/run", JSON.stringify({ verb, params }));
+      watch(job.id, view);
+      resultsOf(view).scrollIntoView({ block: "nearest" });
+    } catch (error) {
+      watching[view] = null;
+      resultsOf(view).replaceChildren(notice(error.message));
+    } finally {
+      button.disabled = false;
+    }
+  }
+
+  function setUpForms() {
+    const template = $("#model-row");
+    for (const slot of $$(".model-row")) {
+      slot.appendChild(template.content.cloneNode(true));
+      const tiny = $(".tiny-toggle", slot);
+      const fields = $$(".model-input, .dtype-input", slot);
+      const sync = () => fields.forEach((f) => { f.disabled = tiny.checked; });
+      tiny.addEventListener("change", sync);
+      sync();
+    }
+    for (const radio of $$("#tp-mode input")) radio.addEventListener("change", syncTransplantMode);
+    syncTransplantMode();
+    for (const form of $$("form[data-verb]")) {
+      form.addEventListener("submit", (event) => {
+        event.preventDefault();
+        if (session) submit(form);
+      });
+    }
+    for (const view of $$(".view")) {
+      const tabs = $$(".subtabs button[data-sub]", view);
+      for (const tab of tabs) {
+        tab.addEventListener("click", () => {
+          for (const other of tabs) other.setAttribute("aria-selected", String(other === tab));
+          for (const panel of $$("[data-panel]", view)) panel.hidden = panel.dataset.panel !== tab.dataset.sub;
+        });
+      }
+    }
+  }
+
+  // ------------------------------------------------------------------ runs and saved files
+  let runsTimer = null;
+  let selectedRun = "";
+
+  function runRow(entry) {
+    const open = h("button", { type: "button", class: "button-quiet", text: "Open" });
+    open.addEventListener("click", () => { location.hash = "#runs/" + entry.id; });
+    const label = entry.imported ? "file" : entry.status;
+    return h("tr", null,
+      h("td", null, badge(label, STATUS_KIND[entry.status])),
+      h("td", { class: "wrap", text: entry.name }),
+      h("td", { class: "num", text: typeof entry.elapsed_seconds === "number" && !entry.imported
+        ? entry.elapsed_seconds.toFixed(1) : "" }),
+      h("td", { class: "num", text: entry.forwards || "" }),
+      h("td", null, h("div", { class: "actions" }, open,
+        PENDING.has(entry.status) ? cancelButton(entry.id, refreshRuns) : null)));
+  }
+
+  async function refreshRuns() {
+    clearTimeout(runsTimer);
+    let jobs = [];
+    let failure = null;
+    try {
+      jobs = (await api("/api/jobs")).jobs;
+    } catch (error) {
+      failure = error.message;
+    }
+    const local = localFiles.map((f) => ({ id: f.id, name: f.name, status: "done", imported: true })).reverse();
+    const rows = local.concat(jobs);
+    $("#runs-body").replaceChildren(...rows.map(runRow));
+    const empty = $("#runs-empty");
+    empty.hidden = rows.length > 0 && !failure;
+    empty.textContent = failure || "No runs yet.";
+    clearTimeout(runsTimer);
+    if (!$("#view-runs").hidden && jobs.some((j) => PENDING.has(j.status))) runsTimer = setTimeout(refreshRuns, 1500);
+  }
+
+  function openRun(id) {
+    if (!id || id === selectedRun) return;
+    selectedRun = id;
+    const local = localFiles.find((f) => f.id === id);
+    if (local) {
+      watching.runs = id;
+      resultsOf("runs").replaceChildren(resultBlock(local.data, local.name));
+    } else {
+      watch(id, "runs");
+    }
+    resultsOf("runs").scrollIntoView({ block: "start" });
+  }
+
+  async function readSaved(file) {
+    if (file.size > MAX_FILE_BYTES) throw new Error(`over the ${MAX_FILE_BYTES / 1048576} MiB limit`);
+    const raw = await file.text(); // UTF-8 decoding already drops a byte-order mark
+    try {
+      return JSON.parse(raw);
+    } catch (error) {
+      // Older files may hold bare NaN or Infinity: the local server turns those into strict JSON.
+      return (await api("/api/inspect-json", raw)).data;
+    }
+  }
+
+  async function openFiles(files) {
+    const failures = [];
+    let first = null;
+    for (const file of [...files].slice(0, 20)) {
+      try {
+        const data = await readSaved(file);
+        const id = "local-" + (localFiles.length + 1);
+        localFiles.push({ id, name: file.name, data });
+        first = first || id;
+      } catch (error) {
+        failures.push(`${file.name}: ${error.message}`);
+      }
+    }
+    await refreshRuns();
+    if (first) {
+      selectedRun = "";
+      if (location.hash === "#runs/" + first) openRun(first);
+      else location.hash = "#runs/" + first;
+    }
+    if (failures.length) resultsOf("runs").prepend(...failures.map(notice));
+  }
+
+  function setUpFiles() {
+    const drop = $("#drop");
+    const input = $("#file");
+    // A file dropped anywhere else must not navigate the page away from the workbench.
+    for (const type of ["dragover", "drop"]) window.addEventListener(type, (event) => event.preventDefault());
+    drop.addEventListener("dragover", () => drop.classList.add("over"));
+    drop.addEventListener("dragleave", () => drop.classList.remove("over"));
+    drop.addEventListener("drop", (event) => {
+      drop.classList.remove("over");
+      if (event.dataTransfer) openFiles(event.dataTransfer.files);
+    });
+    input.addEventListener("change", () => {
+      openFiles(input.files).finally(() => { input.value = ""; });
+    });
+  }
+
+  // ------------------------------------------------------------------ routing and theme
+  function route() {
+    const [name, id] = location.hash.slice(1).split("/");
+    const view = VIEWS.includes(name) ? name : "transplant";
+    for (const v of VIEWS) $("#view-" + v).hidden = v !== view;
+    for (const link of $$(".tabs a")) {
+      if (link.dataset.view === view) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    }
+    if (view === "runs" && session) {
+      refreshRuns();
+      openRun(id);
+    }
+  }
+
+  function setUpTheme() {
+    const button = $("#theme");
+    const order = ["system", "light", "dark"];
+    let theme = "system";
+    try {
+      const stored = localStorage.getItem("assay-theme");
+      if (order.includes(stored)) theme = stored;
+    } catch (error) { /* storage may be blocked */ }
+    const apply = () => {
+      if (theme === "system") document.documentElement.removeAttribute("data-theme");
+      else document.documentElement.setAttribute("data-theme", theme);
+      button.textContent = "Theme: " + theme;
+    };
+    button.addEventListener("click", () => {
+      theme = order[(order.indexOf(theme) + 1) % order.length];
+      apply();
+      try {
+        localStorage.setItem("assay-theme", theme);
+      } catch (error) { /* storage may be blocked */ }
+    });
+    apply();
+  }
+
+  async function boot() {
+    setUpTheme();
+    setUpForms();
+    setUpFiles();
+    window.addEventListener("hashchange", route);
+    route();
+    try {
+      session = await api("/api/session");
+    } catch (error) {
+      const box = $("#boot-error");
+      box.textContent = "Could not start: " + error.message;
+      box.hidden = false;
+      return;
+    }
+    $("#version").textContent = "v" + session.version;
+    $("#flag-remote").hidden = !session.allow_remote_code;
+    $("#flag-pickle").hidden = !session.allow_pickle;
+    if (!$("#tp-base").value) $("#tp-base").value = session.default_transplant_base;
+    for (const input of $$(".model-input")) input.placeholder = "default: " + session.default_model;
+    if (!location.hash && session.preloaded_runs.length) location.hash = "#runs/" + session.preloaded_runs[0].id;
+    else route();
+  }
+
+  boot();
+})();

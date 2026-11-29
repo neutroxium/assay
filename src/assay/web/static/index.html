@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Assay Workbench</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/app.css">
+<script src="/static/charts.js" defer></script>
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<header class="masthead">
+  <div class="brand">
+    <span class="brand-name">Assay</span>
+    <span class="brand-sub">Workbench</span>
+    <span class="brand-version" id="version"></span>
+  </div>
+  <div class="masthead-side">
+    <span class="badge badge-quiet">This machine only</span>
+    <span class="badge badge-warn" id="flag-remote" hidden>Remote code allowed</span>
+    <span class="badge badge-warn" id="flag-pickle" hidden>Pickle allowed</span>
+    <button type="button" class="button-quiet" id="theme">Theme: system</button>
+  </div>
+</header>
+
+<nav class="tabs" aria-label="Workbench views">
+  <a href="#transplant" data-view="transplant">Transplant Lab</a>
+  <a href="#audit" data-view="audit">Neuron Audit &amp; Phase</a>
+  <a href="#probe" data-view="probe">Oscilloscope, Steer &amp; Verify</a>
+  <a href="#runs" data-view="runs">Runs &amp; JSON Inspector</a>
+</nav>
+
+<p class="notice" id="boot-error" role="alert" hidden></p>
+<noscript><p class="notice">The workbench needs JavaScript. The command line works without it.</p></noscript>
+
+<main>
+  <!-- 1. Transplant Lab -->
+  <section class="view" id="view-transplant" hidden>
+    <div class="intro">
+      <h1>Transplant Lab</h1>
+      <p>Where did fine-tuning put the change? Diff a Base and a Target, then transplant components, depth quartiles
+        and the most-moved neurons, each against its null.</p>
+    </div>
+    <form class="panel" data-verb="transplant" autocomplete="off">
+      <fieldset class="segmented" id="tp-mode">
+        <legend>Mode</legend>
+        <label><input type="radio" name="tp-mode" value="tiny" checked> Tiny offline demo</label>
+        <label><input type="radio" name="tp-mode" value="pair"> Checkpoint pair</label>
+        <label><input type="radio" name="tp-mode" value="adapter"> Base + LoRA adapter</label>
+      </fieldset>
+      <div class="fields">
+        <label data-mode="pair adapter">Base model
+          <input data-param="base_model" id="tp-base" spellcheck="false" placeholder="Hub id, URL or local folder">
+        </label>
+        <label data-mode="pair">Target checkpoint
+          <input data-param="target_model" id="tp-target" spellcheck="false" placeholder="Qwen/Qwen3-0.6B">
+        </label>
+        <label data-mode="adapter">LoRA adapter
+          <input data-param="adapter" spellcheck="false" placeholder="Hub id, URL or local folder">
+        </label>
+        <label data-mode="pair adapter">dtype
+          <select data-param="dtype">
+            <option value="">auto</option>
+            <option>float32</option>
+            <option>bfloat16</option>
+            <option>float16</option>
+            <option>float64</option>
+          </select>
+        </label>
+        <label>Controls per null
+          <input data-param="n_controls" inputmode="numeric" placeholder="19">
+        </label>
+        <label>Neuron fractions
+          <input data-param="k_fracs" inputmode="decimal" placeholder="0.01,0.05,0.10,0.25">
+        </label>
+        <label>Loop pass (ut_step)
+          <input data-param="ut_step" inputmode="numeric" placeholder="final">
+        </label>
+        <label>Seed
+          <input data-param="seed" inputmode="numeric" placeholder="0">
+        </label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" data-param="chat_template" data-kind="flag"> Chat template</label>
+        <label><input type="checkbox" data-param="run_necessity" data-kind="bool" checked> Necessity</label>
+        <label><input type="checkbox" data-param="run_quartiles" data-kind="bool" checked> Depth quartiles</label>
+        <label><input type="checkbox" data-param="run_neurons" data-kind="bool" checked> Neuron transplants</label>
+        <label><input type="checkbox" data-param="run_recruitment" data-kind="bool" checked> Recruitment</label>
+      </div>
+      <details>
+        <summary>Custom prompts</summary>
+        <div class="fields fields-wide">
+          <label>Target prompts, one per line (default: 8 instructions)
+            <textarea data-param="prompts" data-kind="lines" rows="4"></textarea>
+          </label>
+          <label>Base texts for collateral drift, one per line (default: held-out passages)
+            <textarea data-param="base_texts" data-kind="lines" rows="4"></textarea>
+          </label>
+        </div>
+      </details>
+      <div class="actions">
+        <button type="submit">Run transplant audit</button>
+        <span class="hint">Or open a saved <code>assay transplant --json</code> file in the Runs view.</span>
+      </div>
+    </form>
+    <div class="results" data-results="transplant" aria-live="polite"></div>
+  </section>
+
+  <!-- 2. Neuron Audit & Phase -->
+  <section class="view" id="view-audit" hidden>
+    <div class="intro">
+      <h1>Neuron Audit &amp; Phase</h1>
+      <p>Every number is ranked against matched controls: random neurons, Haar-rotated mixtures, random pairs.</p>
+    </div>
+    <div class="subtabs" role="tablist">
+      <button type="button" role="tab" data-sub="audit" aria-selected="true">Audit</button>
+      <button type="button" role="tab" data-sub="phase_curve">Phase curve</button>
+      <button type="button" role="tab" data-sub="phase_landscape">Phase landscape</button>
+      <button type="button" role="tab" data-sub="ablate">Ablate</button>
+    </div>
+
+    <form class="panel" data-verb="audit" data-panel="audit" autocomplete="off">
+      <div class="fields">
+        <label class="span-2">Recipe (text or JSON)
+          <input data-param="recipe" required spellcheck="false" placeholder="L1 N5 +1.0 L2 N9 -0.5">
+        </label>
+        <label>Random neurons <input data-param="n_controls" inputmode="numeric" placeholder="19"></label>
+        <label>Rotated mixtures <input data-param="n_mixtures" inputmode="numeric" placeholder="19"></label>
+        <label>Generated tokens <input data-param="gen_tokens" inputmode="numeric" placeholder="24"></label>
+        <label>Seed <input data-param="seed" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" data-param="chat_template" data-kind="flag"> Chat template</label>
+        <label><input type="checkbox" data-param="run_position_split" data-kind="bool" checked> Position split</label>
+      </div>
+      <details><summary>Steering prompts</summary>
+        <div class="fields fields-wide"><label>One per line (default "Who are you?")
+          <textarea data-param="prompts" data-kind="lines" rows="3"></textarea></label></div>
+      </details>
+      <div class="model-row"></div>
+      <div class="actions"><button type="submit">Run audit</button></div>
+    </form>
+
+    <form class="panel" data-verb="phase_curve" data-panel="phase_curve" autocomplete="off" hidden>
+      <div class="fields">
+        <label class="span-2">Recipe
+          <input data-param="recipe" required spellcheck="false" placeholder="L2 N5 +1.0">
+        </label>
+        <label class="span-2">Scales <input data-param="scales" placeholder="-2,-1,-0.5,-0.25,0,0.25,0.5,1,2"></label>
+        <label>Rotated mixtures <input data-param="n_mixtures" inputmode="numeric" placeholder="19"></label>
+        <label>Fluency wall <input data-param="fluency_wall" inputmode="decimal" placeholder="1.5"></label>
+        <label>Seed <input data-param="seed" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" data-param="chat_template" data-kind="flag"> Chat template</label>
+      </div>
+      <details><summary>Steering prompts</summary>
+        <div class="fields fields-wide"><label>One per line (default: 3 built-in prompts)
+          <textarea data-param="prompts" data-kind="lines" rows="3"></textarea></label></div>
+      </details>
+      <div class="model-row"></div>
+      <div class="actions"><button type="submit">Sweep dose curve</button></div>
+    </form>
+
+    <form class="panel" data-verb="phase_landscape" data-panel="phase_landscape" autocomplete="off" hidden>
+      <div class="fields">
+        <label>Neuron A <input data-param="neuron_a" required spellcheck="false" placeholder="L1 N5 +1"></label>
+        <label>Neuron B <input data-param="neuron_b" required spellcheck="false" placeholder="L2 N7 -1"></label>
+        <label>Doses A <input data-param="doses_a" placeholder="-1,-0.5,0,0.5,1"></label>
+        <label>Doses B <input data-param="doses_b" placeholder="-1,-0.5,0,0.5,1"></label>
+        <label>Focus
+          <select data-param="focus"><option value="">all</option><option>last</option></select>
+        </label>
+        <label>Random pairs <input data-param="n_controls" inputmode="numeric" placeholder="19"></label>
+        <label>Fluency wall <input data-param="fluency_wall" inputmode="decimal" placeholder="1.5"></label>
+        <label>Seed <input data-param="seed" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <div class="model-row"></div>
+      <div class="actions"><button type="submit">Map landscape</button></div>
+    </form>
+
+    <form class="panel" data-verb="ablate" data-panel="ablate" autocomplete="off" hidden>
+      <div class="fields">
+        <label>Neuron <input data-param="ref" required spellcheck="false" placeholder="L1 N5 +"></label>
+        <label>Metric <select data-param="metric"><option value="">kl</option><option>loss</option></select></label>
+        <label>Focus
+          <select data-param="focus"><option value="">own_top_k</option><option>all</option></select>
+        </label>
+        <label>Mode <select data-param="mode"><option value="">mean</option><option>zero</option></select></label>
+        <label>Controls <input data-param="n_controls" inputmode="numeric" placeholder="19"></label>
+        <label>Seed <input data-param="seed" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <details><summary>Passages</summary>
+        <div class="fields fields-wide"><label>One per line (default: 12 held-out passages)
+          <textarea data-param="texts" data-kind="lines" rows="3"></textarea></label></div>
+      </details>
+      <div class="model-row"></div>
+      <div class="actions"><button type="submit">Run ablation</button></div>
+    </form>
+    <div class="results" data-results="audit" aria-live="polite"></div>
+  </section>
+
+  <!-- 3. Oscilloscope, Steer & Verify -->
+  <section class="view" id="view-probe" hidden>
+    <div class="intro">
+      <h1>Oscilloscope, Steer &amp; Verify</h1>
+      <p>Look inside one neuron, push it, and prove that a hooked edit equals the same edit written into the
+        weights.</p>
+    </div>
+    <div class="subtabs" role="tablist">
+      <button type="button" role="tab" data-sub="oscilloscope" aria-selected="true">Oscilloscope</button>
+      <button type="button" role="tab" data-sub="steer">Steer</button>
+      <button type="button" role="tab" data-sub="verify">Verify</button>
+      <button type="button" role="tab" data-sub="decompose">Decompose</button>
+      <button type="button" role="tab" data-sub="interactions_coupled">Coupled pairs</button>
+      <button type="button" role="tab" data-sub="interactions_synergy">Pair synergy</button>
+    </div>
+
+    <form class="panel" data-verb="oscilloscope" data-panel="oscilloscope" autocomplete="off">
+      <div class="fields">
+        <label>Neuron <input data-param="ref" required spellcheck="false" placeholder="L2 N5 +"></label>
+        <label>Neighbour span <input data-param="span" inputmode="numeric" placeholder="2"></label>
+        <label>Neighbours <input data-param="k" inputmode="numeric" placeholder="5"></label>
+        <label>Token cap <input data-param="max_tokens" inputmode="numeric" placeholder="96"></label>
+      </div>
+      <details><summary>Text to trace</summary>
+        <div class="fields fields-wide"><label>Default: a built-in passage
+          <textarea data-param="text" rows="3"></textarea></label></div>
+      </details>
+      <div class="model-row"></div>
+      <div class="actions"><button type="submit">Trace neuron</button></div>
+    </form>
+
+    <form class="panel" data-verb="steer" data-panel="steer" autocomplete="off" hidden>
+      <div class="fields">
+        <label>Neuron <input data-param="ref" required spellcheck="false" placeholder="L1 N5 +1.3"></label>
+        <label class="span-2">Prompt <input data-param="prompt" placeholder="Who are you?"></label>
+        <label>Dose <input data-param="dose" inputmode="decimal" placeholder="from ref, else 1"></label>
+        <label>New tokens <input data-param="max_new_tokens" inputmode="numeric" placeholder="32"></label>
+        <label>Top-k <input data-param="top_k" inputmode="numeric" placeholder="10"></label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" data-param="chat_template" data-kind="flag"> Chat template</label>
+      </div>
+      <div class="model-row"></div>
+      <div class="actions"><button type="submit">Steer -dose / 0 / +dose</button></div>
+    </form>
+
+    <form class="panel" data-verb="verify" data-panel="verify" autocomplete="off" hidden>
+      <div class="fields">
+        <label>Layer and neurons <input data-param="ref" required spellcheck="false" placeholder="L1 N5,9"></label>
+        <label>Mode
+          <select data-param="mode">
+            <option value="">add</option><option>mul</option><option>clamp</option><option>mean</option>
+          </select>
+        </label>
+        <label>Value <input data-param="value" inputmode="decimal" placeholder="1 (none for mean)"></label>
+        <label>Random edits <input data-param="n_controls" inputmode="numeric" placeholder="19"></label>
+        <label>Seed <input data-param="seed" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <details><summary>Passages</summary>
+        <div class="fields fields-wide"><label>One per line (default: 12 held-out passages)
+          <textarea data-param="texts" data-kind="lines" rows="3"></textarea></label></div>
+      </details>
+      <div class="model-row"></div>
+      <div class="actions"><button type="submit">Verify edit</button></div>
+    </form>
+
+    <form class="panel" data-verb="decompose" data-panel="decompose" autocomplete="off" hidden>
+      <div class="fields">
+        <label>Layer <input data-param="layer" required inputmode="numeric" placeholder="2"></label>
+        <label>Neurons kept <input data-param="k" inputmode="numeric" placeholder="50"></label>
+        <label>Scale <input data-param="scale" inputmode="decimal" placeholder="1.0"></label>
+        <label>Scope
+          <select data-param="scope"><option value="">up_to_layer</option><option>single_layer</option></select>
+        </label>
+        <label>Position
+          <select data-param="position"><option value="">last</option><option>mean</option></select>
+        </label>
+        <label>Rotations <input data-param="n_rotations" inputmode="numeric" placeholder="5"></label>
+        <label>Random sets <input data-param="n_random" inputmode="numeric" placeholder="5"></label>
+        <label>Seed <input data-param="seed" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <div class="fields fields-wide">
+        <label>Positive prompts, one per line (leave both empty for the built-in injection preset)
+          <textarea data-param="pos_texts" data-kind="lines" rows="3"></textarea></label>
+        <label>Negative prompts, one per line
+          <textarea data-param="neg_texts" data-kind="lines" rows="3"></textarea></label>
+      </div>
+      <div class="model-row"></div>
+      <div class="actions"><button type="submit">Decompose vector</button></div>
+    </form>
+
+    <form class="panel" data-verb="interactions_coupled" data-panel="interactions_coupled" autocomplete="off" hidden>
+      <div class="fields">
+        <label>Source layer <input data-param="src_layer" required inputmode="numeric" placeholder="1"></label>
+        <label>Destination layer <input data-param="dst_layer" inputmode="numeric" placeholder="source + 1"></label>
+        <label>Source neurons <input data-param="src_neurons" placeholder="all (or 5,9,12-15)"></label>
+        <label>Pole <select data-param="pole"><option value="">+</option><option>-</option></select></label>
+        <label>Metric <select data-param="metric"><option value="">cosine</option><option>product</option></select></label>
+        <label>Pairs <input data-param="k" inputmode="numeric" placeholder="25"></label>
+      </div>
+      <div class="model-row"></div>
+      <div class="actions"><button type="submit">Find coupled pairs</button></div>
+    </form>
+
+    <form class="panel" data-verb="interactions_synergy" data-panel="interactions_synergy" autocomplete="off" hidden>
+      <div class="fields">
+        <label>Neuron A <input data-param="neuron_a" required spellcheck="false" placeholder="L1 N5 +1"></label>
+        <label>Neuron B <input data-param="neuron_b" required spellcheck="false" placeholder="L2 N7 -1"></label>
+        <label>Focus <select data-param="focus"><option value="">all</option><option>last</option></select></label>
+        <label>Random pairs <input data-param="n_controls" inputmode="numeric" placeholder="19"></label>
+        <label>Seed <input data-param="seed" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <div class="model-row"></div>
+      <div class="actions"><button type="submit">Test synergy</button></div>
+    </form>
+    <div class="results" data-results="probe" aria-live="polite"></div>
+  </section>
+
+  <!-- 4. Runs & JSON Inspector -->
+  <section class="view" id="view-runs" hidden>
+    <div class="intro">
+      <h1>Runs &amp; JSON Inspector</h1>
+      <p>Jobs run one at a time. Saved <code>assay --json</code> files open locally and never leave this
+        machine.</p>
+    </div>
+    <div class="panel drop" id="drop">
+      <p><strong>Drop an <code>assay --json</code> file here</strong>, or choose one.</p>
+      <p class="hint">Transplant (single or combined study), audit, ablate, steer, phase, interactions, decompose,
+        oscilloscope, verify and benchmark files.</p>
+      <input type="file" id="file" accept=".json,application/json" multiple>
+    </div>
+    <div class="panel">
+      <h2>Jobs and files</h2>
+      <div class="table-scroll">
+        <table class="runs">
+          <thead><tr><th>Status</th><th>Run</th><th class="num">Seconds</th><th class="num">Forwards</th><th></th></tr></thead>
+          <tbody id="runs-body"></tbody>
+        </table>
+      </div>
+      <p class="hint" id="runs-empty">No runs yet.</p>
+    </div>
+    <div class="results" data-results="runs" aria-live="polite"></div>
+  </section>
+</main>
+
+<template id="model-row">
+  <div class="fields model-fields">
+    <label class="check-inline"><input type="checkbox" data-param="tiny" data-kind="flag" class="tiny-toggle" checked>
+      Tiny offline model (random weights)</label>
+    <label class="span-2">Model
+      <input data-param="model" class="model-input" spellcheck="false" placeholder="Hub id, URL or local folder">
+    </label>
+    <label>dtype
+      <select data-param="dtype" class="dtype-input">
+        <option value="">auto</option><option>float32</option><option>bfloat16</option><option>float16</option>
+        <option>float64</option>
+      </select>
+    </label>
+  </div>
+</template>
+</body>
+</html>

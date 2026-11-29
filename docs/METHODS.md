@@ -1,0 +1,252 @@
+# Methods
+
+This file defines what each Assay instrument measures, which null it uses and what its p-values mean. The code is
+authoritative. Every definition below names the function that implements it, and the tests in
+`tests/test_assay_depth.py` check the parts that can be checked offline.
+
+## Shared conventions
+
+**Hook point.** Every neuron edit is a `forward_pre_hook` on the MLP output projection (`down_proj`, `c_proj` on GPT-2,
+`dense_4h_to_h` on GPT-NeoX). Its input is the activation vector `a = act_fn(gate(x)) * up(x)` (gated families) or
+`a = act(c_fc(x))` (GPT-2, GPT-NeoX). Neuron `n` writes `a[n] * W_down[:, n]` into the residual stream
+(`assay.core.hooks`).
+
+**Neuron references and recipes.** `L16 N570 +` names layer 16, neuron 570, positive pole. `L16 N570 +1.3` adds a
+signed dose. A recipe is one or more such terms (`"L13N7956-1.0 L14N8949+1.0"`), or a local Neuronary-style JSON file.
+Only dense MLPs are supported. A routed-MoE reference (`L0E2N3`) is rejected with an error.
+
+**Dose units.** An `add` dose `d` on neuron `n` of layer `L` adds `d * s_n` to `a[n]`, where
+`s_n = residual_unit(h, L) / ||W_down[:, n]||`. `residual_unit` is the median token L2 norm of the residual stream after
+layer `L`, measured over the built-in calibration passages. The first token of each passage and padding are excluded,
+and all hooks are suspended during calibration (`assay.core.norms`). A dose of 1 therefore writes a vector of
+median-residual norm along the neuron's write direction. On families with a post-MLP norm (Gemma2, Gemma3, OLMo2,
+OLMo3), that norm is applied to the MLP output, so the dose is exact at the MLP output and only approximate in the
+residual stream.
+
+**Calibration and evaluation text.** The 120 built-in passages (12 categories × 10) are split by slot. Slots 0-4 of
+each category calibrate dose units and natural activation ranges; slots 5-9 are the default held-out evaluation set
+(`assay.core._passages`, `heldout_passages`). No default evaluation passage is a calibration passage.
+
+**KL.** Unless stated otherwise, KL is `KL(P_clean || P_edited)` of the next-token distribution, computed per scored
+position as `sum exp(lp_clean) * (lp_clean - lp_edited)`, clamped at 0, then averaged (`assay.core.engine.kl_rows`).
+
+**Empirical p-values.** `p = (1 + #{controls with T_c >= T - 1e-12}) / (n_controls + 1)`
+(`assay.core.stats.empirical_p_upper`). A control within `1e-12` below the target counts as a tie, and a tie counts
+against the target, so float rounding can never produce a win. Non-finite statistics are refused. With the default 19
+controls the smallest possible p is 0.05; a p of 0.05 means "beat every control", not "rare at 5%".
+
+**Exact batched engine.** Axes (b) and (c) of the audit and the dose sweep share one engine (`assay.core.engine`):
+
+- Layers below the first edited layer are computed once and replayed.
+- `K` conditions (default 8, `--condition-batch-size`) run as one `[K*B, T]` batch, each adding its own activation
+  shift at the `down_proj` input.
+- The forward stops after the last decoder layer and keeps only the hidden rows of the scored positions.
+- Final norm, `lm_head` and any logit softcap run `chunk_rows` rows at a time (default 64, `--chunk-rows`). Full
+  `[K, N_sel, V]` logits are never built.
+
+Each condition adds exactly the shift `intervene()` would add. Batching and chunking can change results only by float
+rounding: in float64 the tests require agreement with the plain hooked forward to `< 1e-11`, and agreement across
+`chunk_rows` and `condition_batch_size` settings to `< 1e-12`.
+
+**Pre-registration.** Every result is exploratory unless the recipe, prompts, thresholds, controls and seed were fixed
+before the run. Assay records the settings and seed in every JSON result; it does not enforce pre-registration.
+
+## 1. Audit (`assay audit`, `audit_recipe`)
+
+The audit asks four questions of one recipe.
+
+- **(a) Natural range.** The activation shift each term applies is compared with that neuron's natural range on the
+  calibration passages, for the given pole and with the first token excluded. The ratio of the shift to the natural
+  peak sets the regime: `in_range` (ratio ≤ 1), `moderate_ood` (≤ 3) or `severe_ood` (> 3). Defaults:
+  `ood_warn_ratio = 1`, `ood_severe_ratio = 3`.
+- **(b) Random neurons.** The same doses are applied to `n_controls` (default 19) random neurons of the same layers.
+  The statistics are prompt KL (last prompt token) and held-out KL and loss change. p-values come from
+  `empirical_p_upper`.
+- **(c) Rotated mixtures.** The controls are `n_mixtures` (default 19) random directions in neuron space that write
+  exactly as much as the recipe at each layer. With `delta_a` the recipe's shift and `tau = ||W_down delta_a||`, each
+  mixture is `tau * z / ||W_down z||` for `z ~ N(0, I)`, so `z/||z||` is Haar-uniform and the mixture's write norm
+  equals `tau` to float64 precision (`rotated_mixture_deltas`). This tests whether the specific neurons matter beyond
+  the amount of write.
+- **(d) Token position.** A `PositionGate` applies the edit only to prompt tokens (`prefix_only`, which reaches
+  generation through the KV cache) or only to generated tokens (`generation_only`). Both are scored on teacher-forced
+  continuation logits after the prompt. The gate produces the same mask in a KV-cached `generate`, an uncached one and
+  a teacher-forced forward of prompt + continuation; the tests check this.
+
+The audit reports each axis separately. It does not merge them into one score.
+
+## 2. Ablation and steering (`assay ablate`, `assay steer`; `assay.analysis.causal`)
+
+**Ablation, `focus_mode="own_top_k"` (the CLI default).** Scoring random controls at the target's firing positions is
+not exchangeable under the null: a sparse control sits near its mean there, so any active target would rank first.
+Instead, every neuron `m` (target and controls alike) is scored at its own top `K_fire` body positions, ranked by
+`sign * (a_m(t) - c_m)` over strictly positive deviations. `c_m` is the clamp value: the mean for `--mode mean`, 0
+for `zero`. `K_fire = max(5, min(64, ceil(0.01 * n_valid)))`. The first real token and positions with no next token
+are excluded. The statistic is the mean `KL(P_clean || P_ablated)` at those positions, or 0 if no position deviates.
+Controls are drawn from the layer's active neurons (99th-percentile `|a|` above a floor), excluding the target.
+
+**Steering.** `steer` generates under doses `-d`, `0` and `+d` (in residual-norm units, signed by the pole) and reports
+each continuation with its next-token top-k. It is descriptive; it has no null.
+
+## 3. Dose-response (`assay phase`; `assay.analysis.phase`)
+
+**Curve (`sweep_dose_phase`).** The recipe is scaled by signed multipliers `alpha` (default
+`-2,-1,-0.5,-0.25,0,0.25,0.5,1,2`). At every dose the recipe's last-token prompt KL is compared with 19 rotated,
+write-norm-matched mixtures. The mixtures are drawn once at `alpha = 1` and scaled with `alpha`, so the null envelope
+is continuous in dose. Each point also reports:
+
+- held-out perplexity against a 1.5× fluency wall, next to the mixtures' perplexity band;
+- next-token entropy and top-1 flips;
+- the natural-range regime.
+
+A dose *breaks out* when its rotated-null `p ≤ 0.05` and its prompt KL is at least `kl_floor` (`1e-3`). The recipe as
+written (`alpha = 1`) gets one of five regimes: `sub_threshold`, `within_marginal_range_specific`,
+`ood_specific_coherent`, `post_cliff_breakout_only` or `within_null_band`.
+
+`p_sweep` is a leave-one-out max-statistic p-value. At each non-zero dose, the recipe's statistic is its KL divided by
+the median of the other pool members' KLs plus `kl_floor`. Each mixture gets the same statistic computed against the
+rest of the pool. The maximum over doses is then ranked against the mixtures' maxima. One dose that happens to break
+out is therefore not read as a sweep-level result.
+
+**Landscape (`sweep_pair_landscape`).** Two neurons are placed on a signed `(dose_A, dose_B)` grid (default `5 × 5`).
+Every off-axis cell is the synergy test of section 4 at that cell's doses, and each cell agrees with a standalone
+`measure_pair_synergy` call to float64 rounding. `p_grid` is a leave-one-out max statistic over all off-axis cells. It
+uses the smaller of the cell's KL-interaction ratio and normalised-interaction ratio, each with a `1e-6` floor.
+
+## 4. Interactions (`assay interactions`, `assay decompose`; `assay.analysis.interactions`)
+
+**Weight coupling (`find_coupled_pairs`, weights only).** Neuron `n1` of layer `L1` writes `W_down[:, n1]`, scaled by
+the post-MLP norm gain where one exists. Neuron `n2` of a later layer reads through that layer's pre-MLP norm gain
+(plus mean-centring on LayerNorm families) and its gate and up rows. Folding the gains into the matrices gives a cosine
+or bilinear score for every pair. Scores are z-scored over the destination layer. These are leads to check, never
+circuits.
+
+**Pair synergy (`measure_pair_synergy`).** Do two edits add up in logit space?
+
+- The additive prediction is `L_lin = L_A + L_B - L_0`, and the statistic is `kl_interaction = KL(P_AB || P_lin)`.
+- `normalized_kl_interaction` divides it by `max(KL_A, 1e-4) * max(KL_B, 1e-4)`, so two strong single edits are not
+  called interacting just because later nonlinearities make every strong pair non-additive.
+- Both statistics are ranked against random same-layer pairs at the same doses and positions.
+- Classes:
+  - `additive` when `kl_interaction < 1e-3` and the vector non-additivity ratio is below 0.05;
+  - otherwise `indistinguishable_from_random` unless both p-values are `≤ 0.05`;
+  - when both are, `synergistic` or `antagonistic` by the sign of `KL_AB - KL_lin`.
+- A single edit above 0.5 nats flags the saturated regime, where the gates lose power.
+
+(The marginal KLs here are `KL(P_edit || P_0)`.)
+
+**Persona-vector decomposition (`decompose_persona_vector`).**
+
+- The contrastive residual vector `v = mean(resid | pos) - mean(resid | neg)` splits exactly into the MLP writes of
+  the layers in scope plus a remainder (attention and embeddings).
+- On post-MLP-norm families, per-neuron attributions divide by each token's frozen post-norm RMS, so they sum exactly
+  to the MLP share.
+- Steering with the top-k neurons is compared, at the same write norm, against three references: the full vector, the
+  top-k coordinates of a Haar-random rotation of neuron space (same per-layer counts), and random neurons.
+- A green verdict needs all three parts of `privilege_gate`:
+  - `kl_recovery > 0`;
+  - the unrelated-text loss change stays within the full vector's, plus a tolerance;
+  - the top-k edit's logit cosine beats every rotated and random draw, and its KL recovery beats both null conditions'
+    means.
+- `split_shared_vs_specific` separates neurons shared across roles from role-specific ones.
+
+## 5. Oscilloscope (`assay oscilloscope`; `inspect_neuron_oscilloscope`)
+
+One hook-isolated forward pass records, at every token, `g = gate(x)[n]`, `act_fn(g)`, `u = up(x)[n]` and the
+activation `a` at the `down_proj` input. The identity `a = act_fn(g) * u` is checked to float precision and reported
+as `reconstruction_max_abs_err`. Non-gated families record the pre-activation and `act(z)`.
+
+- **Gate-versus-up selectivity.** With `phi_bar` and `u_bar` the body means:
+  - `V_freeze_gate = mean((a - phi_bar * u)^2)` and `V_freeze_up = mean((a - act_fn(g) * u_bar)^2)`;
+  - `S_gu = log2((V_freeze_gate + 1e-12) / (V_freeze_up + 1e-12))`, which does not change when the two channels are
+    rescaled against each other.
+  - Classes: `silent`; `conjunctive_and` (both freezes lose ≥ 65% of `Var(a)` and `|S_gu| ≤ 1`); `gate_selective`
+    (`S_gu > 1`); `up_selective` (`S_gu < -1`); `balanced_product`. `non_gated` applies to GPT-2 and GPT-NeoX.
+- **Unembedding meter.** `eta_U` is the share of the write direction's energy the vocabulary can see through the final
+  norm's Jacobian. The radial component, a pure norm or temperature write, is projected out first. It is ranked within
+  the layer as `eta_u_layer_pct`. Output roles:
+  - `radial_norm_writer`: radial share ≥ 0.25 and layer percentile ≤ 0.15;
+  - `entropy_null_candidate`: layer percentile ≤ 0.10;
+  - `high_kurtosis_writer`: vocabulary-logit kurtosis ≥ 25;
+  - `broad_vocab_writer`: everything else.
+- **Neighbours.** Source neurons writing into the target's gate and up rows, and downstream neurons it writes into, are
+  norm-folded and robust-z-scored (median/MAD) per layer.
+
+Also reported: the share of activation energy in SiLU's negative lobe, a position-0 massive-activation check, and
+per-position entropy. The traces describe one text. The weight scores are leads.
+
+## 6. Verify (`assay verify`; `assay.analysis.verify`)
+
+A procedure edits neurons of one layer with `add` (residual-norm dose), `mul`, `clamp` (raw activation) or `mean`.
+`run_procedure` reports the loss and the KL from the unedited model, and ranks the same edit on `n_controls` random
+same-size neuron sets. `compile_edit` writes the procedure into `down_proj` weights. `equality_check` compares hooked
+and compiled logits on every real token. The tolerance on the largest absolute difference is `1e-9` in float64,
+`1e-3` in float32 and `5e-2` otherwise, because the summation order differs. Every edit is undone on exit, and a
+SHA-256 over the raw bytes of the output projections (`weights_fingerprint`) must match before and after.
+
+## 7. Transplant (`assay transplant`; `assay.analysis.transplant`)
+
+Two checkpoints of one architecture: Base and a fine-tuned Target (`--target`), or Base with a LoRA merged onto a copy
+(`--adapter`). `check_compatible` refuses differing `n_layers`, `d_model`, `d_mlp`, vocabulary, gating, parameter names
+or shapes.
+
+**Buckets.** Every unique parameter (tied `embed_tokens` / `lm_head` storage counted once, by `data_ptr()`) falls into
+one of `mlp_gate`, `mlp_up`, `mlp_down`, `attn_qkv`, `attn_o`, `norms`, `embed_head`, `other`. MLP projections,
+embedding, head and final norm are found through the family adapter by module identity; attention projections and
+norms by module name (`q/k/v_proj`, `c_attn`, `query_key_value` → `attn_qkv`; `o_proj`, an attention `dense` / `c_proj`
+→ `attn_o`; every `*norm*` / `ln_*`, including `q_norm` / `k_norm` → `norms`). `mlp_all` and `attn_all` are unions.
+
+**Weight diff.** Per component and per layer: `diff_frob = ||ΔW||_F` (float64), `base_frob = ||W_base||_F`,
+`rel_frob = diff_frob / max(base_frob, 1e-12)`, `n_params`, `n_modified`. For 2-D projection diffs, energies
+`p_i = σ_i² / Σσ²`: exact singular values and effective rank `exp(-Σ p_i log p_i)` when `min(shape) ≤ 256`, else a
+seeded `torch.svd_lowrank` top-32 (`niter=4`) giving only `top1/top8/top32_energy`. Per neuron,
+`d[L, n] = sqrt(||Δw_gate[n]||² + ||Δw_up[n]||² + ||Δw_down[:, n]||²)` on the adapter's canonical views (no gate term
+for non-gated MLPs).
+
+**Scores.** Target prompts (default 8 instruction prompts) and `base_texts` (default the 12 held-out passages) are
+tokenized once by the Base tokenizer. Every real position of a target prompt is scored; logits are built 64 rows at a
+time from final hidden states.
+
+- sufficiency, Base with the subset's Target values: `kl_recovery = 1 − KL(P_T‖P_patch) / max(KL(P_T‖P_B), 1e-12)`,
+  `top1_match_target`, `target_nll_recovery = (NLL_B − NLL_patch) / (NLL_B − NLL_T)` of Target's greedy tokens, and
+  `collateral_kl_base = KL(P_B‖P_patch)` on `base_texts`;
+- necessity, Target with the subset's Base values: `kl_knockout = KL(P_T‖P_knock) / max(KL(P_T‖P_B), 1e-12)`;
+- `efficiency = kl_recovery / max(rel_frob, 1e-12)`.
+
+A component with no modified element is not run: its scores are the unpatched model's. `sanity` reports the full
+transplant (should be 1) and the full revert (should be 1).
+
+**Controls.**
+
+- *Norm-matched SwiGLU channels* (gated MLPs): with `f_min = min(||ΔW_gate||, ||ΔW_up||, ||ΔW_down||) > 0`, each
+  channel's diff is scaled by `f_min / ||ΔW_c||` and scored both ways, so channel size cannot explain a ranking.
+  Each row reports the *realised* post-cast Frobenius norm on Base and emits a warning if dtype rounding (e.g.
+  small `bfloat16` diffs) moves it by more than 1% from `f_min`.
+- *Depth quartiles*: `range(n_layers)` in at most 4 contiguous blocks; all parameters of a block's layers are moved.
+- *Top-k% neurons*: `k = max(1, round(frac · n_layers · d_mlp))` neurons with the largest `d[L, n]`, `k_L` per layer,
+  take Target's gate/up/down vectors. Null 1: `k_L` random neurons per layer (outside the top set when the layer has
+  room) carry their own real diffs. Null 2: the *same* top diff vectors are added at `k_L` random indices per layer
+  (matched norms up to dtype rounding and sparsity, no alignment). Each null has `n_controls` draws; `p =
+  empirical_p_upper(kl_recovery, draws)`, so the floor is `1/(1 + n_controls)`.
+- *Recruitment*: per-neuron Base peak `|a|` on 24 calibration passages (first token of each excluded) against `d[L, n]`:
+  Spearman ρ (numpy, average ranks for ties) over all neurons, per quartile and per layer, and the median within-layer
+  Base-peak percentile of the top-1% and top-5% most-moved neurons (low = dormant neurons were recruited).
+- *Looped transformers (`ouro`, `total_ut_steps > 1`)*: `Adapter.loop_steps` reads `total_ut_steps`; `assay transplant`
+  captures the final decoder layer on pass `ut_step` (default: the last pass, `1..loop_steps`, CLI `--ut-step`) and
+  emits a warning that dynamic `early_exit_gate` routing (bucket `other`) is not exercised at a fixed exit pass.
+  Single-pass instruments refuse `loop_steps > 1` explicitly.
+
+**Integrity.** Base and Target must share one parameter dtype (resolved once from Base under `--dtype auto`, unless
+`allow_dtype_mismatch=True` is passed in Python). `patch_weights` puts the original tensors back in `finally`, even
+after an exception; `full_weights_sha256` (name, dtype, shape and raw bytes of every unique parameter) of both models
+must match before and after, or the CLI exits 1. Components are scored one at a time and the network is nonlinear, so
+recoveries are not additive.
+
+## Controls on the whole model
+
+`make_control(h, "reinit" | "permute")` returns a deep copy of the model with its learned structure destroyed:
+
+- `reinit` reinitialises every block and keeps the embeddings;
+- `permute` shuffles every block matrix, which preserves the weight distribution.
+
+Running the same instrument on a control gives the "legible by chance" baseline, so a rate can be reported as
+trained minus control.

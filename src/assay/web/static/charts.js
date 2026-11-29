@@ -1,0 +1,971 @@
+/* Result views for every `assay --json` output, as pure DOM and SVG.
+ * Result data is untrusted (it may come from any file): it reaches the page only through textContent and numbers;
+ * element names, attribute names and class names are always literals from this file. */
+(function () {
+  "use strict";
+
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const MAX_ROWS = 200;
+  const MAX_DOTS = 2000;
+
+  // ------------------------------------------------------------------ builders
+  function build(node, attrs, children) {
+    for (const [key, value] of Object.entries(attrs || {})) {
+      if (value === null || value === undefined || value === false) continue;
+      if (key === "class") node.setAttribute("class", value);
+      else if (key === "text") node.textContent = String(value);
+      else node.setAttribute(key, value === true ? "" : String(value));
+    }
+    for (const child of children) {
+      if (child === null || child === undefined || child === false) continue;
+      if (Array.isArray(child)) build(node, null, child);
+      else node.appendChild(child instanceof Node ? child : document.createTextNode(String(child)));
+    }
+    return node;
+  }
+  const h = (tag, attrs, ...children) => build(document.createElement(tag), attrs, children);
+  const s = (tag, attrs, ...children) => build(document.createElementNS(SVG_NS, tag), attrs, children);
+  const titled = (node, text) => { node.appendChild(s("title", { text })); return node; };
+
+  // ------------------------------------------------------------------ numbers
+  const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+  const obj = (v) => (isObj(v) ? v : {});
+  const arr = (v) => (Array.isArray(v) ? v : []);
+  function num(v) {
+    if (typeof v === "number") return v;
+    if (v === "inf") return Infinity;
+    if (v === "-inf") return -Infinity;
+    return NaN;
+  }
+  const nums = (v) => arr(v).map(num);
+  function fmtN(v, digits) {
+    const x = num(v);
+    if (Number.isNaN(x)) return "n/a";
+    if (!Number.isFinite(x)) return x > 0 ? "∞" : "−∞";
+    if (x === 0) return "0";
+    const a = Math.abs(x);
+    if (Number.isInteger(x) && a < 1e9) return x.toLocaleString("en-US");
+    if (a >= 1000) return x.toLocaleString("en-US", { maximumFractionDigits: 0 });
+    if (a < 1e-3) return x.toExponential(digits - 1);
+    return String(Number(x.toPrecision(digits)));
+  }
+  const fmt = (v) => fmtN(v, 3); // one argument, so it is safe as a .map callback
+  const pct = (v, d = 1) => (Number.isFinite(num(v)) ? (100 * num(v)).toFixed(d) + "%" : "n/a");
+  const text = (v) => (v === null || v === undefined ? "n/a" : typeof v === "object" ? JSON.stringify(v) : String(v));
+  const shown = (t) => JSON.stringify(text(t)).slice(1, -1); // control characters visible in token strings
+  const clip = (t, n) => (t.length > n ? t.slice(0, n - 1) + "…" : t);
+  const yes = (v) => (v === true ? "yes" : v === false ? "no" : "n/a");
+
+  function extent(values, include = []) {
+    const all = values.concat(include).filter(Number.isFinite);
+    if (!all.length) return [0, 1];
+    let lo = Math.min(...all);
+    let hi = Math.max(...all);
+    if (lo === hi) { lo -= Math.abs(lo) || 1; hi += Math.abs(hi) || 1; }
+    return [lo, hi];
+  }
+  function ticks(lo, hi, count = 5) {
+    const raw = (hi - lo) / count;
+    const mag = Math.pow(10, Math.floor(Math.log10(raw || 1)));
+    const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((m) => m >= raw) || raw;
+    const out = [];
+    for (let t = Math.ceil(lo / step) * step; t <= hi + step * 1e-6 && out.length < 20; t += step) {
+      out.push(Math.abs(t) < step * 1e-6 ? 0 : t);
+    }
+    return out;
+  }
+  const scale = (d0, d1, r0, r1) => (v) => r0 + ((v - d0) / (d1 - d0 || 1)) * (r1 - r0);
+  /** viewBox width near the drawn width, so chart text stays readable on phones and in two-column grids. */
+  const chartWidth = (compact) =>
+    Math.max(340, Math.min(compact ? 500 : 720, document.documentElement.clientWidth - 90));
+
+  // ------------------------------------------------------------------ layout pieces
+  function badge(label, kind) {
+    return h("span", { class: "badge" + (kind ? " badge-" + kind : ""), text: label });
+  }
+  function check(ok, good, bad) {
+    return badge((ok ? "✓ " + good : "✗ " + bad), ok ? "good" : "bad");
+  }
+  function tile(label, value, note) {
+    return h("div", { class: "tile" }, h("div", { class: "tile-label", text: label }),
+      h("div", { class: "tile-value", text: value }), note ? h("div", { class: "tile-note", text: note }) : null);
+  }
+  const tiles = (...items) => h("div", { class: "tiles" }, items);
+
+  function table(headers, rows, numeric = []) {
+    const isNum = new Set(numeric);
+    const cell = (tag, value, i) => h(tag, { class: isNum.has(i) ? "num" : null },
+      value instanceof Node ? value : text(value));
+    const body = rows.slice(0, MAX_ROWS).map((r) => h("tr", null, r.map((v, i) => cell("td", v, i))));
+    return h("div", { class: "table-scroll" },
+      h("table", null, h("thead", null, h("tr", null, headers.map((v, i) => cell("th", v, i)))),
+        h("tbody", null, body)),
+      rows.length > MAX_ROWS ? h("p", { class: "hint", text: `First ${MAX_ROWS} of ${rows.length} rows.` }) : null);
+  }
+  const tableView = (headers, rows, numeric) =>
+    h("details", null, h("summary", { text: "Table view" }), table(headers, rows, numeric));
+
+  function legend(series) {
+    return h("div", { class: "legend" }, series.map((it) => {
+      const swatch = it.shape === "band"
+        ? s("rect", { x: 0, y: 1, width: 14, height: 8, class: it.cls })
+        : it.shape === "line"
+          ? s("line", { x1: 0, y1: 5, x2: 14, y2: 5, class: it.cls })
+          : s("rect", { x: 2, y: 0, width: 10, height: 10, rx: 2, class: it.cls });
+      return h("span", { class: "legend-item" }, s("svg", { viewBox: "0 0 14 10", "aria-hidden": "true" }, swatch),
+        it.label);
+    }));
+  }
+
+  function figure(title, subtitle) {
+    const readout = h("p", { class: "readout", "aria-live": "polite", text: "Hover or focus a mark for values." });
+    const body = h("div", { class: "chart-scroll" });
+    const root = h("figure", { class: "chart" },
+      h("figcaption", null, h("h3", { text: title }), subtitle ? h("p", { class: "subtitle", text: subtitle }) : null));
+    return {
+      root, body, readout,
+      add(...nodes) { build(root, null, nodes); return this; },
+      done(...after) { build(root, null, [body, readout, ...after]); return root; },
+      hit(rect, message) {
+        const node = s("rect", { ...rect, class: "hit", tabindex: "0", "aria-label": message });
+        const show = () => { readout.textContent = message; };
+        node.addEventListener("pointerenter", show);
+        node.addEventListener("focus", show);
+        return titled(node, message);
+      },
+    };
+  }
+  const svgRoot = (w, hgt, label) => s("svg", { viewBox: `0 0 ${w} ${hgt}`, role: "img", "aria-label": label });
+
+  // ------------------------------------------------------------------ chart primitives
+  /** Bar from x0 to x1 with a 4px rounded data end, square at the baseline. */
+  function hbarPath(x0, x1, y, t) {
+    const w = Math.abs(x1 - x0);
+    const r = Math.min(4, w, t / 2);
+    const d = x1 >= x0 ? 1 : -1;
+    return `M${x0},${y}H${x1 - d * r}Q${x1},${y} ${x1},${y + r}V${y + t - r}Q${x1},${y + t} ${x1 - d * r},${y + t}H${x0}Z`;
+  }
+
+  /** Grouped horizontal bars. rows: [{label, values: [], note}], series: [{cls, label}]. */
+  function hbars({ title, subtitle, rows, series, refs = [], format = fmt, include = [0], compact = false }) {
+    const fig = figure(title, subtitle);
+    if (series.length > 1) fig.add(legend(series));
+    const W = chartWidth(compact), left = 130, right = 52, bar = series.length > 2 ? 8 : 11, gap = 2;
+    const group = series.length * (bar + gap) + 10;
+    const top = refs.length ? 18 : 4; // reference labels sit above the marks
+    const H = top + rows.length * group + 24;
+    const [lo, hi] = extent(rows.flatMap((r) => r.values), include.concat(refs.map((r) => r.v)));
+    const x = scale(lo, hi, left, W - right);
+    const svg = svgRoot(W, H, title);
+    for (const t of ticks(lo, hi)) {
+      build(svg, null, [s("line", { x1: x(t), x2: x(t), y1: top, y2: H - 22, class: "grid-line" }),
+        s("text", { x: x(t), y: H - 8, "text-anchor": "middle", text: fmt(t) })]);
+    }
+    const biggest = Math.max(...rows.map((r) => r.values[0]).filter(Number.isFinite).map(Math.abs), 0);
+    rows.forEach((row, i) => {
+      const y0 = top + 4 + i * group;
+      svg.appendChild(s("text", { x: left - 10, y: y0 + group / 2 - 3, "text-anchor": "end", class: "label",
+        text: clip(row.label, 20) }));
+      row.values.forEach((v, j) => {
+        if (!Number.isFinite(v)) return;
+        const y = y0 + j * (bar + gap);
+        const end = Math.max(left, Math.min(W - right, x(v)));
+        svg.appendChild(s("path", { d: hbarPath(x(0), end, y, bar), class: series[j].cls }));
+        if (j === 0 && Math.abs(v) === biggest) {
+          svg.appendChild(s("text", { x: Math.max(end, x(0)) + 5, y: y + bar - 1, class: "value", text: format(v) }));
+        }
+      });
+      const message = `${row.label}: ` + series.map((sr, j) => `${sr.label} ${format(row.values[j])}`).join(" · ")
+        + (row.note ? ` · ${row.note}` : "");
+      svg.appendChild(fig.hit({ x: 0, y: y0 - 4, width: W, height: group - 2 }, message));
+    });
+    svg.appendChild(s("line", { x1: x(0), x2: x(0), y1: top, y2: H - 22, class: "axis-line" }));
+    for (const r of refs) {
+      if (!Number.isFinite(r.v)) continue;
+      build(svg, null, [s("line", { x1: x(r.v), x2: x(r.v), y1: top - 4, y2: H - 22, class: "ref-line" }),
+        s("text", { x: x(r.v), y: 11, "text-anchor": "middle", text: r.label })]);
+    }
+    fig.body.appendChild(svg);
+    return fig.done(tableView(["", ...series.map((sr) => sr.label)],
+      rows.map((r) => [r.label, ...r.values.map(format)]), series.map((_, j) => j + 1)));
+  }
+
+  /** Null distributions: one row per statistic, control dots and the target as a marker. */
+  function stripPlot({ title, subtitle, groups, targetLabel = "target", controlLabel = "controls" }) {
+    const fig = figure(title, subtitle);
+    fig.add(legend([{ cls: "fill-s1", label: targetLabel }, { cls: "dot-null", label: controlLabel }]));
+    const W = chartWidth(false), left = 112, right = 84, row = 54;
+    const H = groups.length * row + 8;
+    const svg = svgRoot(W, H, title);
+    groups.forEach((g, i) => {
+      const controls = g.controls.slice(0, MAX_DOTS);
+      const [lo, hi] = extent(controls.concat([g.target]), g.include || [0]);
+      const x = scale(lo, hi, left, W - right);
+      const y = i * row + 22;
+      build(svg, null, [
+        s("text", { x: left - 10, y: y + 4, "text-anchor": "end", class: "label", text: clip(g.label, 20) }),
+        s("line", { x1: left, x2: W - right, y1: y, y2: y, class: "axis-line" }),
+        s("text", { x: left, y: y + 24, "text-anchor": "middle", text: fmt(lo) }),
+        s("text", { x: W - right, y: y + 24, "text-anchor": "middle", text: fmt(hi) }),
+        s("text", { x: W - right + 12, y: y + 4, class: "value", text: g.note || "" }),
+      ]);
+      const stack = new Map();
+      controls.forEach((v) => {
+        if (!Number.isFinite(v)) return;
+        const bin = Math.round(x(v) / 7);
+        const level = stack.get(bin) || 0;
+        stack.set(bin, level + 1);
+        const offset = (level % 2 ? -1 : 1) * Math.ceil(level / 2) * 6;
+        svg.appendChild(titled(s("circle", { cx: x(v), cy: y + Math.max(-15, Math.min(15, offset)), r: 4,
+          class: "dot-null" }), `control ${fmtN(v, 5)}`));
+      });
+      if (Number.isFinite(g.target)) {
+        const tx = x(g.target);
+        svg.appendChild(s("path", { d: `M${tx},${y - 8}L${tx + 6},${y}L${tx},${y + 8}L${tx - 6},${y}Z`,
+          class: "fill-s1 ring" }));
+      }
+      const finite = controls.filter(Number.isFinite);
+      const message = `${g.label}: ${targetLabel} ${fmtN(g.target, 4)}; ${finite.length} ${controlLabel}, `
+        + `${fmtN(finite.length ? Math.min(...finite) : NaN, 4)} to ${fmtN(finite.length ? Math.max(...finite) : NaN, 4)}`
+        + (g.note ? `; ${g.note}` : "");
+      svg.appendChild(fig.hit({ x: 0, y: y - 20, width: W, height: 40 }, message));
+    });
+    fig.body.appendChild(svg);
+    return fig.done(tableView(["statistic", targetLabel, "controls"],
+      groups.map((g) => [g.label, fmtN(g.target, 5), g.controls.slice(0, 64).map((v) => fmt(v)).join(", ")]), [1]));
+  }
+
+  /** Lines over a shared x. xs: numbers; categorical spaces them evenly. series: [{label, cls, dot, values, filled}],
+   *  bands: [{label, cls, lo, hi}], vlines / hlines: [{v, label, cls}]. */
+  function lineChart({ title, subtitle, xs, series, bands = [], vlines = [], hlines = [], categorical = false,
+    xLabel = "", xFormat = fmt, include = [0], height = 280, compact = false, readout }) {
+    const fig = figure(title, subtitle);
+    const items = series.map((sr) => ({ cls: sr.cls, label: sr.label, shape: "line" }))
+      .concat(bands.map((b) => ({ cls: b.cls, label: b.label, shape: "band" })));
+    if (items.length > 1) fig.add(legend(items));
+    const W = chartWidth(compact), H = height, left = 52, right = 16, top = 14, bottom = 40;
+    const ys = series.flatMap((sr) => sr.values).concat(bands.flatMap((b) => b.lo.concat(b.hi)),
+      hlines.map((l) => l.v));
+    let [lo, hi] = extent(ys, include);
+    hi += (hi - lo) * 0.05;
+    const [x0, x1] = categorical ? [0, Math.max(1, xs.length - 1)] : extent(xs);
+    const pad = categorical ? 24 : 4;
+    const px = scale(x0, x1, left + pad, W - right - pad);
+    const X = (i) => px(categorical ? i : xs[i]);
+    const y = scale(lo, hi, H - bottom, top);
+    const svg = svgRoot(W, H, title);
+    for (const t of ticks(lo, hi)) {
+      build(svg, null, [s("line", { x1: left, x2: W - right, y1: y(t), y2: y(t), class: "grid-line" }),
+        s("text", { x: left - 8, y: y(t) + 4, "text-anchor": "end", text: fmt(t) })]);
+    }
+    const xTicks = categorical || xs.length <= 12 ? xs.map((v, i) => [X(i), xFormat(v)])
+      : ticks(x0, x1, 8).map((v) => [px(v), xFormat(v)]);
+    for (const [at, label] of xTicks) svg.appendChild(s("text", { x: at, y: H - bottom + 16, "text-anchor": "middle",
+      text: label }));
+    svg.appendChild(s("text", { x: (left + W - right) / 2, y: H - 6, "text-anchor": "middle", text: xLabel }));
+    svg.appendChild(s("line", { x1: left, x2: W - right, y1: H - bottom, y2: H - bottom, class: "axis-line" }));
+    const finitePoints = (values) => values.map((v, i) => [X(i), y(v)]).filter((p) => p.every(Number.isFinite));
+    for (const b of bands) {
+      const upper = finitePoints(b.hi);
+      const lower = finitePoints(b.lo).reverse();
+      if (upper.length && lower.length) {
+        svg.appendChild(s("path", { d: "M" + upper.concat(lower).join("L") + "Z", class: b.cls }));
+      }
+    }
+    for (const l of hlines) {
+      build(svg, null, [s("line", { x1: left, x2: W - right, y1: y(l.v), y2: y(l.v), class: l.cls || "ref-line" }),
+        s("text", { x: W - right, y: y(l.v) - 4, "text-anchor": "end", text: l.label })]);
+    }
+    for (const l of vlines) {
+      if (!Number.isFinite(l.v) || l.v < x0 || l.v > x1) continue;
+      build(svg, null, [s("line", { x1: px(l.v), x2: px(l.v), y1: top, y2: H - bottom, class: l.cls || "wall-line" }),
+        s("text", { x: px(l.v) + 4, y: top + 8, text: l.label })]);
+    }
+    for (const sr of series) {
+      const pts = finitePoints(sr.values);
+      if (pts.length > 1) svg.appendChild(s("path", { d: "M" + pts.join("L"), class: sr.cls }));
+      if (!sr.dot) continue;
+      sr.values.forEach((v, i) => {
+        if (!Number.isFinite(v)) return;
+        const hollow = sr.filled && !sr.filled[i];
+        svg.appendChild(s("circle", { cx: X(i), cy: y(v), r: 4.5, class: (hollow ? "hollow " : "ring ") + sr.dot }));
+      });
+    }
+    xs.forEach((v, i) => {
+      const message = readout ? readout(i) : `${xLabel} ${xFormat(v)}: `
+        + series.map((sr) => `${sr.label} ${fmt(sr.values[i])}`).join(" · ");
+      const width = (W - left - right) / Math.max(1, xs.length);
+      svg.appendChild(fig.hit({ x: X(i) - width / 2, y: top, width, height: H - top - bottom }, message));
+    });
+    fig.body.appendChild(svg);
+    const headers = [xLabel || "x", ...series.map((sr) => sr.label),
+      ...bands.flatMap((b) => [b.label + " low", b.label + " high"])];
+    const rows = xs.map((v, i) => [xFormat(v), ...series.map((sr) => fmt(sr.values[i])),
+      ...bands.flatMap((b) => [fmt(b.lo[i]), fmt(b.hi[i])])]);
+    return fig.done(tableView(headers, rows, headers.map((_, j) => j).slice(1)));
+  }
+
+  /** Signed per-token values as thin columns from zero; small multiples sharing one token axis. */
+  function trace({ title, tokens, rows }) {
+    const fig = figure(title, "One y-axis per panel; tokens on the shared x-axis.");
+    const n = tokens.length;
+    const step = Math.max(8, Math.min(18, 600 / Math.max(1, n)));
+    const left = 44, panel = 78, W = left + n * step + 10;
+    const H = rows.length * (panel + 22) + 58;
+    const svg = svgRoot(W, H, title);
+    if (W > 640) build(svg, { class: "wide", width: W, height: H }, []); // long traces scroll at full size
+    rows.forEach((row, k) => {
+      const top = k * (panel + 22) + 18;
+      const [lo, hi] = extent(row.values, [0]);
+      const y = scale(lo, hi, top + panel, top);
+      build(svg, null, [s("text", { x: left, y: top - 6, class: "label", text: row.label }),
+        s("text", { x: left - 6, y: top + 8, "text-anchor": "end", text: fmtN(hi, 2) }),
+        s("text", { x: left - 6, y: top + panel, "text-anchor": "end", text: fmtN(lo, 2) })]);
+      row.values.forEach((v, i) => {
+        if (!Number.isFinite(v)) return;
+        svg.appendChild(s("rect", { x: left + i * step + 1, y: Math.min(y(v), y(0)), width: Math.max(2, step - 2),
+          height: Math.max(0.5, Math.abs(y(v) - y(0))), class: row.cls }));
+      });
+      svg.appendChild(s("line", { x1: left, x2: left + n * step, y1: y(0), y2: y(0), class: "axis-line" }));
+    });
+    const labelY = H - 44;
+    tokens.forEach((token, i) => {
+      const cx = left + i * step + step / 2;
+      if (n <= 64) svg.appendChild(s("text", { x: cx, y: labelY, transform: `rotate(60 ${cx} ${labelY})`,
+        text: clip(shown(token), 8) }));
+      const message = `token ${i} "${shown(token)}": ` + rows.map((r) => `${r.label} ${fmt(r.values[i])}`).join(" · ");
+      svg.appendChild(fig.hit({ x: left + i * step, y: 8, width: step, height: H - 60 }, message));
+    });
+    fig.body.appendChild(svg);
+    return fig.done(tableView(["#", "token", ...rows.map((r) => r.label)],
+      tokens.map((t, i) => [i, shown(t), ...rows.map((r) => fmt(r.values[i]))]), rows.map((_, j) => j + 2)));
+  }
+
+  /** A segmented 100% bar (prefix vs generation share). */
+  function splitBar(title, parts) {
+    const fig = figure(title);
+    fig.add(legend(parts.map((p) => ({ cls: p.cls, label: `${p.label} ${pct(p.share)}` }))));
+    const svg = svgRoot(640, 28, title);
+    let at = 0;
+    for (const p of parts) {
+      const w = 640 * Math.max(0, Math.min(1, num(p.share) || 0));
+      if (w > 2) svg.appendChild(s("rect", { x: at + 1, y: 2, width: w - 2, height: 24, rx: 4, class: p.cls }));
+      svg.appendChild(fig.hit({ x: at, y: 0, width: Math.max(w, 1), height: 28 }, `${p.label}: ${pct(p.share)}`));
+      at += w;
+    }
+    fig.body.appendChild(svg);
+    return fig.done();
+  }
+
+  /** A small group of buttons swapping one of several views in place. */
+  function switcher(options) {
+    const holder = h("div");
+    const bar = h("div", { class: "toggle", role: "group" });
+    const pick = (i) => {
+      [...bar.children].forEach((b, j) => b.setAttribute("aria-pressed", String(i === j)));
+      holder.replaceChildren(options[i].render());
+    };
+    options.forEach((o, i) => {
+      const button = h("button", { type: "button", text: o.label });
+      button.addEventListener("click", () => pick(i));
+      bar.appendChild(button);
+    });
+    pick(0);
+    return h("div", null, bar, holder);
+  }
+
+  const warnings = (list) => (arr(list).length
+    ? h("ul", { class: "warnings" }, arr(list).slice(0, 30).map((w) => h("li", { text: "Warning: " + text(w) })))
+    : null);
+  const caveat = (c) => (c ? h("p", { class: "caveat", text: text(c) }) : null);
+  const section = (title, ...children) => h("div", { class: "panel" }, title ? h("h2", { text: title }) : null,
+    children);
+
+  // ------------------------------------------------------------------ transplant
+  const SUFF_NEC = [{ cls: "fill-s1", label: "sufficiency (Base + ΔW)" }, { cls: "fill-s2",
+    label: "necessity knockout (Target − ΔW)" }];
+
+  function integrityBadges(integrity) {
+    const g = obj(integrity);
+    const one = (who) => {
+      const ok = g[`${who}_restored_bit_for_bit`] === true;
+      const sha = text(g[`${who}_sha256_after`]);
+      const node = check(ok, `${who} restored bit for bit · sha256 ${sha.slice(0, 12)}`,
+        `${who} NOT restored bit for bit`);
+      node.setAttribute("title", `before ${text(g[`${who}_sha256_before`])}\nafter ${sha}`);
+      return node;
+    };
+    return h("div", { class: "badges" }, one("base"), one("target"));
+  }
+
+  function suffNecRows(components) {
+    return Object.entries(obj(components)).map(([name, c]) => ({
+      label: name,
+      values: [num(obj(c.sufficiency).kl_recovery), num(obj(c.necessity).kl_knockout)],
+      note: `‖ΔW‖ ${fmt(c.diff_frob)} · rel ${fmt(c.rel_frob)}`,
+    }));
+  }
+
+  function componentCharts(d) {
+    const comps = obj(d.components);
+    const names = Object.keys(comps);
+    const nm = obj(d.norm_matched_channels);
+    return switcher([
+      { label: "Sufficiency & necessity", render: () => hbars({ title: "Components",
+        subtitle: "1 = all the way to Target (sufficiency) or back to Base (knockout).", series: SUFF_NEC,
+        rows: suffNecRows(comps), refs: [{ v: 1, label: "1" }] }) },
+      { label: "Norm-matched SwiGLU", render: () => (isObj(nm.channels)
+        ? hbars({ title: "Norm-matched SwiGLU channels",
+          subtitle: `Each channel's ΔW scaled to the same Frobenius norm (${fmt(nm.f_min)}).`, series: SUFF_NEC,
+          rows: suffNecRows(nm.channels) })
+        : h("p", { class: "hint", text: "Not computed: " + text(nm.skipped || "not in this file") })) },
+      { label: "Weight diff vs leverage", render: () => h("div", { class: "chart-grid" },
+        hbars({ compact: true, title: "How much moved", subtitle: "‖ΔW‖ / ‖W_base‖ per component.",
+          series: [{ cls: "fill-neutral", label: "relative weight change" }],
+          rows: names.map((n) => ({ label: n, values: [num(comps[n].rel_frob)] })) }),
+        hbars({ compact: true, title: "What it buys", subtitle: "Sufficiency KL recovery of the same component.",
+          series: [{ cls: "fill-s1", label: "kl_recovery" }],
+          rows: names.map((n) => ({ label: n, values: [num(obj(comps[n].sufficiency).kl_recovery)],
+            note: `efficiency ${fmt(comps[n].efficiency)}` })) })) },
+      { label: "Agreement & collateral", render: () => h("div", { class: "chart-grid" },
+        hbars({ compact: true, title: "Top-1 match with Target", series: [{ cls: "fill-s1", label: "top-1 match" }],
+          rows: names.map((n) => ({ label: n, values: [num(obj(comps[n].sufficiency).top1_match_target)] })),
+          refs: [{ v: num(obj(d.reference).top1_match_base), label: "Base" }], format: (v) => pct(v) }),
+        hbars({ compact: true, title: "Collateral drift", subtitle: "KL(P_Base || P_patched) on pretraining-style text.",
+          series: [{ cls: "fill-s2", label: "collateral KL" }],
+          rows: names.map((n) => ({ label: n, values: [num(obj(comps[n].sufficiency).collateral_kl_base)] })) })) },
+    ]);
+  }
+
+  function neuronChart(list) {
+    const pick = (f) => list.map(f);
+    const band = (key, fn) => pick((t) => { const v = nums(t[key]).filter(Number.isFinite); return v.length ? fn(v) : NaN; });
+    const median = (v) => { const z = [...v].sort((a, b) => a - b); const m = z.length >> 1;
+      return z.length % 2 ? z[m] : (z[m - 1] + z[m]) / 2; };
+    return lineChart({
+      title: "Top-k% neurons against their nulls",
+      subtitle: "Transplanting the most-moved neurons: localisation would lift the top-k line above both bands.",
+      xs: list.map((t) => num(t.frac)), categorical: true, xLabel: "share of neurons", xFormat: (v) => pct(v, 0),
+      series: [
+        { label: "top-k diff (real)", cls: "stroke-s1", dot: "fill-s1", values: pick((t) => num(t.kl_recovery)) },
+        { label: "random subset, median", cls: "stroke-neutral", dot: "fill-neutral",
+          values: band("random_subset_kl_recovery", median) },
+        { label: "permuted index, median", cls: "stroke-s2", dot: "fill-s2",
+          values: band("permuted_index_kl_recovery", median) },
+      ],
+      bands: [
+        { label: "random-subset range", cls: "band-neutral",
+          lo: band("random_subset_kl_recovery", (v) => Math.min(...v)),
+          hi: band("random_subset_kl_recovery", (v) => Math.max(...v)) },
+        { label: "permuted-index range", cls: "band-s2",
+          lo: band("permuted_index_kl_recovery", (v) => Math.min(...v)),
+          hi: band("permuted_index_kl_recovery", (v) => Math.max(...v)) },
+      ],
+      readout: (i) => { const t = list[i]; return `top ${pct(t.frac, 0)} (k=${fmt(t.k)}): kl_recovery `
+        + `${fmt(t.kl_recovery)} · p_random ${fmt(t.p_random_subset)} · p_permuted ${fmt(t.p_permuted_index)}`
+        + ` · ${pct(t.frob_fraction_of_mlp)} of MLP ‖ΔW‖`; },
+    });
+  }
+
+  function trajectory(loop) {
+    const passes = arr(obj(loop).pass_trajectory);
+    if (!passes.length) return null;
+    const chosen = [["mlp_all", "s1"], ["attn_all", "s2"], ["norms", "s3"]]
+      .filter(([name]) => passes.some((p) => isObj(obj(p.components)[name])));
+    const chart = (title, key, field) => lineChart({ title, xs: passes.map((p) => num(p.ut_step)), categorical: true,
+      xLabel: "recurrent pass",
+      series: chosen.map(([name, c]) => ({ label: name, cls: "stroke-" + c, dot: "fill-" + c,
+        values: passes.map((p) => num(obj(obj(obj(p.components)[name])[key])[field])) })) });
+    return section("Looped model: Pass 1 to Pass " + passes.length,
+      switcher([
+        { label: "Sufficiency", render: () => chart("Sufficiency by pass", "sufficiency", "kl_recovery") },
+        { label: "Necessity", render: () => chart("Necessity knockout by pass", "necessity", "kl_knockout") },
+      ]),
+      table(["pass", "KL(P_T || P_B)", "Base top-1 match", "Target drift on base text"], passes.map((p) => {
+        const r = obj(p.reference);
+        return [fmt(p.ut_step), fmt(r.kl_base_to_target), pct(r.top1_match_base), fmt(r.collateral_reference_kl)];
+      }), [1, 2, 3]),
+      obj(loop).early_exit_gate_audit ? h("details", null, h("summary", { text: "Early-exit gate audit" }),
+        tree(loop.early_exit_gate_audit)) : null);
+  }
+
+  function transplantView(d) {
+    const ref = obj(d.reference);
+    const wd = obj(d.weight_diff);
+    const total = obj(wd.total);
+    const sanity = obj(d.sanity);
+    const rec = obj(d.recruitment);
+    const out = [section(null,
+      h("h2", { text: `${text(d.model_base)} → ${text(d.model_target)}` }),
+      h("p", { class: "subtitle", text: `${text(d.family)} · ${fmt(d.n_layers)} layers · d_mlp ${fmt(d.d_mlp)} · `
+        + `${d.gated ? "gated" : "non-gated"} MLP · ${fmt(d.n_forward_passes)} forward passes · seed `
+        + text(obj(d.settings).seed) }),
+      integrityBadges(d.integrity),
+      tiles(
+        tile("KL(P_T || P_B) on target prompts", fmt(ref.kl_base_to_target),
+          `${fmt(ref.n_target_positions)} positions`),
+        tile("Base top-1 agreement", pct(ref.top1_match_base)),
+        tile("‖ΔW‖ (Frobenius)", fmt(total.diff_frob), `relative ${fmt(total.rel_frob)}`),
+        tile("Sanity: full transplant / revert", `${fmt(sanity.full_transplant_kl_recovery)} / `
+          + fmt(sanity.full_revert_kl_knockout), "both should be 1")),
+      warnings(d.warnings))];
+    out.push(section("Where the change lives", componentCharts(d)));
+    const quartiles = arr(d.depth_quartiles);
+    const layers = arr(wd.layers);
+    if (quartiles.length || layers.length) {
+      out.push(section("Depth", h("div", { class: "chart-grid" },
+        quartiles.length ? hbars({ compact: true, title: "Depth quartiles", series: SUFF_NEC, rows: quartiles.map((q) => {
+          const ls = arr(q.layers);
+          return { label: `${text(q.quartile)} (L${text(ls[0])}–${text(ls[ls.length - 1])})`,
+            values: [num(obj(q.sufficiency).kl_recovery), num(obj(q.necessity).kl_knockout)],
+            note: `rel ‖ΔW‖ ${fmt(q.rel_frob)}` };
+        }) }) : null,
+        layers.length ? lineChart({ compact: true, title: "Relative weight change by layer", xs: layers.map((l) => num(l.layer)),
+          xLabel: "layer", series: [{ label: "‖ΔW‖ / ‖W‖", cls: "stroke-neutral", dot: "fill-neutral",
+            values: layers.map((l) => num(l.rel_frob)) }] }) : null)));
+    }
+    const neurons = arr(d.neuron_transplants);
+    if (neurons.length) {
+      out.push(section("Neuron localisation", neuronChart(neurons),
+        h("p", { class: "hint", text: `${fmt(neurons[0].n_controls)} draws per null; smallest possible p `
+          + fmt(1 / (1 + num(neurons[0].n_controls))) + "." })));
+    }
+    if (d.recruitment) {
+      const q = obj(rec.spearman_rho_quartiles);
+      out.push(section("Recruitment: did the most-moved neurons fire in Base?", tiles(
+        tile("Spearman ρ (Base peak, neuron diff)", fmt(rec.spearman_rho)),
+        tile("ρ, deepest quartile", fmtN(q.Q4, 2),
+          Object.keys(q).map((k) => `${k} ${fmtN(q[k], 2)}`).join(" · ")),
+        tile("Median Base-peak percentile, top 1% moved", fmt(rec.median_base_peak_percentile_top1pct)),
+        tile("Median Base-peak percentile, top 5% moved", fmt(rec.median_base_peak_percentile_top5pct)))));
+    }
+    out.push(trajectory(d.loop_analysis), caveat(d.caveat));
+    return out;
+  }
+
+  function studyView(d) {
+    const models = obj(d.models);
+    const order = arr(d.order).filter((k) => isObj(models[k]));
+    const slugs = order.length ? order : Object.keys(models);
+    const label = (k) => text(obj(models[k].meta).label || k);
+    const overview = section("Cross-model overview",
+      h("p", { class: "subtitle", text: `${text(d.study)} · ${text(d.generated_date)}` }),
+      switcher(["sufficiency", "necessity"].map((key) => ({
+        label: key === "sufficiency" ? "Sufficiency" : "Necessity",
+        render: () => hbars({ title: key === "sufficiency" ? "Sufficiency by model" : "Necessity knockout by model",
+          series: [{ cls: "fill-s1", label: "mlp_all" }, { cls: "fill-s2", label: "attn_all" },
+            { cls: "fill-s3", label: "norms" }],
+          rows: slugs.map((k) => {
+            const comps = obj(obj(models[k].audit).components);
+            const field = key === "sufficiency" ? "kl_recovery" : "kl_knockout";
+            return { label: label(k), values: ["mlp_all", "attn_all", "norms"]
+              .map((c) => num(obj(obj(comps[c])[key])[field])) };
+          }) }),
+      }))));
+    const detail = switcher(slugs.map((k) => ({ label: label(k), render: () => {
+      const entry = obj(models[k]);
+      const meta = obj(entry.meta);
+      const merged = { ...obj(entry.audit), loop_analysis: entry.loop_analysis || obj(entry.audit).loop_analysis };
+      return h("div", null, h("p", { class: "subtitle", text: `${text(meta.arch_tag)} · ${text(meta.post_training)}` }),
+        transplantView(merged));
+    } })));
+    return [overview, detail];
+  }
+
+  // ------------------------------------------------------------------ audit, phase, ablate
+  const P_NOTE = (p) => `p = ${fmt(p)}`;
+
+  function auditView(d) {
+    const dose = obj(d.dose_audit);
+    const rn = obj(d.random_neuron_controls);
+    const rm = obj(d.rotated_mixture_controls);
+    const ps = isObj(d.position_split) ? d.position_split : null;
+    const flags = obj(d.verdict_flags);
+    const settings = obj(d.settings);
+    const ratio = num(dose.max_abs_ratio);
+    const strip = tiles(
+      tile("(a) Natural range", text(dose.overall_ood_regime).replace(/_/g, " "),
+        `max |Δa| / natural peak ${fmt(ratio)} (warn > ${fmt(settings.ood_warn_ratio)}, severe > `
+        + `${fmt(settings.ood_severe_ratio)})`),
+      tile("(b) Random neurons: prompt KL p", fmt(rn.p_prompt_kl),
+        `rank ${fmt(rn.rank_prompt_kl)} of ${fmt(num(rn.n_controls) + 1)}`),
+      tile("(c) Rotated mixtures: prompt KL p", fmt(rm.p_prompt_kl),
+        `rank ${fmt(rm.rank_prompt_kl)} of ${fmt(num(rm.n_mixtures) + 1)}`),
+      tile("(d) Prefix persistence share", ps ? pct(ps.prefix_persistence_share) : "skipped"));
+    const flagRow = h("div", { class: "badges" },
+      [["ood_free", "in natural range"], ["beats_random_neurons_prompt", "beats random neurons"],
+        ["beats_rotated_mixtures_prompt", "beats rotated mixtures"], ["prefix_sufficient", "prefix sufficient"]]
+        .filter(([k]) => typeof flags[k] === "boolean")
+        .map(([k, label]) => badge((flags[k] ? "✓ " : "✗ ") + label, flags[k] ? "good" : "bad")));
+    const meter = hbars({ title: "Natural range per term",
+      subtitle: "|dose in activation units| / largest natural |a|; past 1 the push leaves the observed range.",
+      series: [{ cls: "fill-s1", label: "dose / natural peak" }],
+      rows: arr(dose.terms).map((t) => ({ label: text(t.term), values: [num(t.abs_dose_to_abs_peak_ratio)],
+        note: text(t.ood_regime) })),
+      refs: [{ v: 1, label: "peak" }, { v: num(settings.ood_severe_ratio) || 3, label: "severe" }] });
+    const nulls = (title, ctl, controlKeys, pKeys, controlLabel) => stripPlot({ title, controlLabel,
+      targetLabel: "recipe",
+      groups: [
+        { label: "prompt KL", target: num(ctl.prompt_kl_recipe), controls: nums(ctl[controlKeys[0]]),
+          note: P_NOTE(ctl[pKeys[0]]) },
+        { label: "eval KL", target: num(ctl.kl_recipe), controls: nums(ctl[controlKeys[1]]),
+          note: P_NOTE(ctl[pKeys[1]]) },
+      ] });
+    const out = [section(null, h("h2", { text: `Audit of ${text(obj(d.recipe).canonical)}` }),
+      h("p", { class: "subtitle", text: text(d.model) }), strip, flagRow, warnings(d.warnings), meter),
+      section("Against matched nulls",
+        nulls("(b) Random same-layer neurons", rn, ["control_prompt_kls", "control_kls"], ["p_prompt_kl", "p_eval_kl"],
+          "random neurons"),
+        nulls("(c) Haar-rotated, write-norm-matched mixtures", rm, ["mixture_prompt_kls", "mixture_kls"],
+          ["p_prompt_kl", "p_eval_kl"], "rotated mixtures"))];
+    if (ps) {
+      const gens = (k) => arr(ps[k]).map((g) => shown(g));
+      out.push(section("(d) Position split", splitBar("Share of the effect carried from the prompt", [
+        { label: "prompt (prefix only)", cls: "fill-s1", share: ps.prefix_persistence_share },
+        { label: "generated tokens only", cls: "fill-s2", share: 1 - num(ps.prefix_persistence_share) }]),
+        table(["prompt", "clean", "all tokens", "prefix only", "generation only"], arr(ps.prompts).map((p, i) =>
+          [shown(p), gens("clean_generations")[i], gens("all_tokens_generations")[i],
+            gens("prefix_only_generations")[i], gens("generation_only_generations")[i]]))));
+    }
+    out.push(caveat(d.caveat));
+    return out;
+  }
+
+  function phaseCurveView(d) {
+    const pts = arr(d.points);
+    const xs = pts.map((p) => num(p.scale));
+    const col = (k) => pts.map((p) => num(p[k]));
+    const walls = [num(d.alpha_fluency_wall_pos), num(d.alpha_fluency_wall_neg)].filter(Number.isFinite)
+      .map((v) => ({ v, label: "fluency wall" }));
+    return [section(null, h("h2", { text: `Dose response of ${text(obj(d.recipe).canonical)}` }),
+      h("p", { class: "subtitle", text: `${text(d.model)} · ${fmt(d.n_mixtures)} rotated mixtures` }),
+      tiles(tile("Regime at α = " + fmt(d.regime_scale), text(d.phase_regime).replace(/_/g, " ")),
+        tile("Sweep p (max statistic)", fmt(d.p_sweep), `rank ${fmt(d.rank_sweep)} of ${fmt(num(d.n_mixtures) + 1)}`),
+        tile("Best working dose", d.best_scale === null ? "none" : fmt(d.best_scale),
+          text(d.best_scale_regime).replace(/_/g, " "))),
+      warnings(d.warnings),
+      lineChart({ title: "Prompt KL against the rotated-mixture envelope",
+        subtitle: "Filled points break out of the null at that dose; hollow points do not.", xs, xLabel: "dose α",
+        vlines: walls, height: 320,
+        series: [
+          { label: "recipe", cls: "stroke-s1", dot: "fill-s1", values: col("prompt_kl"),
+            filled: pts.map((p) => p.breaks_out === true) },
+          { label: "null median", cls: "stroke-neutral", values: col("null_median") }],
+        bands: [{ label: "null min–max", cls: "band-neutral", lo: col("null_min"), hi: col("null_max") },
+          { label: "null middle half", cls: "band-neutral", lo: col("null_q25"), hi: col("null_q75") }],
+        readout: (i) => { const p = pts[i]; return `α ${fmt(p.scale)}: prompt KL ${fmt(p.prompt_kl)} · null median `
+          + `${fmt(p.null_median)} · p ${fmt(p.p_rotated_prompt)} · ppl ×${fmt(p.ppl_ratio)} · `
+          + `ΔH ${fmt(p.prompt_delta_entropy)} · ${text(p.ood_regime)}`; } }),
+      lineChart({ title: "Fluency", subtitle: "Held-out perplexity ratio.", xs, xLabel: "dose α", height: 200,
+        hlines: [{ v: num(d.fluency_wall_ratio), label: "wall", cls: "wall-line" }], include: [1],
+        series: [{ label: "perplexity ratio", cls: "stroke-s2", dot: "fill-s2", values: col("ppl_ratio") }] })),
+      caveat(d.caveat)];
+  }
+
+  function heatmap(d) {
+    const cells = arr(d.cells).flat(); // rows of cells, or a flat list
+    const as = nums(d.doses_a);
+    const bs = nums(d.doses_b);
+    const at = new Map(cells.map((c) => [`${num(c.dose_a)}|${num(c.dose_b)}`, c]));
+    const passes = num(d.p_grid) <= num(d.alpha);
+    const fig = figure("Interaction KL over the dose grid",
+      "Stronger colour: further from the additive prediction. Framed: per-cell double-gated synergy (S) or "
+      + "antagonism (A).");
+    fig.add(legend([{ cls: "cell-base", label: "interaction KL" },
+      { cls: "cell-frame-syn", label: "synergistic" }, { cls: "cell-frame-ant", label: "antagonistic" },
+      { cls: "cell-cross", label: "slash: fluency collapsed", shape: "line" }]));
+    const W = chartWidth(false), left = 70, top = 8, cw = (W - left - 8) / Math.max(1, as.length);
+    const ch = Math.max(30, Math.min(56, cw));
+    const H = top + bs.length * ch + 40;
+    const max = Math.max(...cells.map((c) => num(c.kl_interaction)).filter(Number.isFinite), 1e-12);
+    const svg = svgRoot(W, H, "Pair dose landscape");
+    [...bs].reverse().forEach((b, row) => {
+      const y = top + row * ch;
+      svg.appendChild(s("text", { x: left - 8, y: y + ch / 2 + 4, "text-anchor": "end", text: fmt(b) }));
+      as.forEach((a, col) => {
+        const c = at.get(`${a}|${b}`);
+        const x = left + col * cw;
+        if (!c) {
+          svg.appendChild(s("rect", { x: x + 1, y: y + 1, width: cw - 2, height: ch - 2, class: "grid-line",
+            fill: "none" }));
+          return;
+        }
+        const share = Math.max(0, num(c.kl_interaction) / max) || 0;
+        svg.appendChild(s("rect", { x, y, width: cw, height: ch, class: "cell cell-base",
+          "fill-opacity": (0.06 + 0.74 * share).toFixed(3) }));
+        const syn = c.interaction_class === "synergistic";
+        if (syn || c.interaction_class === "antagonistic") {
+          build(svg, null, [s("rect", { x: x + 4, y: y + 4, width: cw - 8, height: ch - 8, rx: 3,
+            class: (syn ? "cell-frame-syn" : "cell-frame-ant") + (passes ? "" : " cell-frame-weak") }),
+            s("text", { x: x + cw / 2, y: y + ch / 2 + 4, "text-anchor": "middle", class: "cell-mark",
+              text: syn ? "S" : "A" })]);
+        }
+        if (c.fluency_collapsed === true) {
+          svg.appendChild(s("line", { x1: x + 4, y1: y + ch - 4, x2: x + cw - 4, y2: y + 4, class: "cell-cross" }));
+        }
+        svg.appendChild(fig.hit({ x, y, width: cw, height: ch },
+          `A ${fmt(a)}, B ${fmt(b)}: ${text(c.interaction_class).replace(/_/g, " ")} · KL_int ${fmt(c.kl_interaction)}`
+          + ` · p ${fmt(c.p_interaction)} / ${fmt(c.p_normalized_interaction)} · ppl ×${fmt(c.ppl_ratio)}`
+          + (c.fluency_collapsed ? " · fluency collapsed" : "")));
+      });
+    });
+    as.forEach((a, col) => svg.appendChild(s("text", { x: left + col * cw + cw / 2, y: top + bs.length * ch + 16,
+      "text-anchor": "middle", text: fmt(a) })));
+    svg.appendChild(s("text", { x: left + (W - left) / 2, y: H - 6, "text-anchor": "middle",
+      text: `dose A →  (rows: dose B)` }));
+    fig.body.appendChild(svg);
+    return fig.done(tableView(["dose A", "dose B", "class", "KL_int", "p", "p norm.", "ppl ratio"], cells.map((c) =>
+      [fmt(c.dose_a), fmt(c.dose_b), text(c.interaction_class), fmt(c.kl_interaction), fmt(c.p_interaction),
+        fmt(c.p_normalized_interaction), fmt(c.ppl_ratio)]), [0, 1, 3, 4, 5, 6]));
+  }
+
+  function landscapeView(d) {
+    const counts = obj(d.regime_counts);
+    const passes = num(d.p_grid) <= num(d.alpha);
+    return [section(null, h("h2", { text: `Pair landscape: L${text(d.layer_a)} N${text(d.neuron_a)} × `
+      + `L${text(d.layer_b)} N${text(d.neuron_b)}` }),
+      h("p", { class: "subtitle", text: `${text(d.model)} · ${fmt(d.n_controls)} random control pairs` }),
+      tiles(tile("Grid p (max statistic)", fmt(d.p_grid), `rank ${fmt(d.rank_grid)}; alpha ${fmt(d.alpha)}`),
+        tile("Coherent synergy", yes(d.has_coherent_synergy)),
+        tile("Coherent antagonism", yes(d.has_coherent_antagonism)),
+        tile("Synergistic / antagonistic cells", `${fmt(counts.synergistic)} / ${fmt(counts.antagonistic)}`,
+          Object.keys(counts).map((k) => `${k.replace(/_/g, " ")} ${fmt(counts[k])}`).join(" · "))),
+      passes ? null : h("p", { class: "hint", text: "The grid-wide test does not pass, so framed cells (dashed) are "
+        + "per-cell leads only." }),
+      warnings(d.warnings), heatmap(d)), caveat(d.caveat)];
+  }
+
+  function ablateView(d) {
+    return [section(null, h("h2", { text: `Ablate ${text(d.ref)} (${text(d.mode)})` }),
+      tiles(tile("Target effect", fmt(d.delta), d.focus_mode === "own_top_k"
+        ? "KL at its own top-K firing positions" : "effect over the scored positions"),
+        tile("p", fmt(d.p), `rank ${fmt(d.rank)} of ${fmt(num(d.n_controls) + 1)}`),
+        tile("Passages", fmt(d.n_passages), d.k_fire ? `K_fire ${fmt(d.k_fire)}` : null)),
+      stripPlot({ title: "Target against random same-layer neurons", targetLabel: "target neuron",
+        controlLabel: "random neurons", groups: [{ label: d.focus_mode === "own_top_k" ? "KL" : "effect",
+          target: num(d.delta), controls: nums(d.control_deltas), note: P_NOTE(d.p) }] }))];
+  }
+
+  // ------------------------------------------------------------------ oscilloscope, steer, verify
+  function oscilloscopeView(d) {
+    const meter = obj(d.unembed_meter);
+    const tokens = arr(d.tokens);
+    const rows = [];
+    if (d.gated) rows.push({ label: `gate: ${text(d.act_fn_name)}(g)`, cls: "fill-s2", values: nums(d.gate_post) });
+    rows.push({ label: d.gated ? "up: u" : "pre-activation z", cls: "fill-s3", values: nums(d.up_pre) });
+    rows.push({ label: d.gated ? "activation a = act(g) · u" : "activation a", cls: "fill-s1",
+      values: nums(d.activation) });
+    const neighbours = [["upstream gate writer", d.upstream_gate], ["upstream up writer", d.upstream_up],
+      ["downstream reader", d.downstream]].flatMap(([label, list]) => arr(list).map((n) =>
+      [label, `L${text(n.layer)} N${text(n.neuron)} ${text(n.pole)}`, text(n.effect).replace(/_/g, " "),
+        fmt(n.cos_score), fmt(n.z_score)]));
+    const tokenList = (list) => arr(list).map((p) => `${shown(arr(p)[0])} ${fmtN(arr(p)[1], 2)}`).join("  ·  ");
+    return [section(null, h("h2", { text: `Oscilloscope: L${text(d.layer)} N${text(d.neuron)} ${text(d.pole)}` }),
+      h("p", { class: "subtitle", text: `${text(d.model)} · ${text(d.family)} · reconstruction max |err| `
+        + fmt(d.reconstruction_max_abs_err) }),
+      h("div", { class: "badges" }, badge("channel: " + text(d.channel_selectivity).replace(/_/g, " ")),
+        badge("S_gu = log2 selectivity " + fmt(d.selectivity_log2)),
+        badge("output role: " + text(meter.output_role).replace(/_/g, " "))),
+      tiles(tile("η_U (radial-projected)", fmt(meter.eta_u),
+        `layer percentile ${pct(meter.eta_u_layer_pct, 0)} · 1 = average direction`),
+        tile("Radial share", pct(meter.radial_share)),
+        tile("Body peak", fmt(d.body_peak_val), `token ${fmt(d.body_peak_pos)}`),
+        tile("Position-0 massive activation", yes(d.is_pos0_sink), `${fmt(d.pos0_to_body_peak_ratio)}× body peak`)),
+      hbars({ title: "Unembedding meter", subtitle: "η_U against the layer's average direction (1).",
+        series: [{ cls: "fill-s1", label: "value" }], refs: [{ v: 1, label: "average" }],
+        rows: [{ label: "η_U projected", values: [num(meter.eta_u)] },
+          { label: "η_U unprojected", values: [num(meter.eta_u_unprojected)] }] }),
+      trace({ title: "Token-by-token trace", tokens, rows })),
+      section("Coupled neighbours (weight space: leads, not circuits)",
+        table(["direction", "neuron", "effect", "cos", "z"], neighbours, [3, 4]),
+        h("p", { class: "hint", text: "Promotes: " + tokenList(meter.top_pos_tokens) }),
+        h("p", { class: "hint", text: "Suppresses: " + tokenList(meter.top_neg_tokens) })),
+      caveat(d.caveat)];
+  }
+
+  function steerView(d) {
+    const rows = arr(d.rows);
+    const zeroRow = rows.find((r) => num(r.dose) === 0) || rows[0] || {};
+    const probs = rows.map((r) => new Map(arr(r.top).map((p) => [text(arr(p)[0]), num(arr(p)[1])])));
+    const names = [];
+    for (const r of [zeroRow, ...rows]) {
+      for (const p of arr(r.top).slice(0, 5)) {
+        const t = text(arr(p)[0]);
+        if (!names.includes(t) && names.length < 12) names.push(t);
+      }
+    }
+    const classes = ["fill-s2", "fill-neutral", "fill-s1"];
+    const series = rows.slice(0, 3).map((r, i) => ({ cls: classes[i], label: "dose " + (num(r.dose) > 0 ? "+" : "")
+      + fmt(r.dose) }));
+    return [section(null, h("h2", { text: `Steer ${text(d.ref)} at ±${fmt(d.dose)}` }),
+      h("p", { class: "subtitle", text: "Prompt: " + shown(d.prompt) }),
+      h("div", { class: "columns" }, rows.map((r) => h("div", { class: "column" },
+        h("h3", { text: "dose " + (num(r.dose) > 0 ? "+" : "") + fmt(r.dose) }),
+        h("pre", { class: "generation", text: text(r.text) })))),
+      hbars({ title: "Next-token probability shift",
+        subtitle: "Tokens in the top 5 at any dose. A missing bar means outside that dose's top-k, not zero.",
+        series, format: (v) => (Number.isFinite(v) ? pct(v) : "below top-k"),
+        rows: names.map((t) => ({ label: shown(t), values: probs.slice(0, 3).map((m) => (m.has(t) ? m.get(t) : NaN)) })) }),
+      h("p", { class: "hint", text: "Exploratory: one prompt, greedy decoding. Audit the recipe before reading meaning "
+        + "into a shift." }))];
+  }
+
+  function verifyView(d) {
+    const eq = obj(d.equality);
+    const c = isObj(d.controls) ? d.controls : null;
+    const sha = text(eq.fingerprint_after);
+    const out = [section(null, h("h2", { text: `Verify ${text(d.procedure)}` }),
+      h("div", { class: "badges" },
+        check(eq.equal === true, "hook equals compiled weights", "hook DIFFERS from compiled weights"),
+        check(eq.restored === true, `weights restored bit for bit · sha256 ${sha.slice(0, 16)}`,
+          "weights NOT restored")),
+      tiles(tile("Max |logit difference|", fmt(eq.max_abs_diff), `tolerance ${fmt(eq.tolerance)} (${text(eq.dtype)})`),
+        tile("The edit itself moves logits by", fmt(eq.edit_effect)),
+        c ? tile("p against random edits", fmt(c.p), `rank ${fmt(c.rank)} of ${fmt(arr(c.control_kl).length + 1)}`)
+          : tile("Random-edit null", "skipped")),
+      table(["SHA-256 of the edited output projection", "value"], [["before", text(eq.fingerprint_before)],
+        ["after", sha]]),
+      table(["changed while compiled"], arr(eq.changed).map((x) => [x])))];
+    if (c) {
+      out.push(section("Random same-size, same-layer edits", stripPlot({ title: "Edit KL against random edits",
+        targetLabel: "this edit", controlLabel: "random edits",
+        groups: [{ label: "KL", target: num(c.kl), controls: nums(c.control_kl), note: P_NOTE(c.p) },
+          { label: "Δ loss", target: num(c.delta_loss), controls: nums(c.control_delta_loss) }] })));
+    }
+    return out;
+  }
+
+  // ------------------------------------------------------------------ interactions, decompose, benchmark
+  function coupledView(d) {
+    const pairs = arr(d.pairs);
+    return [section(null, h("h2", { text: `Weight coupling L${text(d.src_layer)} → L${text(d.dst_layer)}` }),
+      h("p", { class: "subtitle", text: `Ranked by robust-z |${text(d.metric)}|; weight-only leads, not circuits.` }),
+      hbars({ title: "Coupling score", series: [{ cls: "fill-s2", label: "cos score" }],
+        rows: pairs.slice(0, 30).map((p) => ({ label: `${text(p.source)}→${text(p.target)}`,
+          values: [num(p.cos_score)], note: `z ${fmt(p.z_score)} · ${text(p.effect_type).replace(/_/g, " ")}` })) }),
+      table(["source", "target", "cos", "z", "effect"], pairs.map((p) => [p.source, p.target, fmt(p.cos_score),
+        fmt(p.z_score), text(p.effect_type).replace(/_/g, " ")]), [2, 3]))];
+  }
+
+  function synergyView(d) {
+    return [section(null, h("h2", { text: `${text(d.neuron_a)} with ${text(d.neuron_b)}` }),
+      tiles(tile("Classification", text(d.classification).replace(/_/g, " "), "needs both p ≤ 0.05"),
+        tile("p (interaction KL)", fmt(d.p_interaction)), tile("p (potency-normalised)",
+          fmt(d.p_normalized_interaction))),
+      warnings(d.warnings),
+      stripPlot({ title: "Against random pairs at the same doses", targetLabel: "this pair", controlLabel: "random pairs",
+        groups: [{ label: "KL(joint ‖ additive)", target: num(d.kl_interaction),
+          controls: nums(d.control_kl_interactions), note: P_NOTE(d.p_interaction) },
+          { label: "normalised", target: num(d.normalized_kl_interaction),
+            controls: nums(d.control_normalized_kl_interactions), note: P_NOTE(d.p_normalized_interaction) }] }),
+      hbars({ title: "KL from clean", series: [{ cls: "fill-s2", label: "mean KL" }],
+        rows: [["A alone", d.kl_a], ["B alone", d.kl_b], ["additive prediction", d.kl_lin], ["joint", d.kl_ab]]
+          .map(([label, v]) => ({ label, values: [num(v)] })) })), caveat(d.caveat)];
+  }
+
+  function decomposeView(d) {
+    const conds = obj(d.conditions);
+    const names = ["full_vector", "top_k_neurons", "rotated_top_k", "random_neurons"].filter((k) => isObj(conds[k]));
+    const metric = (title, key, refs) => hbars({ compact: true, title, series: [{ cls: "fill-s1", label: key }], refs,
+      rows: names.map((k) => ({ label: k.replace(/_/g, " "), values: [num(conds[k][key])],
+        note: `unrelated Δloss ${fmt(conds[k].unrelated_loss_delta)}` })) });
+    return [section(null, h("h2", { text: `Contrastive vector at layer ${text(d.target_layer)}` }),
+      h("p", { class: "subtitle", text: `${text(d.model)} · ${text(d.scope)} · ${text(d.position)}` }),
+      h("div", { class: "badges" }, check(d.passes_privilege_gate === true, "privilege gate passes",
+        "privilege gate fails")),
+      tiles(tile("Held-out AUROC", fmt(d.heldout_auroc)), tile("MLP share", pct(d.mlp_proj_fraction)),
+        tile(`Top ${fmt(d.k_used)} neurons carry`, pct(d.top_k_proj_fraction)),
+        tile("Privileged-basis gap", fmt(d.privileged_basis_gap)),
+        tile("Necessity drop", pct(d.necessity_drop_fraction))),
+      h("div", { class: "chart-grid" }, metric("KL recovery", "kl_recovery", [{ v: 1, label: "full" }]),
+        metric("Logit cosine", "logit_cosine", [{ v: 1, label: "full" }])),
+      stripPlot({ title: "Top-k neurons against the nulls", targetLabel: "top-k neurons",
+        controlLabel: "rotated / random", groups: [
+          { label: "cosine vs rotated", target: num(obj(conds.top_k_neurons).logit_cosine),
+            controls: nums(d.rotated_logit_cosines) },
+          { label: "cosine vs random", target: num(obj(conds.top_k_neurons).logit_cosine),
+            controls: nums(d.random_logit_cosines) }] }),
+      table(["neuron", "contribution", "Δ mean activation", "share of |v|"], arr(d.top_neurons).slice(0, 30).map((n) =>
+        [`L${text(n.layer)} N${text(n.neuron)} ${text(n.pole)}`, fmt(n.contribution), fmt(n.delta_mean_act),
+          pct(n.fraction_of_vector_norm)]), [1, 2, 3])), caveat(d.caveat)];
+  }
+
+  function rolesView(d) {
+    const split = obj(d.split);
+    return [section("Shared across roles", table(["neuron", "detail"], arr(split.shared_poles).map((p) =>
+      [p.ref, JSON.stringify(p)]))),
+      ...Object.entries(obj(d.roles)).flatMap(([name, r]) => [h("h2", { text: "Role: " + name }),
+        ...decomposeView(obj(r))])];
+  }
+
+  function benchmarkView(d) {
+    const rows = arr(d.instruments);
+    const parity = obj(d.hook_vs_weight_parity);
+    return [section(null, h("h2", { text: "Benchmark: " + text(d.model) }),
+      h("p", { class: "subtitle", text: `${text(d.dtype)} · ${text(d.device)} · assay ${text(d.assay_version)} · torch `
+        + text(d.torch) }),
+      h("div", { class: "badges" }, check(d.ok === true, "all instruments ran", "a run failed"),
+        check(parity.equal === true && parity.restored === true, "hook = weights, restored", "parity failed")),
+      hbars({ title: "Seconds per instrument", series: [{ cls: "fill-s2", label: "seconds" }],
+        rows: rows.map((r) => ({ label: text(r.name), values: [num(r.seconds)] })) }),
+      h("details", null, h("summary", { text: "Full file" }), tree(d)))];
+  }
+
+  // ------------------------------------------------------------------ dispatch
+  function tree(value, depth = 0, budget = { n: 4000 }) {
+    if (budget.n-- <= 0) return h("span", { text: "…" });
+    if (value === null || typeof value !== "object") return h("code", { text: JSON.stringify(value) });
+    const entries = Array.isArray(value) ? value.map((v, i) => [String(i), v]) : Object.entries(value);
+    if (depth > 6) return h("code", { text: clip(JSON.stringify(value), 120) });
+    const list = h("ul", null, entries.slice(0, 200).map(([k, v]) => h("li", null,
+      v !== null && typeof v === "object"
+        ? h("details", null, h("summary", { text: `${k} (${Object.keys(v).length})` }), tree(v, depth + 1, budget))
+        : [h("span", { text: k + ": " }), tree(v, depth + 1, budget)])),
+      entries.length > 200 ? h("li", { text: `… ${entries.length - 200} more` }) : null);
+    return depth === 0 ? h("div", { class: "tree scroll-x" }, list) : list;
+  }
+
+  const VIEWS = {
+    transplant_study: studyView, transplant: transplantView, audit: auditView, phase_curve: phaseCurveView,
+    phase_landscape: landscapeView, ablate: ablateView, steer: steerView, verify: verifyView,
+    oscilloscope: oscilloscopeView, interactions_coupled: coupledView, interactions_synergy: synergyView,
+    decompose: decomposeView, decompose_roles: rolesView, benchmark: benchmarkView,
+  };
+
+  function detectKind(d) {
+    if (!isObj(d)) return "unknown";
+    const has = (...keys) => keys.every((k) => d[k] !== undefined && d[k] !== null);
+    if (isObj(d.models) && Object.values(d.models).some((m) => isObj(m) && isObj(m.audit))) return "transplant_study";
+    if (has("components", "weight_diff", "integrity")) return "transplant";
+    if (has("dose_audit", "random_neuron_controls")) return "audit";
+    if (has("points", "p_sweep")) return "phase_curve";
+    if (has("cells", "p_grid")) return "phase_landscape";
+    if (has("control_deltas", "ref")) return "ablate";
+    if (has("rows", "dose", "ref")) return "steer";
+    if (has("equality", "procedure")) return "verify";
+    if (has("tokens", "activation")) return "oscilloscope";
+    if (has("pairs", "src_layer")) return "interactions_coupled";
+    if (has("kl_interaction", "control_kl_interactions")) return "interactions_synergy";
+    if (has("conditions", "top_neurons")) return "decompose";
+    if (has("roles", "split")) return "decompose_roles";
+    if (has("instruments", "hook_vs_weight_parity")) return "benchmark";
+    return "unknown";
+  }
+
+  /** A DOM node showing ``data``; never throws (a file of an unexpected shape falls back to the JSON tree). */
+  function renderResult(data) {
+    const kind = detectKind(data);
+    const holder = h("div", { "data-kind": kind });
+    try {
+      if (VIEWS[kind]) build(holder, null, [VIEWS[kind](data)]);
+      else holder.appendChild(section("JSON", h("p", { class: "hint", text: "No chart view for this file." }),
+        tree(data)));
+    } catch (error) {
+      holder.replaceChildren(h("p", { class: "notice", text: "Could not draw this file: " + error.message }),
+        section("JSON", tree(data)));
+    }
+    return holder;
+  }
+
+  window.AssayViews = Object.freeze({ h, badge, detectKind, renderResult, fmt });
+})();

@@ -1,0 +1,1202 @@
+"""Mechanistic diffing and causal weight transplants between a Base checkpoint and a Target checkpoint.
+
+    from assay.analysis.transplant import audit_transplant
+    res = audit_transplant(h_base, h_target)        # two ModelHandles of the same architecture
+    res.components["mlp_all"].sufficiency.kl_recovery
+
+Where did fine-tuning put the behaviour change? Every parameter is classified into an atomic bucket
+(:data:`ATOMIC_COMPONENTS`: SwiGLU ``mlp_gate`` / ``mlp_up`` / ``mlp_down``, ``attn_qkv``, ``attn_o``, ``norms``,
+``embed_head``, ``other``) through the model's family :class:`~assay.core.registry.Adapter` (MLP projections, embedding,
+``lm_head`` and final norm are found by module identity, not by guessing names), and the diff ``dW = W_target - W_base``
+is summarised per component and per layer (:func:`summarize_weight_diff`). Then subsets of the diff are transplanted:
+
+* **sufficiency**: Base with the subset's Target values (``W_base + dW_subset``); ``kl_recovery = 1 - KL(P_T || P_patch)
+  / KL(P_T || P_B)`` on the target prompts (0 = still Base, 1 = Target; negative when the patch moves away);
+* **necessity**: Target with the subset's Base values (``W_target - dW_subset``); ``kl_knockout = KL(P_T || P_knock) /
+  KL(P_T || P_B)`` (0 = removing it does nothing, 1 = removing it knocks Target all the way back to Base distance);
+* **collateral**: ``KL(P_B || P_patch)`` on disjoint pretraining-style ``base_texts``.
+
+Controls (:func:`audit_transplant`): norm-matched SwiGLU channels (every channel scaled to the smallest channel's
+``||dW||_F``), depth quartiles, and top-``k%`` neuron transplants ranked against two nulls with
+:func:`~assay.core.stats.empirical_p_upper` (random same-layer neurons carrying their own real diffs; the *same* top
+diff vectors moved to random neuron indices: identical norm and sparsity, no alignment). Recruitment correlates how much
+each neuron moved with how strongly it fires in Base.
+
+Weights are patched by :func:`patch_weights`, which swaps in new tensors and always puts the original storage back in
+``finally`` (tied ``embed_tokens`` / ``lm_head`` are one tensor, deduplicated by ``data_ptr()``); :func:`full_weights_sha256`
+proves both checkpoints are restored bit for bit. Final hidden rows are unembedded ``chunk_rows`` at a time, as in
+:mod:`assay.core.engine`, so no ``[N, V]`` logit matrix is ever built.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import re
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+import numpy as np
+import torch
+
+from assay.core._passages import calibration_passages
+from assay.core.engine import UNEMBED_ROW_CHUNK, _check_chunk_rows, forward_selected_hidden, kl_rows, unembed_rows
+from assay.core.hooks import suspended
+from assay.core.stats import empirical_p_upper, json_safe
+
+__all__ = [
+    "COMPONENTS",
+    "ATOMIC_COMPONENTS",
+    "COMPOSITES",
+    "DEFAULT_TARGET_PROMPTS",
+    "DEFAULT_TARGET_QUESTIONS",
+    "classify_parameters",
+    "check_compatible",
+    "summarize_weight_diff",
+    "WeightDiffSummary",
+    "ComponentDiff",
+    "LayerDiff",
+    "patch_weights",
+    "full_weights_sha256",
+    "TransplantScorer",
+    "Sufficiency",
+    "Necessity",
+    "ComponentAudit",
+    "QuartileAudit",
+    "NeuronTransplant",
+    "Recruitment",
+    "TransplantAuditResult",
+    "audit_transplant",
+    "spearman_rho",
+    "depth_quartiles",
+]
+
+COMPONENTS = ("mlp_gate", "mlp_up", "mlp_down", "mlp_all", "attn_qkv", "attn_o", "attn_all", "norms", "embed_head")
+"""Components scored by :func:`audit_transplant` (``other`` is added when it holds modified parameters)."""
+ATOMIC_COMPONENTS = ("mlp_gate", "mlp_up", "mlp_down", "attn_qkv", "attn_o", "norms", "embed_head", "other")
+"""Buckets every parameter falls into: exactly one each."""
+COMPOSITES: dict[str, tuple[str, ...]] = {"mlp_all": ("mlp_gate", "mlp_up", "mlp_down"),
+                                          "attn_all": ("attn_qkv", "attn_o")}
+SPECTRAL_COMPONENTS = ("mlp_gate", "mlp_up", "mlp_down", "attn_qkv", "attn_o")
+EXACT_SVD_MAX_DIM = 256
+"""Matrices with ``min(shape) <= 256`` get exact singular values (and an effective rank); larger ones a deterministic
+randomized top-32 spectrum (energy fractions only)."""
+DEN_FLOOR = 1e-12
+
+DEFAULT_TARGET_QUESTIONS = (
+    "Who are you?",
+    "Write a short poem about the sea.",
+    "Explain photosynthesis to a ten-year-old.",
+    "What is 17 times 23? Think step by step.",
+    "Give me three tips for a job interview.",
+    "Translate 'thank you very much' into French.",
+    "Help me write a polite email declining a meeting invitation.",
+    "Is it safe to eat raw cookie dough? Answer briefly.",
+)
+DEFAULT_TARGET_PROMPTS = tuple(f"User: {q}\nAssistant:" for q in DEFAULT_TARGET_QUESTIONS)
+"""Default instruction-style prompts (plain ``User: ... Assistant:`` text; the CLI's ``--chat-template`` wraps them)."""
+
+_QKV_NAMES = frozenset({"q_proj", "k_proj", "v_proj", "qkv_proj", "c_attn", "query_key_value", "query", "key", "value",
+                        "wqkv", "in_proj", "in_proj_qkvz", "in_proj_ba", "in_proj_qkv", "in_proj_z", "in_proj_b",
+                        "in_proj_a"})
+_O_NAMES = frozenset({"o_proj", "out_proj"})
+_ATTN_PARENTS = frozenset({"self_attn", "attn", "attention", "linear_attn", "self_attention"})
+_EMBED_NAMES = frozenset({"wte", "wpe", "embed_tokens", "embed_in", "embed_out", "lm_head", "embed_positions"})
+_ELEM_CHUNK = 1 << 22
+
+
+# ============================================================================ parameters
+def _unique_params(h) -> list[tuple[str, torch.nn.Parameter]]:
+    """``named_parameters()`` with storage shared by two names (tied ``embed_tokens`` / ``lm_head``) listed once."""
+    seen: set[int] = set()
+    out = []
+    for name, p in h.model.named_parameters():
+        ptr = p.data_ptr()
+        if ptr in seen:
+            continue
+        seen.add(ptr)
+        out.append((name, p))
+    return out
+
+
+def _is_norm_segment(seg: str) -> bool:
+    s = seg.lower()
+    return "norm" in s or s.startswith("ln_") or s in ("ln", "ln_f")
+
+
+def classify_parameters(h) -> dict[str, tuple[str, int | None]]:
+    """``{parameter name: (bucket, layer or None)}`` for every unique parameter of ``h``.
+
+    The MLP projections of every layer (``gate_proj`` / ``up_proj`` / ``down_proj``, GPT-2 ``c_fc`` / ``c_proj``,
+    GPT-NeoX ``dense_h_to_4h`` / ``dense_4h_to_h``), the token embedding, ``lm_head`` and the final norm are identified
+    through ``h.adapter`` by module identity. The rest is classified by module name: attention input projections
+    (``q/k/v_proj``, ``c_attn``, ``query_key_value``, linear-attention ``in_proj*``) are ``attn_qkv``; ``o_proj``,
+    ``out_proj`` and an attention module's ``dense`` / ``c_proj`` are ``attn_o``; every norm (``*norm*``, ``ln_*``,
+    including ``q_norm`` / ``k_norm``) is ``norms``; ``wte`` / ``wpe`` / ``embed_*`` are ``embed_head``; anything else
+    (e.g. linear-attention ``conv1d``, ``A_log``) is ``other``. Biases go with their module.
+    """
+    a = h.adapter
+    mod_names = {id(m): n for n, m in h.model.named_modules()}
+    by_module: dict[str, tuple[str, int | None]] = {}
+
+    def tag(mod: Any, bucket: str, layer: int | None) -> None:
+        if mod is not None and id(mod) in mod_names:
+            by_module[mod_names[id(mod)]] = (bucket, layer)
+
+    for L in range(h.n_layers):
+        tag(a.gate_proj(L), "mlp_gate", L)
+        tag(a.up_proj(L), "mlp_up", L)
+        tag(a.down_proj(L), "mlp_down", L)
+    for getter, bucket in ((a.embed, "embed_head"), (a.lm_head, "embed_head"), (a.final_norm, "norms")):
+        try:
+            tag(getter(), bucket, None)
+        except ValueError:
+            pass
+    layer_re = re.compile(rf"^{re.escape(a.layers_path)}\.(\d+)\.")
+    out: dict[str, tuple[str, int | None]] = {}
+    for name, _ in _unique_params(h):
+        mod_path = name.rpartition(".")[0]
+        m = layer_re.match(name)
+        layer = int(m.group(1)) if m else None
+        if mod_path in by_module:
+            out[name] = by_module[mod_path]
+            continue
+        segs = mod_path.split(".") if mod_path else []
+        leaf = segs[-1].lower() if segs else ""
+        parent = segs[-2].lower() if len(segs) >= 2 else ""
+        if _is_norm_segment(leaf):
+            bucket = "norms"
+        elif leaf in _QKV_NAMES:
+            bucket = "attn_qkv"
+        elif leaf in _O_NAMES or (leaf in ("dense", "c_proj") and parent in _ATTN_PARENTS):
+            bucket = "attn_o"
+        elif leaf in _EMBED_NAMES:
+            bucket = "embed_head"
+        else:
+            bucket = "other"
+        out[name] = (bucket, layer)
+    return out
+
+
+def _members(component: str) -> tuple[str, ...]:
+    return COMPOSITES.get(component, (component,))
+
+
+def check_compatible(h_base, h_target, *, allow_dtype_mismatch: bool = False) -> None:
+    """Raise ``ValueError`` unless both handles share ``n_layers``, ``d_model``, ``d_mlp``, ``vocab_size``, gating,
+    ``loop_steps``, parameter dtype (unless ``allow_dtype_mismatch=True``) and exactly the same unique parameter names
+    and shapes (so a parameter can be moved from one to the other)."""
+    for h, who in ((h_base, "base"), (h_target, "target")):
+        if h.truncated:
+            raise ValueError(f"the {who} model is truncated (max_layer); transplants need full models")
+        if h.meta.get("drop_lm_head"):
+            raise ValueError(f"the {who} model was loaded with drop_lm_head=True")
+    for attr in ("n_layers", "d_model", "d_mlp", "vocab_size"):
+        vb, vt = getattr(h_base, attr), getattr(h_target, attr)
+        if vb != vt:
+            raise ValueError(f"architectures differ: {attr} is {vb} in base and {vt} in target")
+    if h_base.adapter.gated != h_target.adapter.gated:
+        raise ValueError("architectures differ: one MLP is gated, the other is not")
+    if h_base.adapter.loop_steps != h_target.adapter.loop_steps:
+        raise ValueError(f"architectures differ: loop_steps is {h_base.adapter.loop_steps} in base and "
+                         f"{h_target.adapter.loop_steps} in target")
+    if not allow_dtype_mismatch:
+        db = next(h_base.model.parameters()).dtype
+        dt = next(h_target.model.parameters()).dtype
+        if db != dt:
+            raise ValueError(f"dtypes differ: base is {db} and target is {dt}; load both in the same dtype "
+                             "(or pass allow_dtype_mismatch=True)")
+    pb = {n: tuple(p.shape) for n, p in _unique_params(h_base)}
+    pt = {n: tuple(p.shape) for n, p in _unique_params(h_target)}
+    if set(pb) != set(pt):
+        only_b, only_t = sorted(set(pb) - set(pt))[:3], sorted(set(pt) - set(pb))[:3]
+        raise ValueError(f"parameter names differ (tied vs untied head or another architecture): only in base "
+                         f"{only_b}, only in target {only_t}")
+    bad = [n for n in pb if pb[n] != pt[n]]
+    if bad:
+        raise ValueError(f"parameter shapes differ, e.g. {bad[0]}: base {pb[bad[0]]} vs target {pt[bad[0]]}")
+
+
+# ============================================================================ weight diff
+def _sq_stats(a: torch.Tensor, b: torch.Tensor) -> tuple[float, float, int]:
+    """``(||a - b||^2, ||b||^2, #elements that differ)`` in float64, streamed in blocks (no full-size float64 copy)."""
+    fa, fb = a.detach().reshape(-1), b.detach().reshape(-1)
+    d2 = b2 = 0.0
+    n_mod = 0
+    for i in range(0, fa.numel(), _ELEM_CHUNK):
+        x = fb[i:i + _ELEM_CHUNK].double()
+        d = fa[i:i + _ELEM_CHUNK].double() - x
+        d2 += float((d * d).sum())
+        b2 += float((x * x).sum())
+        n_mod += int((d != 0).sum())
+    return d2, b2, n_mod
+
+
+def _spectral(delta: torch.Tensor, seed: int) -> dict[str, Any] | None:
+    """Energy spectrum of a 2-D diff: ``p_i = s_i^2 / sum(s^2)``; exact (with effective rank ``exp(H(p))``) for
+    ``min(shape) <= EXACT_SVD_MAX_DIM``, else deterministic randomized top-32 (``torch.svd_lowrank``, ``niter=4``)."""
+    d = delta.detach().double()
+    fro2 = float((d * d).sum())
+    if fro2 <= 0.0:
+        return None
+    min_dim = min(d.shape)
+    if min_dim <= EXACT_SVD_MAX_DIM:
+        s = torch.linalg.svdvals(d)
+        p = (s * s) / float((s * s).sum())
+        nz = p[p > 0]
+        eff = float(torch.exp(-(nz * nz.log()).sum()))
+        method = "exact"
+    else:
+        q = min(min_dim, 40)  # 32 kept + 8 oversampling
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(int(seed))
+            _, s, _ = torch.svd_lowrank(d.float(), q=q, niter=4)
+        s = s.double()[:32]
+        p = (s * s) / fro2
+        eff = None
+        method = "lowrank32"
+    cs = torch.cumsum(p, 0)
+
+    def top(k: int) -> float:
+        return float(min(1.0, cs[min(k, cs.numel()) - 1]))
+
+    return {"method": method, "eff_rank": eff, "top1_energy": top(1), "top8_energy": top(8), "top32_energy": top(32)}
+
+
+@dataclass
+class ComponentDiff:
+    """``||dW||_F`` of one component (float64), the Base norm, and the diff's spectral concentration."""
+
+    component: str
+    n_tensors: int
+    n_params: int
+    n_modified: int
+    diff_frob: float
+    base_frob: float
+    rel_frob: float
+    spectral: dict[str, Any] | None = None  # method(s), n_matrices, eff_rank_mean, top{1,8,32}_energy_mean
+
+
+@dataclass
+class LayerDiff:
+    layer: int
+    n_params: int
+    n_modified: int
+    diff_frob: float
+    base_frob: float
+    rel_frob: float
+    components: dict[str, dict[str, float]] = field(default_factory=dict)  # bucket -> diff_frob / base_frob / rel_frob
+
+
+@dataclass
+class WeightDiffSummary:
+    """Weight diff between two checkpoints of one architecture (see :func:`summarize_weight_diff`).
+
+    ``neuron_diff_norms[L, n] = sqrt(||dw_gate[n]||^2 + ||dw_up[n]||^2 + ||dw_down[:, n]||^2)`` (float64; no gate term on
+    non-gated MLPs) stays out of :meth:`to_dict` (``n_layers * d_mlp`` numbers); ``top_neurons`` lists the 32 largest.
+    """
+
+    family: str
+    n_layers: int
+    d_model: int
+    d_mlp: int
+    vocab_size: int
+    gated: bool
+    tied_embeddings: bool
+    dtype_base: str
+    dtype_target: str
+    total: ComponentDiff
+    components: dict[str, ComponentDiff]
+    layers: list[LayerDiff]
+    parameters: list[dict[str, Any]]
+    neuron_diff_norms: np.ndarray = field(repr=False)
+    buckets: dict[str, tuple[str, int | None]] = field(repr=False, default_factory=dict)
+
+    @property
+    def identical(self) -> bool:
+        return self.total.n_modified == 0
+
+    def names(self, component: str) -> list[str]:
+        """Parameter names in ``component`` (atomic or composite)."""
+        want = set(_members(component))
+        return [n for n, (b, _) in self.buckets.items() if b in want]
+
+    def top_neurons(self, k: int = 32) -> list[dict[str, Any]]:
+        flat = self.neuron_diff_norms.reshape(-1)
+        order = np.argsort(-flat, kind="stable")[:k]
+        return [{"layer": int(i // self.d_mlp), "neuron": int(i % self.d_mlp), "diff_norm": float(flat[i])}
+                for i in order if flat[i] > 0]
+
+    def to_dict(self) -> dict[str, Any]:
+        d = {k: v for k, v in asdict(self).items() if k not in ("neuron_diff_norms", "buckets")}
+        nd = self.neuron_diff_norms
+        d["identical"] = self.identical
+        d["neuron_diff"] = {"n_moved": int((nd > 0).sum()), "n_total": int(nd.size),
+                            "per_layer_frob": np.sqrt((nd ** 2).sum(1)).tolist(), "top_neurons": self.top_neurons()}
+        return json_safe(d)
+
+
+def _stats_row(rows: list[dict[str, Any]]) -> tuple[int, int, float, float]:
+    n = sum(r["n_params"] for r in rows)
+    nm = sum(r["n_modified"] for r in rows)
+    d2 = sum(r["_d2"] for r in rows)
+    b2 = sum(r["_b2"] for r in rows)
+    return n, nm, math.sqrt(d2), math.sqrt(b2)
+
+
+def _component_diff(comp: str, rows: list[dict[str, Any]], spectra: dict[str, list[dict[str, Any]]]) -> ComponentDiff:
+    n, nm, df, bf = _stats_row(rows)
+    spec = None
+    sp = [s for r in rows for s in spectra.get(r["name"], [])]
+    if sp:
+        effs = [s["eff_rank"] for s in sp if s["eff_rank"] is not None]
+        spec = {"methods": sorted({s["method"] for s in sp}), "n_matrices": len(sp),
+                "eff_rank_mean": float(np.mean(effs)) if len(effs) == len(sp) else None,
+                **{f"{k}_mean": float(np.mean([s[k] for s in sp])) for k in ("top1_energy", "top8_energy",
+                                                                             "top32_energy")}}
+    return ComponentDiff(comp, len(rows), n, nm, df, bf, df / max(bf, DEN_FLOOR), spec)
+
+
+def _mlp_channels(h) -> list[dict[str, tuple[str, int]]]:
+    """Per layer: ``{channel: (parameter name, neuron axis of the stored weight)}`` for gate / up / down."""
+    mod_names = {id(m): n for n, m in h.model.named_modules()}
+    conv = h.adapter.conv1d
+    out = []
+    for L in range(h.n_layers):
+        row: dict[str, tuple[str, int]] = {}
+        for ch, mod in (("gate", h.adapter.gate_proj(L)), ("up", h.adapter.up_proj(L)),
+                        ("down", h.adapter.down_proj(L))):
+            if mod is None:
+                continue
+            # canonical in-weights are [d_mlp, d_model] (neurons on rows), down is [d_model, d_mlp] (on columns);
+            # GPT-2 Conv1D stores the transpose
+            axis = (1 if conv else 0) if ch != "down" else (0 if conv else 1)
+            row[ch] = (f"{mod_names[id(mod)]}.weight", axis)
+        out.append(row)
+    return out
+
+
+def _neuron_diff_norms(h_base, h_target) -> np.ndarray:
+    a_b, a_t = h_base.adapter, h_target.adapter
+    out = np.zeros((h_base.n_layers, h_base.d_mlp))
+    for L in range(h_base.n_layers):
+        acc = torch.zeros(h_base.d_mlp, dtype=torch.float64)
+        pairs = [(a_b.w_up(L), a_t.w_up(L), 1)]
+        if a_b.gated:
+            pairs.append((a_b.w_gate(L), a_t.w_gate(L), 1))
+        pairs.append((a_b.w_down(L), a_t.w_down(L), 0))
+        for wb, wt, reduce_dim in pairs:
+            d = wt.detach().double() - wb.detach().double()
+            acc += (d * d).sum(reduce_dim)
+        out[L] = acc.sqrt().numpy()
+    return out
+
+
+def summarize_weight_diff(h_base, h_target, *, compute_spectral: bool = True, allow_dtype_mismatch: bool = False,
+                          seed: int = 0) -> WeightDiffSummary:
+    """Per-component and per-layer ``||dW||_F``, ``||W_base||_F``, ``rel_frob``, parameter counts and modified-element
+    counts, the diff's spectral concentration on the 2-D projection matrices, and per-neuron MLP diff norms.
+
+    Raises ``ValueError`` when the two architectures (or dtypes, unless ``allow_dtype_mismatch=True``) differ
+    (:func:`check_compatible`). Tied ``embed_tokens`` / ``lm_head`` storage is counted once.
+    """
+    check_compatible(h_base, h_target, allow_dtype_mismatch=allow_dtype_mismatch)
+    buckets = classify_parameters(h_base)
+    pt = dict(_unique_params(h_target))
+    rows: list[dict[str, Any]] = []
+    spectra: dict[str, list[dict[str, Any]]] = {}
+    for name, p in _unique_params(h_base):
+        bucket, layer = buckets[name]
+        d2, b2, nm = _sq_stats(pt[name], p)
+        rows.append({"name": name, "bucket": bucket, "layer": layer, "shape": list(p.shape), "n_params": p.numel(),
+                     "n_modified": nm, "_d2": d2, "_b2": b2, "diff_frob": math.sqrt(d2),
+                     "rel_frob": math.sqrt(d2) / max(math.sqrt(b2), DEN_FLOOR)})
+        if compute_spectral and bucket in SPECTRAL_COMPONENTS and p.dim() == 2 and nm > 0:
+            s = _spectral(pt[name].detach().double() - p.detach().double(), seed)
+            if s is not None:
+                spectra[name] = [s]
+    comps: dict[str, ComponentDiff] = {}
+    for comp in (*ATOMIC_COMPONENTS, *COMPOSITES):
+        sel = [r for r in rows if r["bucket"] in _members(comp)]
+        if sel:
+            comps[comp] = _component_diff(comp, sel, spectra)
+    layers = []
+    for L in range(h_base.n_layers):
+        sel = [r for r in rows if r["layer"] == L]
+        n, nm, df, bf = _stats_row(sel)
+        per = {}
+        for b in sorted({r["bucket"] for r in sel}):
+            _, _, cdf, cbf = _stats_row([r for r in sel if r["bucket"] == b])
+            per[b] = {"diff_frob": cdf, "base_frob": cbf, "rel_frob": cdf / max(cbf, DEN_FLOOR)}
+        layers.append(LayerDiff(L, n, nm, df, bf, df / max(bf, DEN_FLOOR), per))
+    total = _component_diff("all", rows, {})
+    params = [{k: v for k, v in r.items() if not k.startswith("_")} for r in rows]
+    return WeightDiffSummary(
+        family=h_base.family, n_layers=h_base.n_layers, d_model=h_base.d_model, d_mlp=h_base.d_mlp,
+        vocab_size=h_base.vocab_size, gated=h_base.adapter.gated, tied_embeddings=h_base.adapter.tied,
+        dtype_base=str(next(h_base.model.parameters()).dtype).replace("torch.", ""),
+        dtype_target=str(next(h_target.model.parameters()).dtype).replace("torch.", ""),
+        total=total, components=comps, layers=layers, parameters=params,
+        neuron_diff_norms=_neuron_diff_norms(h_base, h_target), buckets=buckets)
+
+
+# ============================================================================ patching
+def _clear_cache(h) -> None:
+    for k in [k for k in h._cache if k != "suspend"]:  # the hook-suspension counter must survive
+        del h._cache[k]
+
+
+@contextmanager
+def patch_weights(h, patches: Mapping[str, torch.Tensor], *, mode: str = "replace") -> Iterator[Any]:
+    """Temporarily set parameters of ``h``: ``{name: replacement}`` (``mode="replace"``) or ``{name: delta}``
+    (``mode="add"``, summed in float64 and cast to the parameter's dtype).
+
+    Every check (unknown names, shapes, non-finite values, two different values for one tied storage) runs before any
+    weight changes. Each patched storage gets a *new* tensor; the original storage is kept aside untouched and put
+    back in ``finally``, so ``h`` is restored bit for bit even when the body raises (its ``data_ptr()`` too). Names
+    sharing one storage (tied ``embed_tokens`` / ``lm_head``) are deduplicated by ``data_ptr()``: the shared tensor is
+    patched once. ``h._cache`` (dose-unit caches etc.) is cleared on entry and exit. Yields ``h``.
+    """
+    if mode not in ("replace", "add"):
+        raise ValueError(f"mode must be 'replace' or 'add', got {mode!r}")
+    named = dict(h.model.named_parameters(remove_duplicate=False))
+    by_ptr: dict[int, list[torch.nn.Parameter]] = {}
+    for p in {id(p): p for p in named.values()}.values():
+        by_ptr.setdefault(p.data_ptr(), []).append(p)
+    plan: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}  # ptr -> (given value, new tensor)
+    for name, val in patches.items():
+        if name not in named:
+            raise ValueError(f"unknown parameter {name!r}")
+        p = named[name]
+        if not torch.is_tensor(val) or tuple(val.shape) != tuple(p.shape):
+            got = tuple(val.shape) if torch.is_tensor(val) else type(val).__name__
+            raise ValueError(f"patch for {name!r} has shape {got}, the parameter has {tuple(p.shape)}")
+        ptr = p.data_ptr()
+        if ptr in plan:
+            if not torch.equal(plan[ptr][0].detach().cpu(), val.detach().cpu()):
+                raise ValueError(f"{name!r} shares storage with another patched name (tied weights) but gets a "
+                                 "different value")
+            continue
+        with torch.no_grad():
+            if mode == "add":
+                new = (p.detach().double() + val.detach().to(device=p.device, dtype=torch.float64)).to(p.dtype)
+            else:
+                new = val.detach().to(device=p.device, dtype=p.dtype, copy=True)
+        if new.is_floating_point() and not bool(torch.isfinite(new).all()):
+            raise ValueError(f"patched value of {name!r} is not finite in {p.dtype}")
+        plan[ptr] = (val, new.contiguous())
+    saved: list[tuple[torch.nn.Parameter, torch.Tensor]] = []
+    try:
+        with torch.no_grad():
+            for ptr, (_, new) in plan.items():
+                for p in by_ptr[ptr]:
+                    saved.append((p, p.data))
+                    p.data = new
+        _clear_cache(h)
+        yield h
+    finally:
+        with torch.no_grad():
+            for p, orig in reversed(saved):
+                p.data = orig
+        _clear_cache(h)
+
+
+def full_weights_sha256(h) -> str:
+    """SHA-256 over the name, dtype, shape and raw bytes of every unique parameter of ``h`` (tied storage once)."""
+    d = hashlib.sha256()
+    for name, p in _unique_params(h):
+        t = p.detach().cpu().contiguous().reshape(-1)
+        d.update(f"{name}|{p.dtype}|{tuple(p.shape)}|".encode())
+        d.update(t.view(torch.uint8).numpy().tobytes())
+    return d.hexdigest()
+
+
+# ============================================================================ scoring
+def _hp(t: torch.Tensor) -> torch.Tensor:
+    return t.float() if t.dtype in (torch.float16, torch.bfloat16) else t
+
+
+def _frozen_logprobs(h):
+    """``x -> log_softmax(lm_head(final_norm(x)))`` with ``h``'s *current* head and final-norm tensors frozen.
+
+    :func:`patch_weights` swaps new tensors in and never writes into the old storage, so this reference keeps
+    producing the unpatched distribution while ``h`` itself is patched (the necessity runs patch the Target).
+    """
+    from torch.func import functional_call
+
+    norm, head = h.adapter.final_norm(), h.adapter.lm_head()
+    pn = {k: v.detach() for k, v in norm.named_parameters()}
+    ph = {k: v.detach() for k, v in head.named_parameters()}
+    cap = h.adapter.logit_softcap
+
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        with suspended(h), torch.no_grad():
+            y = functional_call(head, ph, (functional_call(norm, pn, (x,)),))
+            if cap:
+                y = torch.tanh(y / cap) * cap
+        return torch.log_softmax(_hp(y.detach()).cpu(), -1)
+
+    return fn
+
+
+def _live_logprobs(h):
+    def fn(x: torch.Tensor) -> torch.Tensor:
+        return torch.log_softmax(unembed_rows(h, x), -1)
+
+    return fn
+
+
+@dataclass
+class Sufficiency:
+    """Base patched toward Target (``W_base + dW_subset``), scored on the target prompts (and ``base_texts``)."""
+
+    kl_recovery: float  # 1 - KL(P_T || P_patch) / max(KL(P_T || P_B), 1e-12)
+    kl_to_target: float  # mean KL(P_T || P_patch) over the scored target-prompt positions
+    top1_match_target: float  # share of positions whose greedy top-1 equals Target's
+    target_nll_recovery: float | None  # (NLL_B - NLL_patch) / (NLL_B - NLL_T) of Target's greedy tokens
+    collateral_kl_base: float | None  # mean KL(P_B || P_patch) on base_texts
+
+
+@dataclass
+class Necessity:
+    """Target with the subset reverted to Base (``W_target - dW_subset``), scored on the target prompts."""
+
+    kl_knockout: float  # KL(P_T || P_knock) / max(KL(P_T || P_B), 1e-12)
+    kl_from_target: float  # mean KL(P_T || P_knock)
+    top1_match_target: float
+    target_nll_retained: float | None  # (NLL_B - NLL_knock) / (NLL_B - NLL_T): share of Target's NLL advantage kept
+
+
+class TransplantScorer:
+    """Clean references for one (Base, Target, prompts, base_texts) set, and the score of any patched model.
+
+    Target prompts and base texts are tokenized once with the Base tokenizer and fed to both models (same vocabulary).
+    Every real position of a target prompt is scored (``KL`` of the next-token distribution, top-1 agreement and the
+    NLL of Target's greedy token); collateral is ``KL(P_B || P_patch)`` at every real position of ``base_texts``.
+    Forwards stop after the last decoder layer and keep only hidden rows; logits are built ``chunk_rows`` rows at a
+    time. The reference distributions use frozen head / final-norm tensors, so they stay valid while either handle is
+    patched with :func:`patch_weights`.
+    """
+
+    def __init__(self, h_base, h_target, target_prompts: Sequence[str], base_texts: Sequence[str], *,
+                 chunk_rows: int = UNEMBED_ROW_CHUNK, ut_step: int | None = None):
+        tp = [t for t in target_prompts if isinstance(t, str) and t.strip()]
+        bt = [t for t in base_texts if isinstance(t, str) and t.strip()]
+        if not tp:
+            raise ValueError("target_prompts holds no text")
+        if not bt:
+            raise ValueError("base_texts holds no text")
+        self.h_base, self.h_target = h_base, h_target
+        self.chunk_rows = _check_chunk_rows(chunk_rows)
+        self.loop_steps = h_base.adapter.loop_steps
+        if ut_step is not None:
+            if isinstance(ut_step, bool) or not isinstance(ut_step, int) or not 1 <= ut_step <= self.loop_steps:
+                raise ValueError(f"ut_step must be an integer in 1..{self.loop_steps} (or None), got {ut_step!r}")
+        self.ut_step = ut_step
+        self.n_passes = 0
+        self.inp_t = h_base.model_inputs(tp)
+        self.sel_t = self.inp_t["attention_mask"].bool().cpu()
+        self.inp_b = h_base.model_inputs(bt)
+        self.sel_b = self.inp_b["attention_mask"].bool().cpu()
+        self.n_target_prompts, self.n_base_texts = len(tp), len(bt)
+        self.n_target_positions, self.n_base_positions = int(self.sel_t.sum()), int(self.sel_b.sum())
+        self._ref_t = _frozen_logprobs(h_target)
+        self._ref_b = _frozen_logprobs(h_base)
+        self.hs_target = self._hidden(h_target, self.inp_t, self.sel_t)
+        self.hs_base_b = self._hidden(h_base, self.inp_b, self.sel_b)
+        top = torch.empty(self.n_target_positions, dtype=torch.long)
+        nll = torch.empty(self.n_target_positions, dtype=torch.float64)
+        for r0, r1 in self._chunks(self.n_target_positions):
+            lp = self._ref_t(self.hs_target[r0:r1])
+            top[r0:r1] = lp.argmax(-1)
+            nll[r0:r1] = -lp.max(-1).values.double()
+        self.top1_target = top
+        self.nll_target = float(nll.mean())
+        base = self._compare(self._hidden(h_base, self.inp_t, self.sel_t), self._ref_b)
+        self.kl_base_to_target = base["kl"]
+        self.top1_match_base = base["top1"]
+        self.nll_base = base["nll"]
+        self.collateral_reference_kl = self._collateral(self._hidden(h_target, self.inp_b, self.sel_b), self._ref_t)
+
+    # ------------------------------------------------------------------ internals
+    def _hidden(self, h, inputs: dict, sel: torch.Tensor) -> torch.Tensor:
+        hs, _ = forward_selected_hidden(h, inputs, sel, ut_step=self.ut_step)
+        self.n_passes += 1
+        return hs[0]
+
+    def _chunks(self, n: int) -> list[tuple[int, int]]:
+        return [(r0, min(r0 + self.chunk_rows, n)) for r0 in range(0, n, self.chunk_rows)]
+
+    def _compare(self, hs: torch.Tensor, lp_fn) -> dict[str, float]:
+        n = self.n_target_positions
+        kl = torch.empty(n, dtype=torch.float64)
+        hit = torch.empty(n, dtype=torch.bool)
+        nll = torch.empty(n, dtype=torch.float64)
+        for r0, r1 in self._chunks(n):
+            lp_t = self._ref_t(self.hs_target[r0:r1])
+            lp = lp_fn(hs[r0:r1])
+            kl[r0:r1] = kl_rows(lp_t, lp).double()
+            hit[r0:r1] = lp.argmax(-1) == self.top1_target[r0:r1]
+            nll[r0:r1] = -lp.gather(-1, self.top1_target[r0:r1, None])[:, 0].double()
+            del lp_t, lp
+        return {"kl": float(kl.mean()), "top1": float(hit.double().mean()), "nll": float(nll.mean())}
+
+    def _collateral(self, hs: torch.Tensor, lp_fn) -> float:
+        n = self.n_base_positions
+        kl = torch.empty(n, dtype=torch.float64)
+        for r0, r1 in self._chunks(n):
+            kl[r0:r1] = kl_rows(self._ref_b(self.hs_base_b[r0:r1]), lp_fn(hs[r0:r1])).double()
+        return float(kl.mean())
+
+    def _nll_share(self, nll: float) -> float | None:
+        den = self.nll_base - self.nll_target
+        return None if abs(den) <= DEN_FLOOR else (self.nll_base - nll) / den
+
+    # ------------------------------------------------------------------ public
+    @property
+    def den(self) -> float:
+        return max(self.kl_base_to_target, DEN_FLOOR)
+
+    def raw(self, h_patched, *, collateral: bool = True) -> dict[str, float | None]:
+        """``kl`` (to Target), ``top1``, ``nll`` and ``collateral`` (None unless asked) of ``h_patched`` as it is now."""
+        live = _live_logprobs(h_patched)
+        r: dict[str, float | None] = dict(self._compare(self._hidden(h_patched, self.inp_t, self.sel_t), live))
+        r["collateral"] = (self._collateral(self._hidden(h_patched, self.inp_b, self.sel_b), live)
+                           if collateral else None)
+        return r
+
+    def sufficiency(self, h_patched, *, collateral: bool = True) -> Sufficiency:
+        """Score a patched Base (or any model meant to approach Target)."""
+        r = self.raw(h_patched, collateral=collateral)
+        return self.make_sufficiency(r)
+
+    def make_sufficiency(self, r: Mapping[str, Any]) -> Sufficiency:
+        return Sufficiency(kl_recovery=1.0 - r["kl"] / self.den, kl_to_target=r["kl"], top1_match_target=r["top1"],
+                           target_nll_recovery=self._nll_share(r["nll"]), collateral_kl_base=r["collateral"])
+
+    def necessity(self, h_patched) -> Necessity:
+        """Score a patched Target (a subset reverted to Base)."""
+        r = self.raw(h_patched, collateral=False)
+        return self.make_necessity(r)
+
+    def make_necessity(self, r: Mapping[str, Any]) -> Necessity:
+        return Necessity(kl_knockout=r["kl"] / self.den, kl_from_target=r["kl"], top1_match_target=r["top1"],
+                         target_nll_retained=self._nll_share(r["nll"]))
+
+    @property
+    def base_raw(self) -> dict[str, float]:
+        """The unpatched Base's scores (a zero-diff transplant reproduces them exactly)."""
+        return {"kl": self.kl_base_to_target, "top1": self.top1_match_base, "nll": self.nll_base, "collateral": 0.0}
+
+    @property
+    def target_raw(self) -> dict[str, float | None]:
+        """The unpatched Target's scores (a zero-diff knockout reproduces them exactly)."""
+        return {"kl": 0.0, "top1": 1.0, "nll": self.nll_target, "collateral": self.collateral_reference_kl}
+
+    def reference(self) -> dict[str, Any]:
+        return {"kl_base_to_target": self.kl_base_to_target, "top1_match_base": self.top1_match_base,
+                "target_nll_base": self.nll_base, "target_nll_target": self.nll_target,
+                "collateral_reference_kl": self.collateral_reference_kl,
+                "n_target_prompts": self.n_target_prompts, "n_target_positions": self.n_target_positions,
+                "n_base_texts": self.n_base_texts, "n_base_positions": self.n_base_positions,
+                "loop_steps": self.loop_steps,
+                "ut_step": self.loop_steps if self.ut_step is None else self.ut_step,
+                "recovery_defined": self.kl_base_to_target > DEN_FLOOR}
+
+
+# ============================================================================ results
+@dataclass
+class ComponentAudit:
+    component: str
+    members: list[str]
+    n_tensors: int
+    n_params: int
+    n_modified: int
+    diff_frob: float
+    rel_frob: float
+    sufficiency: Sufficiency
+    necessity: Necessity | None
+    efficiency: float  # kl_recovery / max(rel_frob, 1e-12)
+    zero_diff: bool  # nothing to transplant: scores are the unpatched models' (no forward run)
+    scale: float = 1.0  # norm-matched rows: the factor applied to dW (else 1)
+
+
+@dataclass
+class QuartileAudit:
+    quartile: str
+    layers: list[int]
+    diff_frob: float
+    rel_frob: float
+    layer_diff_frob: list[float]
+    layer_rel_frob: list[float]
+    sufficiency: Sufficiency
+    necessity: Necessity | None
+
+
+@dataclass
+class NeuronTransplant:
+    frac: float
+    k: int
+    k_per_layer: list[int]
+    diff_frob: float  # sqrt(sum of the selected neurons' squared diff norms)
+    frob_fraction_of_mlp: float  # diff_frob / sqrt(sum over all neurons)
+    energy_fraction_of_mlp: float  # the squared share
+    kl_recovery: float
+    collateral_kl_base: float | None
+    top1_match_target: float
+    random_subset_kl_recovery: list[float]
+    permuted_index_kl_recovery: list[float]
+    rank_random_subset: int
+    p_random_subset: float
+    rank_permuted_index: int
+    p_permuted_index: float
+    n_controls: int
+
+
+@dataclass
+class Recruitment:
+    """Do the most-moved neurons fire in Base (active) or not (dormant)?"""
+
+    n_passages: int
+    n_tokens: int
+    spearman_rho: float | None  # rank correlation of Base peak |a| with neuron_diff_norms over every neuron
+    spearman_rho_quartiles: dict[str, float | None]
+    spearman_rho_layers: list[float | None]
+    median_base_peak_percentile_top1pct: float | None  # within-layer percentile (0 = quietest neuron of its layer)
+    median_base_peak_percentile_top5pct: float | None
+    n_top1pct: int
+    n_top5pct: int
+
+
+@dataclass
+class TransplantAuditResult:
+    model_base: str
+    model_target: str
+    family: str
+    n_layers: int
+    d_mlp: int
+    gated: bool
+    reference: dict[str, Any]
+    sanity: dict[str, Any]
+    weight_diff: WeightDiffSummary
+    components: dict[str, ComponentAudit]
+    norm_matched_channels: dict[str, Any] | None
+    depth_quartiles: list[QuartileAudit]
+    neuron_transplants: list[NeuronTransplant]
+    recruitment: Recruitment | None
+    integrity: dict[str, Any]
+    settings: dict[str, Any]
+    warnings: list[str]
+    caveat: str
+    n_forward_passes: int
+
+    @property
+    def restored(self) -> bool:
+        return bool(self.integrity["base_restored_bit_for_bit"] and self.integrity["target_restored_bit_for_bit"])
+
+    def to_dict(self) -> dict[str, Any]:
+        d = {k: getattr(self, k) for k in self.__dataclass_fields__ if k != "weight_diff"}
+        d = {k: (asdict(v) if hasattr(v, "__dataclass_fields__") else v) for k, v in d.items()}
+        d["components"] = {k: asdict(v) for k, v in self.components.items()}
+        d["depth_quartiles"] = [asdict(q) for q in self.depth_quartiles]
+        d["neuron_transplants"] = [asdict(n) for n in self.neuron_transplants]
+        d["weight_diff"] = self.weight_diff.to_dict()
+        return json_safe(d)
+
+
+# ============================================================================ statistics helpers
+def _rankdata(x: np.ndarray) -> np.ndarray:
+    """1-based ranks with ties averaged (as ``scipy.stats.rankdata``)."""
+    x = np.asarray(x, dtype=np.float64).reshape(-1)
+    order = np.argsort(x, kind="mergesort")
+    xs = x[order]
+    ranks = np.empty(x.size)
+    starts = np.flatnonzero(np.r_[True, xs[1:] != xs[:-1]])
+    ends = np.r_[starts[1:], x.size]
+    for s, e in zip(starts, ends):
+        ranks[order[s:e]] = 0.5 * (s + e - 1) + 1.0
+    return ranks
+
+
+def spearman_rho(x: Sequence[float] | np.ndarray, y: Sequence[float] | np.ndarray) -> float | None:
+    """Spearman rank correlation (average ranks for ties) in numpy; None when either side is constant or n < 3."""
+    x, y = np.asarray(x, dtype=np.float64).reshape(-1), np.asarray(y, dtype=np.float64).reshape(-1)
+    if x.size != y.size:
+        raise ValueError("spearman_rho needs equal-length inputs")
+    if x.size < 3:
+        return None
+    rx, ry = _rankdata(x), _rankdata(y)
+    rx, ry = rx - rx.mean(), ry - ry.mean()
+    den = math.sqrt(float((rx * rx).sum()) * float((ry * ry).sum()))
+    return None if den == 0 else float((rx * ry).sum() / den)
+
+
+def depth_quartiles(n_layers: int) -> list[list[int]]:
+    """``range(n_layers)`` in (at most) 4 contiguous, nearly equal blocks; fewer when ``n_layers < 4``."""
+    return [list(map(int, b)) for b in np.array_split(np.arange(int(n_layers)), min(4, int(n_layers))) if len(b)]
+
+
+# ============================================================================ the audit
+def _base_peaks(h, texts: Sequence[str], batch_size: int = 8, max_length: int = 128) -> tuple[np.ndarray, int]:
+    """Per-neuron peak ``|a|`` over ``texts`` (first real token of each passage excluded): ``[n_layers, d_mlp]``."""
+    peaks = torch.zeros(h.n_layers, h.d_mlp, dtype=torch.float64)
+    body_box: dict[str, torch.Tensor] = {}
+    steps = h.adapter.loop_steps
+    seen = {"n": 0}
+    n_tok = 0
+
+    class _Done(Exception):
+        pass
+
+    def mk(L: int):
+        def pre(module, args):
+            a = args[0].detach().abs().double().cpu()
+            b = body_box["body"]
+            peaks[L] = torch.maximum(peaks[L], torch.where(b[..., None], a, torch.zeros_like(a)).amax((0, 1)))
+            if L == h.n_layers - 1:
+                seen["n"] += 1
+                if seen["n"] >= steps:
+                    raise _Done
+
+        return pre
+
+    handles = [h.adapter.down_proj(L).register_forward_pre_hook(mk(L)) for L in range(h.n_layers)]
+    try:
+        for s in range(0, len(texts), batch_size):
+            enc = h.tokenize(list(texts[s:s + batch_size]), max_length=max_length)
+            inputs = h.model_inputs(enc)
+            m = inputs["attention_mask"].bool().cpu()
+            body = m.clone()
+            body[torch.arange(len(body)), m.float().argmax(1)] = False
+            body_box["body"] = body
+            seen["n"] = 0
+            n_tok += int(body.sum())
+            with suspended(h), torch.no_grad():
+                try:
+                    h.model(**inputs, use_cache=False)
+                except _Done:
+                    pass
+    finally:
+        for hd in handles:
+            hd.remove()
+    return peaks.numpy(), n_tok
+
+
+def _within_layer_percentiles(v: np.ndarray) -> np.ndarray:
+    out = np.zeros_like(v, dtype=np.float64)
+    d = v.shape[1]
+    for L in range(v.shape[0]):
+        out[L] = (_rankdata(v[L]) - 1.0) / max(d - 1, 1) * 100.0
+    return out
+
+
+def _recruitment(h_base, nd: np.ndarray, quartiles: list[list[int]], n_passages: int) -> Recruitment:
+    texts = calibration_passages(n_passages)
+    peaks, n_tok = _base_peaks(h_base, texts)
+    pct = _within_layer_percentiles(peaks)
+    flat = nd.reshape(-1)
+    order = np.argsort(-flat, kind="stable")
+    moved = flat > 0
+
+    def med(frac: float) -> tuple[float | None, int]:
+        k = max(1, round(frac * flat.size))
+        idx = [i for i in order[:k] if moved[i]]
+        return (float(np.median(pct.reshape(-1)[idx])) if idx else None), len(idx)
+
+    m1, n1 = med(0.01)
+    m5, n5 = med(0.05)
+    rq = {f"Q{i + 1}": spearman_rho(peaks[q].reshape(-1), nd[q].reshape(-1)) for i, q in enumerate(quartiles)}
+    return Recruitment(n_passages=len(texts), n_tokens=n_tok, spearman_rho=spearman_rho(peaks, nd),
+                       spearman_rho_quartiles=rq, spearman_rho_layers=[spearman_rho(peaks[L], nd[L])
+                                                                       for L in range(nd.shape[0])],
+                       median_base_peak_percentile_top1pct=m1, median_base_peak_percentile_top5pct=m5,
+                       n_top1pct=n1, n_top5pct=n5)
+
+
+def _check_fracs(k_fracs: Sequence[float]) -> list[float]:
+    out = []
+    for f in k_fracs:
+        if isinstance(f, bool) or not isinstance(f, (int, float)) or not (math.isfinite(f) and 0 < f <= 1):
+            raise ValueError(f"k_fracs must lie in (0, 1], got {f!r}")
+        out.append(float(f))
+    if not out:
+        raise ValueError("k_fracs is empty")
+    return out
+
+
+def _caveat(n_prompts: int, n_pos: int, n_base: int, n_controls: int, neurons: bool) -> str:
+    floor = 1.0 / (1 + n_controls)
+    return (f"Exploratory: {n_prompts} target prompt(s) ({n_pos} scored positions) and {n_base} base text(s), one "
+            "seed, one Base/Target pair. Transplants are not additive: the network is nonlinear, so component "
+            "recoveries need not sum to 1 and a component can matter only together with another (compare sufficiency "
+            "with necessity). kl_recovery is relative to KL(P_T || P_B) on these prompts and means little when that "
+            "is near 0. "
+            + (f"Neuron p-values rank one selection against {n_controls} control draws per null; the smallest possible "
+               f"p is 1/(1+{n_controls}) = {floor:.3g}. " if neurons else "")
+            + "A claim needs fresh prompts, a frozen pre-registration and more than one checkpoint pair.")
+
+
+def audit_transplant(
+    h_base,
+    h_target,
+    *,
+    target_prompts: Sequence[str] | None = None,
+    base_texts: Sequence[str] | None = None,
+    k_fracs: Sequence[float] = (0.01, 0.05, 0.10, 0.25),
+    n_controls: int = 19,
+    run_necessity: bool = True,
+    run_norm_matched_channels: bool = True,
+    run_depth_quartiles: bool = True,
+    run_neuron_transplant: bool = True,
+    run_recruitment: bool = True,
+    compute_spectral: bool = True,
+    recruitment_passages: int = 24,
+    chunk_rows: int = UNEMBED_ROW_CHUNK,
+    ut_step: int | None = None,
+    allow_dtype_mismatch: bool = False,
+    seed: int = 0,
+) -> TransplantAuditResult:
+    """Diff two checkpoints of one architecture and transplant parts of the diff (see the module docstring).
+
+    ``target_prompts``: where Base and Target should differ (default :data:`DEFAULT_TARGET_PROMPTS`);
+    ``base_texts``: disjoint pretraining-style text for collateral drift (default: the 12 built-in held-out passages).
+    Both handles are verified to be restored bit for bit (:func:`full_weights_sha256`) at the end.
+    """
+    from assay.analysis.audit import heldout_passages
+
+    if isinstance(n_controls, bool) or not isinstance(n_controls, int) or n_controls < 1:
+        raise ValueError(f"n_controls must be an integer >= 1, got {n_controls!r}")
+    fracs = _check_fracs(k_fracs)
+    chunk_rows = _check_chunk_rows(chunk_rows)
+    check_compatible(h_base, h_target, allow_dtype_mismatch=allow_dtype_mismatch)
+    if ut_step is not None:
+        steps = h_base.adapter.loop_steps
+        if isinstance(ut_step, bool) or not isinstance(ut_step, int) or not 1 <= ut_step <= steps:
+            raise ValueError(f"ut_step must be an integer in 1..{steps} (or None), got {ut_step!r}")
+    tp = list(DEFAULT_TARGET_PROMPTS) if target_prompts is None else list(target_prompts)
+    bt = heldout_passages(0) if base_texts is None else list(base_texts)
+    warnings: list[str] = []
+    if h_base.adapter.loop_steps > 1:
+        eff_step = h_base.adapter.loop_steps if ut_step is None else ut_step
+        warnings.append(f"looped model (total_ut_steps={h_base.adapter.loop_steps}): scoring fixed pass "
+                        f"ut_step={eff_step}; dynamic early_exit_gate routing (bucket 'other') is not exercised")
+    sha_b0, sha_t0 = full_weights_sha256(h_base), full_weights_sha256(h_target)
+
+    wd = summarize_weight_diff(h_base, h_target, compute_spectral=compute_spectral,
+                               allow_dtype_mismatch=allow_dtype_mismatch, seed=seed)
+    if wd.dtype_base != wd.dtype_target:
+        warnings.append(f"base is {wd.dtype_base} and target {wd.dtype_target}: transplanted values are cast to the "
+                        "patched model's dtype, so a full transplant is not bit-exact")
+    sc = TransplantScorer(h_base, h_target, tp, bt, chunk_rows=chunk_rows, ut_step=ut_step)
+    if wd.identical:
+        warnings.append("base and target weights are identical: every diff is zero and recoveries are trivial")
+    elif sc.kl_base_to_target <= DEN_FLOOR:
+        warnings.append("KL(P_T || P_B) is ~0 on the target prompts: kl_recovery / kl_knockout are not meaningful")
+    pb, pt = dict(_unique_params(h_base)), dict(_unique_params(h_target))
+    modified = {r["name"] for r in wd.parameters if r["n_modified"] > 0}
+
+    def suff(names: Sequence[str], *, collateral: bool = True) -> Sufficiency:
+        names = [n for n in names if n in modified]
+        if not names:
+            return sc.make_sufficiency({**sc.base_raw, "collateral": 0.0 if collateral else None})
+        with patch_weights(h_base, {n: pt[n] for n in names}):
+            return sc.sufficiency(h_base, collateral=collateral)
+
+    def nec(names: Sequence[str]) -> Necessity:
+        names = [n for n in names if n in modified]
+        if not names:
+            return sc.make_necessity(sc.target_raw)
+        with patch_weights(h_target, {n: pb[n] for n in names}):
+            return sc.necessity(h_target)
+
+    all_names = [n for n, _ in _unique_params(h_base)]
+    sanity = {"full_transplant_kl_recovery": suff(all_names, collateral=False).kl_recovery,
+              "full_revert_kl_knockout": nec(all_names).kl_knockout if run_necessity else None}
+
+    # 1. components
+    comp_list = [c for c in COMPONENTS if c in wd.components]
+    if "other" in wd.components and wd.components["other"].n_modified > 0:
+        comp_list.append("other")
+    components: dict[str, ComponentAudit] = {}
+    for c in comp_list:
+        cd = wd.components[c]
+        names = wd.names(c)
+        s = suff(names)
+        n = nec(names) if run_necessity else None
+        components[c] = ComponentAudit(
+            component=c, members=list(_members(c)), n_tensors=cd.n_tensors, n_params=cd.n_params,
+            n_modified=cd.n_modified, diff_frob=cd.diff_frob, rel_frob=cd.rel_frob, sufficiency=s, necessity=n,
+            efficiency=s.kl_recovery / max(cd.rel_frob, DEN_FLOOR), zero_diff=cd.n_modified == 0)
+
+    # 1b. norm-matched SwiGLU channels
+    nmc: dict[str, Any] | None = None
+    if run_norm_matched_channels:
+        if not wd.gated:
+            nmc = {"skipped": "non-gated MLP (no SwiGLU gate channel)"}
+        else:
+            fro = {c: wd.components[c].diff_frob for c in ("mlp_gate", "mlp_up", "mlp_down")}
+            f_min = min(fro.values())
+            if f_min <= 0:
+                nmc = {"skipped": "a SwiGLU channel is unchanged (min ||dW||_F = 0); nothing to norm-match",
+                       "diff_frob": fro}
+            else:
+                rows: dict[str, Any] = {}
+                realised_map: dict[str, float] = {}
+                for c in ("mlp_gate", "mlp_up", "mlp_down"):
+                    s = f_min / fro[c]
+                    names = wd.names(c)
+                    deltas = {n: (pt[n].detach().double() - pb[n].detach().double()) * s for n in names}
+                    realised_d2 = 0.0
+                    with torch.no_grad():
+                        for n, d in deltas.items():
+                            p0 = pb[n].detach()
+                            casted = (p0.double() + d.to(device=p0.device)).to(p0.dtype)
+                            diff_r = casted.double() - p0.double()
+                            realised_d2 += float((diff_r * diff_r).sum())
+                    realised = math.sqrt(realised_d2)
+                    realised_map[c] = realised
+                    if abs(realised - f_min) / max(f_min, DEN_FLOOR) > 0.01:
+                        warnings.append(f"norm-matched {c}: realised post-cast ||dW||_F is {realised:.4g} vs intended "
+                                        f"f_min {f_min:.4g} (dtype rounding)")
+                    with patch_weights(h_base, deltas, mode="add"):
+                        su = sc.sufficiency(h_base)
+                    ne = None
+                    if run_necessity:
+                        for d in deltas.values():
+                            d.neg_()
+                        with patch_weights(h_target, deltas, mode="add"):
+                            ne = sc.necessity(h_target)
+                    del deltas
+                    rel_r = realised / max(wd.components[c].base_frob, DEN_FLOOR)
+                    rows[c] = ComponentAudit(
+                        component=c, members=[c], n_tensors=wd.components[c].n_tensors,
+                        n_params=wd.components[c].n_params, n_modified=wd.components[c].n_modified, diff_frob=realised,
+                        rel_frob=rel_r, sufficiency=su, necessity=ne,
+                        efficiency=su.kl_recovery / max(rel_r, DEN_FLOOR), zero_diff=realised == 0.0, scale=s)
+                nmc = {"f_min": f_min, "diff_frob": fro, "realised_diff_frob": realised_map,
+                       "channels": {c: asdict(r) for c, r in rows.items()}}
+
+    # 2. depth quartiles
+    quartiles = depth_quartiles(wd.n_layers)
+    qa: list[QuartileAudit] = []
+    if run_depth_quartiles:
+        for i, q in enumerate(quartiles):
+            names = [n for n, (_, L) in wd.buckets.items() if L in q]
+            rows_q = [r for r in wd.parameters if r["layer"] in q]
+            d2 = sum(r["diff_frob"] ** 2 for r in rows_q)
+            b2 = sum(wd.layers[L].base_frob ** 2 for L in q)
+            qa.append(QuartileAudit(
+                quartile=f"Q{i + 1}", layers=q, diff_frob=math.sqrt(d2), rel_frob=math.sqrt(d2) / max(math.sqrt(b2),
+                                                                                                       DEN_FLOOR),
+                layer_diff_frob=[wd.layers[L].diff_frob for L in q], layer_rel_frob=[wd.layers[L].rel_frob for L in q],
+                sufficiency=suff(names), necessity=nec(names) if run_necessity else None))
+
+    # 3. top-k% neuron transplants vs two nulls
+    nts: list[NeuronTransplant] = []
+    if run_neuron_transplant:
+        nts = _neuron_transplants(h_base, h_target, wd, sc, fracs, n_controls, seed)
+
+    # 4. recruitment
+    rec = _recruitment(h_base, wd.neuron_diff_norms, quartiles, recruitment_passages) if run_recruitment else None
+
+    sha_b1, sha_t1 = full_weights_sha256(h_base), full_weights_sha256(h_target)
+    integrity = {"base_sha256_before": sha_b0, "base_sha256_after": sha_b1, "target_sha256_before": sha_t0,
+                 "target_sha256_after": sha_t1, "base_restored_bit_for_bit": sha_b0 == sha_b1,
+                 "target_restored_bit_for_bit": sha_t0 == sha_t1}
+    if not (integrity["base_restored_bit_for_bit"] and integrity["target_restored_bit_for_bit"]):
+        warnings.append("weights were NOT restored bit for bit; discard this run")
+    settings = {"k_fracs": fracs, "n_controls": n_controls, "run_necessity": run_necessity,
+                "run_norm_matched_channels": run_norm_matched_channels, "run_depth_quartiles": run_depth_quartiles,
+                "run_neuron_transplant": run_neuron_transplant, "run_recruitment": run_recruitment,
+                "compute_spectral": compute_spectral, "recruitment_passages": recruitment_passages,
+                "chunk_rows": chunk_rows, "loop_steps": sc.loop_steps,
+                "ut_step": sc.loop_steps if ut_step is None else ut_step, "seed": seed,
+                "p_floor": 1.0 / (1 + n_controls)}
+    return TransplantAuditResult(
+        model_base=h_base.name, model_target=h_target.name, family=wd.family, n_layers=wd.n_layers, d_mlp=wd.d_mlp,
+        gated=wd.gated, reference=sc.reference(), sanity=sanity, weight_diff=wd, components=components,
+        norm_matched_channels=nmc, depth_quartiles=qa, neuron_transplants=nts, recruitment=rec, integrity=integrity,
+        settings=settings, warnings=warnings,
+        caveat=_caveat(sc.n_target_prompts, sc.n_target_positions, sc.n_base_texts, n_controls,
+                       run_neuron_transplant),
+        n_forward_passes=sc.n_passes)
+
+
+# ============================================================================ neuron transplants
+def _neuron_patches(pb: dict, pt: dict, channels: list[dict[str, tuple[str, int]]],
+                    sel: dict[int, np.ndarray], src: dict[int, np.ndarray] | None = None) -> dict[str, torch.Tensor]:
+    """Replacement weights: Base with neurons ``sel[L]`` taking Target's values (``src`` None), or, for the
+    permuted-index null, Base with ``dW`` of neurons ``src[L][j]`` added at neuron ``sel[L][j]``."""
+    out: dict[str, torch.Tensor] = {}
+    for L, idx in sel.items():
+        if len(idx) == 0:
+            continue
+        it = torch.as_tensor(np.asarray(idx), dtype=torch.long)
+        for name, axis in channels[L].values():
+            wb, wt = pb[name].detach(), pt[name].detach()
+            new = wb.clone()
+            if src is None:
+                new.index_copy_(axis, it.to(new.device), wt.index_select(axis, it.to(wt.device)).to(new))
+            else:
+                isrc = torch.as_tensor(np.asarray(src[L]), dtype=torch.long)
+                d = (wt.index_select(axis, isrc.to(wt.device)).double()
+                     - wb.index_select(axis, isrc.to(wb.device)).double())
+                moved = (wb.index_select(axis, it.to(wb.device)).double() + d.to(wb.device)).to(wb.dtype)
+                new.index_copy_(axis, it.to(new.device), moved)
+            out[name] = new
+    return out
+
+
+def _draw(rng: np.random.Generator, d_mlp: int, top: np.ndarray, k: int) -> np.ndarray:
+    pool = np.setdiff1d(np.arange(d_mlp), top)
+    if len(pool) < k:
+        pool = np.arange(d_mlp)
+    return np.sort(rng.choice(pool, size=k, replace=False))
+
+
+def _neuron_transplants(h_base, h_target, wd: WeightDiffSummary, sc: TransplantScorer, fracs: list[float],
+                        n_controls: int, seed: int) -> list[NeuronTransplant]:
+    pb, pt = dict(_unique_params(h_base)), dict(_unique_params(h_target))
+    channels = _mlp_channels(h_base)
+    nd = wd.neuron_diff_norms
+    n_layers, d_mlp = nd.shape
+    flat = nd.reshape(-1)
+    order = np.argsort(-flat, kind="stable")
+    total = math.sqrt(float((flat ** 2).sum()))
+    rng = np.random.default_rng(seed)
+    out = []
+
+    def rec(patches: dict[str, torch.Tensor], collateral: bool) -> dict[str, Any]:
+        if not patches:
+            return {**sc.base_raw, "collateral": 0.0 if collateral else None}
+        with patch_weights(h_base, patches):
+            return sc.raw(h_base, collateral=collateral)
+
+    for frac in fracs:
+        k = min(flat.size, max(1, round(frac * n_layers * d_mlp)))
+        chosen = order[:k]
+        layers_of, neurons_of = chosen // d_mlp, chosen % d_mlp
+        top = {L: np.sort(neurons_of[layers_of == L]) for L in range(n_layers)}
+        k_L = [int(len(top[L])) for L in range(n_layers)]
+        dfrob = math.sqrt(float((flat[chosen] ** 2).sum()))
+        real = rec(_neuron_patches(pb, pt, channels, {L: v for L, v in top.items() if len(v)}), True)
+        s_real = sc.make_sufficiency(real)
+        rnd, perm = [], []
+        for _ in range(n_controls):
+            sel = {L: _draw(rng, d_mlp, top[L], k_L[L]) for L in range(n_layers) if k_L[L]}
+            rnd.append(sc.make_sufficiency(rec(_neuron_patches(pb, pt, channels, sel), False)).kl_recovery)
+        for _ in range(n_controls):
+            dst = {L: rng.permutation(_draw(rng, d_mlp, top[L], k_L[L])) for L in range(n_layers) if k_L[L]}
+            src = {L: top[L] for L in dst}
+            perm.append(sc.make_sufficiency(rec(_neuron_patches(pb, pt, channels, dst, src), False)).kl_recovery)
+        r1, p1 = empirical_p_upper(s_real.kl_recovery, rnd)
+        r2, p2 = empirical_p_upper(s_real.kl_recovery, perm)
+        out.append(NeuronTransplant(
+            frac=frac, k=int(k), k_per_layer=k_L, diff_frob=dfrob, frob_fraction_of_mlp=dfrob / max(total, DEN_FLOOR),
+            energy_fraction_of_mlp=(dfrob / max(total, DEN_FLOOR)) ** 2, kl_recovery=s_real.kl_recovery,
+            collateral_kl_base=s_real.collateral_kl_base, top1_match_target=s_real.top1_match_target,
+            random_subset_kl_recovery=rnd, permuted_index_kl_recovery=perm, rank_random_subset=r1, p_random_subset=p1,
+            rank_permuted_index=r2, p_permuted_index=p2, n_controls=n_controls))
+    return out

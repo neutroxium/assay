@@ -1,0 +1,75 @@
+name: Replication
+description: Report a replication (or failed replication) of a published or community neuron finding with Assay.
+title: "[replication] "
+labels: ["replication"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Failed replications are as valuable as successful ones. Please attach the full JSON output
+        (`--json` or `--out`) so others can check the result.
+  - type: input
+    id: neuron
+    attributes:
+      label: Neuron(s) or recipe
+      description: In Assay notation.
+      placeholder: "L10 N7757 +1.3"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model and revision
+      placeholder: "Qwen/Qwen3-0.6B @ <commit>"
+    validations:
+      required: true
+  - type: input
+    id: source
+    attributes:
+      label: Original claim
+      description: Link or citation for the finding being replicated.
+    validations:
+      required: true
+  - type: textarea
+    id: plan
+    attributes:
+      label: Plan fixed before running
+      description: Commands, prompts, doses, thresholds, number of controls and seeds, written before you saw results.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Setup
+      description: Assay version or commit, device and dtype.
+    validations:
+      required: true
+  - type: dropdown
+    id: outcome
+    attributes:
+      label: Outcome against the plan
+      options: [Replicated, Did not replicate, Partial / mixed, Inconclusive]
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Results
+      description: The JSON output, or the relevant parts of it.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Deviations and notes
+      description: Anything that differed from the plan, and anything you noticed only after seeing results (label it as post hoc).
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: The plan above was written before I looked at results.
+          required: true
+        - label: All randomness used explicit seeds that are listed above.
+          required: true

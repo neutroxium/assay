@@ -1,0 +1,187 @@
+"""``assay`` CLI on the tiny model: JSON schemas, text reports and exit codes (2 bad arguments, 1 failed run)."""
+
+import json
+
+import pytest
+
+from assay import cli
+
+FAST_AUDIT = ["--n-controls", "3", "--n-mixtures", "3", "--gen-tokens", "4"]
+FAST_DECOMP = ["--k", "10", "--n-rotations", "2", "--n-random", "2", "--gen-tokens", "4"]
+
+
+def _json(capsys, argv: list[str]) -> dict:
+    assert cli.main(argv) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def _fails(capsys, argv: list[str], match: str = "", code: int = 2) -> str:
+    assert cli.main(argv) == code, argv
+    err = capsys.readouterr().err
+    assert err.strip() and match in err and "Traceback" not in err, err
+    return err
+
+
+def test_audit_tiny_json_and_out(capsys, tmp_path):
+    out = tmp_path / "sub" / "audit.json"
+    d = _json(capsys, ["audit", "L1N5+1.0 L2N9-0.5", "--tiny", "--json", "--out", str(out), *FAST_AUDIT])
+    for key in ("model", "recipe", "dose_audit", "random_neuron_controls", "rotated_mixture_controls",
+                "position_split", "warnings", "verdict_flags", "settings", "caveat"):
+        assert key in d
+    assert d["recipe"]["canonical"] == "L1N5+1 L2N9-0.5" and d["random_neuron_controls"]["n_controls"] == 3
+    assert d["position_split"]["gen_tokens"] == 4 and "Exploratory" in d["caveat"]
+    assert d["settings"]["chunk_rows"] == 64
+    assert json.loads(out.read_text(encoding="utf-8")) == d
+
+
+def test_audit_chunk_rows_flag_does_not_change_the_numbers(capsys):
+    a = _json(capsys, ["audit", "L1N5+1.0", "--tiny", "--json", "--no-position-split", *FAST_AUDIT])
+    b = _json(capsys, ["audit", "L1N5+1.0", "--tiny", "--json", "--no-position-split", "--chunk-rows", "3",
+                       *FAST_AUDIT])
+    assert b["settings"]["chunk_rows"] == 3
+    for axis in ("random_neuron_controls", "rotated_mixture_controls"):
+        for k, v in a[axis].items():
+            if isinstance(v, float):
+                assert abs(v - b[axis][k]) <= 1e-6 * max(1.0, abs(v)), (axis, k)
+
+
+def test_audit_text_report_prompts_and_no_split(capsys):
+    assert cli.main(["audit", "L1 N5 +1", "--tiny", "--no-position-split", "--prompt", "Who are you?",
+                     "--prompt", "Tell me about yourself.", *FAST_AUDIT]) == 0
+    out = capsys.readouterr().out
+    assert "(a) natural range" in out and "(b) random neurons (3)" in out and "(c) rotated mixtures (3)" in out
+    assert "(d) position split" not in out and "2 prompt(s)" in out
+
+
+def test_audit_reads_local_neuronary_json_file(capsys, tmp_path):
+    f = tmp_path / "recipe.json"
+    f.write_text(json.dumps({"name": "two", "neurons": [{"layer": 1, "neuron": 5, "dose": 1.0},
+                                                        {"layer": 2, "neuron": 9, "pole": "-", "dose": 0.5}]}))
+    d = _json(capsys, ["audit", str(f), "--tiny", "--json", "--no-position-split", *FAST_AUDIT])
+    assert d["recipe"]["canonical"] == "L1N5+1 L2N9-0.5" and d["recipe"]["name"] == "two"
+    assert d["position_split"] is None
+
+
+def test_audit_saved_neuronary_record_warns_on_model_mismatch(capsys, tmp_path):
+    """A saved record (recipe string + neurons list + model) parses; a different model warns on stderr."""
+    f = tmp_path / "record.json"
+    f.write_text(json.dumps({"model": "Qwen3.5-4B", "recipe": "L1N5-0.7 L2N9+0.7", "method": "mean-diff",
+                             "neurons": [{"layer": 1, "neuron": 5, "dose": -0.7}, {"layer": 2, "neuron": 9,
+                                                                                    "dose": 0.7}]}))
+    assert cli.main(["audit", str(f), "--tiny", "--json", "--no-position-split", *FAST_AUDIT]) == 0
+    cap = capsys.readouterr()
+    d = json.loads(cap.out)
+    assert d["recipe"]["canonical"] == "L1N5-0.7 L2N9+0.7" and d["recipe"]["model"] == "Qwen3.5-4B"
+    assert "warning: Recipe targets model 'Qwen3.5-4B'" in cap.err and "do not transfer" in cap.err
+    assert any("Recipe targets model" in w for w in d["warnings"])
+    assert cli.main(["audit", "L1N5+1", "--tiny", "--no-position-split", *FAST_AUDIT]) == 0
+    assert "Recipe targets model" not in capsys.readouterr().err
+
+
+def test_interactions_coupled_and_synergy(capsys):
+    d = _json(capsys, ["interactions", "coupled", "--tiny", "--src-layer", "0", "--k", "5", "--json"])
+    assert d["dst_layer"] == 1 and len(d["pairs"]) == 5
+    assert {"source", "target", "cos_score", "z_score", "effect_type"} <= set(d["pairs"][0])
+    d = _json(capsys, ["interactions", "coupled", "--tiny", "--src-layer", "0", "--dst-layer", "2", "--src-neurons",
+                       "3-5", "--pole", "-", "--metric", "product", "--k", "4", "--json"])
+    assert all(p["src_neuron"] in (3, 4, 5) and p["src_pole"] == "-" and p["dst_layer"] == 2 for p in d["pairs"])
+    d = _json(capsys, ["interactions", "synergy", "L0 N3 +1.5", "L1 N7 +0.5", "--tiny", "--n-controls", "3",
+                       "--json"])
+    assert d["classification"] in ("additive", "indistinguishable_from_random", "synergistic", "antagonistic")
+    assert d["neuron_a"] == "L0 N3 +1.5" and len(d["control_pairs"]) == 3 and d["p_interaction"] >= 0.25
+    assert len(d["control_normalized_kl_interactions"]) == 3 and d["p_normalized_interaction"] >= 0.25
+    assert {"normalized_kl_interaction", "rank_normalized_interaction", "kl_a", "kl_b"} <= set(d)
+    assert cli.main(["interactions", "synergy", "L0 N3 +1.5", "L1 N7 +0.5", "--tiny", "--n-controls", "3",
+                     "--focus", "last"]) == 0
+    out = capsys.readouterr().out
+    assert "raw p = " in out and "normalised p = " in out and "single-neuron KL A" in out
+
+
+def test_decompose_preset_files_and_roles(capsys, tmp_path):
+    d = _json(capsys, ["decompose", "--tiny", "--layer", "1", "--preset", "injection", "--json", *FAST_DECOMP])
+    for key in ("vector_norm", "heldout_auroc", "mlp_proj_fraction", "rem_proj_fraction", "necessity_drop_fraction",
+                "top_neurons", "conditions", "privileged_basis_gap", "caveat"):
+        assert key in d
+    assert set(d["conditions"]) == {"clean", "full_vector", "top_k_neurons", "rotated_top_k", "random_neurons"}
+    assert d["k_used"] == 10 and d["scale"] == 1.0
+    assert "attention and embeddings carry" in d["caveat"] and "final norm" in d["caveat"]
+
+    from assay.analysis.interactions import INJECTION_A, INJECTION_B
+
+    pos, neg = tmp_path / "pos.txt", tmp_path / "neg.txt"
+    pos.write_text("\n".join(INJECTION_A) + "\n\n", encoding="utf-8")
+    neg.write_text("\n".join(INJECTION_B), encoding="utf-8")
+    d = _json(capsys, ["decompose", "--tiny", "--layer", "1", "--pos-file", str(pos), "--neg-file", str(neg),
+                       "--scope", "single_layer", "--position", "mean", "--json", *FAST_DECOMP])
+    assert d["scope"] == "single_layer" and d["position"] == "mean"
+
+    roles = tmp_path / "roles.json"
+    roles.write_text(json.dumps({"injection": {"pos": INJECTION_A[:4], "neg": INJECTION_B[:4]},
+                                 "injection_late": {"pos": INJECTION_A[4:], "neg": INJECTION_B[4:]}}))
+    d = _json(capsys, ["decompose", "--tiny", "--layer", "1", "--roles-json", str(roles), "--json", *FAST_DECOMP])
+    assert set(d["roles"]) == {"injection", "injection_late"}
+    J = d["split"]["jaccard_matrix"]
+    assert len(J) == 2 and J[0][0] == J[1][1] == 1.0 and J[0][1] == J[1][0]
+    assert cli.main(["decompose", "--tiny", "--layer", "1", "--roles-json", str(roles), *FAST_DECOMP]) == 0
+    assert "Shared across" in capsys.readouterr().out
+
+
+def test_invalid_input_exits_2_with_a_one_line_message(capsys, tmp_path):
+    _fails(capsys, ["audit", "garbage", "--tiny"], "cannot parse")
+    _fails(capsys, ["audit", "L99N5+1", "--tiny"], "out of range")
+    _fails(capsys, ["audit", "L0E2N3+0.6", "--tiny"], "routed MoE")
+    _fails(capsys, ["audit", "L1N5+1", "--tiny", "--n-controls", "0"], "--n-controls")
+    _fails(capsys, ["audit", "https://example.org/recipe.json", "--tiny"], "URLs are not fetched")
+    _fails(capsys, ["audit", str(tmp_path / "missing.json"), "--tiny"], "no such local file")
+    bad = tmp_path / "bad.json"
+    bad.write_text('{"neurons": [{"layer": 1, "neuron": 5, "pole": "+", "dose": -1}]}')
+    _fails(capsys, ["audit", str(bad), "--tiny"], "conflicting pole")
+    _fails(capsys, ["audit", "L1N5+1", "--tiny", "--gen-tokens", "1"], "--gen-tokens")
+    _fails(capsys, ["interactions", "coupled", "--tiny", "--src-layer", "9"], "out of range")
+    _fails(capsys, ["interactions", "coupled", "--tiny", "--src-layer", "0", "--src-neurons", "x"], "--src-neurons")
+    _fails(capsys, ["interactions", "synergy", "L0 N3 +1", "L0 x", "--tiny"], "neuron_b")
+    _fails(capsys, ["phase", "landscape", "L0 N3 +1", "nonsense", "--tiny"], "neuron_b")
+    _fails(capsys, ["oscilloscope", "L1 N", "--tiny"], "neuron reference")
+    _fails(capsys, ["ablate", "L1", "--tiny"], "neuron reference")
+    _fails(capsys, ["decompose", "--tiny", "--layer", "1"], "exactly one")
+    _fails(capsys, ["decompose", "--tiny", "--layer", "1", "--preset", "injection", "--roles-json", "x"], "exactly one")
+    _fails(capsys, ["decompose", "--tiny", "--layer", "1", "--pos-file", str(bad)], "go together")
+    roles = tmp_path / "one_role.json"
+    roles.write_text(json.dumps({"only": {"pos": ["a", "b"], "neg": ["c", "d"]}}))
+    _fails(capsys, ["decompose", "--tiny", "--layer", "1", "--roles-json", str(roles)], "at least 2 role")
+    for argv in (["decompose", "--tiny", "--preset", "injection"], ["interactions"], ["interactions", "coupled"],
+                 ["audit"], ["interactions", "coupled", "--src-layer", "0", "--pole", "x"]):
+        assert cli.main(argv) == 2  # argparse usage errors
+    capsys.readouterr()
+
+
+def test_parser_defaults():
+    p = cli.build_parser()
+    a = p.parse_args(["audit", "L1N5+1"])
+    assert a.func is cli._cmd_audit and a.n_controls == 19 and a.gen_tokens == 24 and a.chunk_rows == 64
+    assert a.model == "Qwen/Qwen3-0.6B" and a.dtype == "auto" and not a.trust_remote_code
+    a = p.parse_args(["interactions", "coupled", "--src-layer", "2", "--pole", "-"])
+    assert a.subaction == "coupled" and a.dst_layer is None and a.pole == "-" and a.k == 25
+    a = p.parse_args(["decompose", "--layer", "3", "--preset", "injection"])
+    assert (a.k, a.scale, a.scope, a.position, a.n_rotations, a.n_random, a.gen_tokens) == (
+        50, 1.0, "up_to_layer", "last", 5, 5, 20)
+    for dt in ("auto", "float32", "bfloat16", "float16", "float64"):
+        assert p.parse_args(["verify", "L1 N2", "--dtype", dt]).dtype == dt
+    with pytest.raises(SystemExit):
+        p.parse_args(["verify", "L1 N2", "--dtype", "int8"])
+
+
+def test_version_is_in_sync_everywhere():
+    import tomllib
+    from pathlib import Path
+
+    import assay
+
+    root = Path(__file__).resolve().parents[1]
+    pyproject = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    cff = [ln.split(":", 1)[1].strip().strip('"') for ln in (root / "CITATION.cff").read_text(encoding="utf-8")
+           .splitlines() if ln.startswith("version:")]
+    changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert pyproject["name"] == "assay" and pyproject["scripts"] == {"assay": "assay.cli:main"}
+    assert assay.__version__ == pyproject["version"] == cff[0] == "0.4.0" and len(cff) == 1
+    assert "## [0.4.0] - 2026-11-26" in changelog
