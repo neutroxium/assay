@@ -16,9 +16,25 @@ from typing import Any
 import numpy as np
 import torch
 
-__all__ = ["TIE_TOL", "empirical_p_upper", "loo_zscores", "robust_zscore", "wilson_ci", "auroc", "json_safe"]
+__all__ = [
+    "TIE_TOL",
+    "empirical_p_upper",
+    "empirical_p_lower",
+    "empirical_p_two_sided",
+    "loo_zscores",
+    "robust_zscore",
+    "wilson_ci",
+    "auroc",
+    "json_safe",
+]
 
 TIE_TOL = 1e-12
+
+
+def _check_tie_tol(tie_tol: float) -> float:
+    if isinstance(tie_tol, bool) or not (math.isfinite(tie_tol) and tie_tol >= 0):
+        raise ValueError(f"tie_tol must be a finite number >= 0, got {tie_tol!r}")
+    return float(tie_tol)
 
 
 def _finite_floats(values: Any, what: str, allow_inf: bool = False) -> np.ndarray:
@@ -42,13 +58,50 @@ def empirical_p_upper(
     ``1 / (1 + n)`` and ties never favour the target. NaN (and, unless ``allow_inf``, +-inf) raises
     ``FloatingPointError``. ``allow_inf`` is for max-statistics that may legitimately be infinite (``x / 0``).
     """
-    if not (math.isfinite(tie_tol) and tie_tol >= 0):
-        raise ValueError(f"tie_tol must be a finite number >= 0, got {tie_tol!r}")
+    tol = _check_tie_tol(tie_tol)
     t = float(_finite_floats([target], "target", allow_inf)[0])
     c = _finite_floats(list(controls), "controls", allow_inf)
-    ge = int(np.sum(c >= t - tie_tol)) if c.size else 0
+    ge = int(np.sum(c >= t - tol)) if c.size else 0
     rank = 1 + ge
     return rank, rank / (1 + c.size)
+
+
+def empirical_p_lower(
+    target: float,
+    controls: Sequence[float],
+    *,
+    tie_tol: float = TIE_TOL,
+    allow_inf: bool = False,
+) -> tuple[int, float]:
+    """Conservative lower-tail rank and p-value of ``target`` among ``controls``.
+
+    ``rank = 1 + #{c : c <= target + tie_tol}`` and ``p = rank / (1 + len(controls))``, so the smallest possible p is
+    ``1 / (1 + n)`` and ties never favour the target. Symmetric with :func:`empirical_p_upper` under negation.
+    """
+    tol = _check_tie_tol(tie_tol)
+    t = float(_finite_floats([target], "target", allow_inf)[0])
+    c = _finite_floats(list(controls), "controls", allow_inf)
+    le = int(np.sum(c <= t + tol)) if c.size else 0
+    rank = 1 + le
+    return rank, rank / (1 + c.size)
+
+
+def empirical_p_two_sided(
+    target: float,
+    controls: Sequence[float],
+    *,
+    tie_tol: float = TIE_TOL,
+    allow_inf: bool = False,
+) -> tuple[int, float]:
+    """Conservative equal-tailed two-sided rank and p-value of ``target`` among ``controls``.
+
+    Computes both tails with :data:`TIE_TOL`, sets ``rank = min(rank_upper, rank_lower)`` (1 = most extreme in its
+    tail) and ``p = min(1.0, 2 * rank / (1 + len(controls)))``. Valid for skewed null distributions and invariant
+    under sign negation.
+    """
+    r_hi, p_hi = empirical_p_upper(target, controls, tie_tol=tie_tol, allow_inf=allow_inf)
+    r_lo, p_lo = empirical_p_lower(target, controls, tie_tol=tie_tol, allow_inf=allow_inf)
+    return min(r_hi, r_lo), min(1.0, 2.0 * min(p_hi, p_lo))
 
 
 def loo_zscores(values: np.ndarray | Sequence[float]) -> np.ndarray:
