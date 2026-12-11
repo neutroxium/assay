@@ -235,3 +235,39 @@ def test_store_top_neurons_and_dead_neurons(make_tiny):
         st.top_neurons(0, k=0)
     with pytest.raises(ValueError, match="abs_max_threshold"):
         st.dead_neurons(0, abs_max_threshold=-1.0)
+
+
+def test_store_search_token_and_neuron_profile(make_tiny):
+    import json
+
+    h = make_tiny("qwen3", dtype="float32")
+    _plant(h, layer=0, neuron=7, strength=30.0)
+    st = ActivationStore.build(h, _corpus(), layers=[0], ctx=16, batch_size=4, k_store=12)
+
+    # Planted neuron 7 fires on every 'Z' token and ranks first for 'Z'
+    hits = st.search_token("Z", layers=[0], pole="+", case_sensitive=True, top_k_per_neuron=8, limit=5)
+    assert hits and hits[0]["layer"] == 0 and hits[0]["neuron"] == 7
+    assert hits[0]["n_matches"] == 8 and hits[0]["matched_tokens"] == ["Z"]
+    assert "[[Z]]" in hits[0]["example_context"]
+
+    # Case-insensitive matches both 'z' and 'Z'; pole="both" includes both poles
+    ci_hits = st.search_token("z", layers=[0], pole="both", case_sensitive=False, limit=10)
+    assert any(r["neuron"] == 7 and r["pole"] == "+" for r in ci_hits)
+    assert len(ci_hits) <= 10
+
+    prof = st.neuron_profile(0, 7, top_k=3)
+    assert json.loads(json.dumps(prof, allow_nan=False)) == prof
+    assert prof["layer"] == 0 and prof["neuron"] == 7
+    assert prof["max"] == pytest.approx(float(st.max(0, 7)))
+    assert prof["sparsity"] == pytest.approx(1.0 - float(st.frac_pos(0, 7)))
+    assert len(prof["top_pos"]) == 3 and len(prof["top_neg"]) == 3
+    assert all(hit["token"] == "Z" for hit in prof["top_pos"])
+    assert len(prof["quantiles"]) == len(st.quantile_levels)
+    assert st.neuron_profile(0, 7, top_k=0)["top_pos"] == []
+
+    with pytest.raises(ValueError, match="query"):
+        st.search_token("")
+    with pytest.raises(ValueError, match="pole"):
+        st.search_token("a", pole="*")
+    with pytest.raises(IndexError):
+        st.neuron_profile(0, h.d_mlp)

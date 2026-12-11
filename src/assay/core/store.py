@@ -349,6 +349,123 @@ class ActivationStore:
             mask = mask | (self.std(layer) <= float(std_threshold))
         return [int(i) for i in np.flatnonzero(mask)]
 
+    def search_token(
+        self,
+        query: str,
+        *,
+        layers: Sequence[int] | None = None,
+        pole: str = "+",
+        case_sensitive: bool = False,
+        top_k_per_neuron: int = 10,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Find neurons whose stored top-``k`` hits match token substring ``query``.
+
+        ``pole`` may be ``"+"``, ``"-"``, or ``"both"``. Results are sorted by ``(-n_matches, -|best_value|, layer,
+        neuron)`` and capped at ``limit``.
+        """
+        if not isinstance(query, str) or not query:
+            raise ValueError("query must be a non-empty string")
+        if pole not in ("+", "-", "both"):
+            raise ValueError(f"pole must be '+', '-', or 'both', got {pole!r}")
+        if isinstance(top_k_per_neuron, bool) or not isinstance(top_k_per_neuron, (int, np.integer)) or int(top_k_per_neuron) < 1:
+            raise ValueError(f"top_k_per_neuron must be >= 1, got {top_k_per_neuron!r}")
+        if isinstance(limit, bool) or not isinstance(limit, (int, np.integer)) or int(limit) < 1:
+            raise ValueError(f"limit must be >= 1, got {limit!r}")
+        target_layers = list(self.layers) if layers is None else [int(l) for l in layers]
+        poles = ("+", "-") if pole == "both" else (pole,)
+        needle = query if case_sensitive else query.lower()
+        ctx = int(self.meta["ctx"])
+        d_mlp = int(self.meta["d_mlp"])
+        tok = self.tokenizer
+        tok_cache: dict[int, str] = {}
+
+        def _dec_tok(tid: int) -> str:
+            s = tok_cache.get(tid)
+            if s is None:
+                s = str(tid) if tok is None else tok.decode([tid])
+                tok_cache[tid] = s
+            return s
+
+        k_lim = int(top_k_per_neuron)
+        results: list[dict[str, Any]] = []
+        for L in target_layers:
+            for pl in poles:
+                v_arr = self._arr(L, "top_v" if pl == "+" else "bot_v")
+                g_arr = self._arr(L, "top_i" if pl == "+" else "bot_i")
+                k_eff = min(k_lim, v_arr.shape[1])
+                for n in range(d_mlp):
+                    matched_tokens: list[str] = []
+                    n_matches = 0
+                    best_v = 0.0
+                    best_rank = -1
+                    best_w = best_p = 0
+                    for r in range(k_eff):
+                        v = float(v_arr[n, r])
+                        if not math.isfinite(v):
+                            continue
+                        w, p = divmod(int(g_arr[n, r]), ctx)
+                        w_len = int(self.window_lens[w])
+                        tid = int(self.window_ids[w, p]) if p < w_len else -1
+                        t_str = _dec_tok(tid)
+                        hay = t_str if case_sensitive else t_str.lower()
+                        if needle in hay:
+                            if n_matches == 0:
+                                best_v, best_rank, best_w, best_p = v, r, w, p
+                            n_matches += 1
+                            if t_str not in matched_tokens:
+                                matched_tokens.append(t_str)
+                    if n_matches > 0:
+                        hit = self._hit(best_v, best_w, best_p, self.tokens(best_w), left=16, right=8)
+                        results.append(
+                            {
+                                "layer": int(L),
+                                "neuron": int(n),
+                                "pole": pl,
+                                "n_matches": n_matches,
+                                "best_value": best_v,
+                                "best_rank": best_rank,
+                                "matched_tokens": matched_tokens,
+                                "example_context": hit["context"],
+                            }
+                        )
+        results.sort(key=lambda r: (-r["n_matches"], -abs(r["best_value"]), r["layer"], r["neuron"], r["pole"]))
+        return results[: int(limit)]
+
+    def neuron_profile(self, layer: int, neuron: int, *, top_k: int = 5) -> dict[str, Any]:
+        """Concise JSON-safe per-neuron distribution summary and top positive/negative contexts."""
+        from .stats import json_safe
+
+        d_mlp = int(self.meta["d_mlp"])
+        if isinstance(neuron, bool) or not isinstance(neuron, (int, np.integer)) or not 0 <= int(neuron) < d_mlp:
+            raise IndexError(f"neuron {neuron} out of range [0, {d_mlp})")
+        if isinstance(top_k, bool) or not isinstance(top_k, (int, np.integer)) or int(top_k) < 0:
+            raise ValueError(f"top_k must be an integer >= 0, got {top_k!r}")
+        n = int(neuron)
+        mx = float(self.max(layer, n))
+        mn = float(self.min(layer, n))
+        fp = float(self.frac_pos(layer, n))
+        qs = self.quantiles(layer, n)
+        skew = float(self._quantile_skew(layer)[n])
+        k = int(top_k)
+        return json_safe(
+            {
+                "layer": int(layer),
+                "neuron": n,
+                "mean": float(self.mean(layer, n)),
+                "std": float(self.std(layer, n)),
+                "min": mn,
+                "max": mx,
+                "abs_max": max(abs(mx), abs(mn)),
+                "frac_pos": fp,
+                "sparsity": 1.0 - fp,
+                "skew": skew,
+                "quantiles": {str(q): float(v) for q, v in zip(self.quantile_levels, qs.tolist())},
+                "top_pos": self.top_k(layer, n, k=k, pole="+") if k > 0 else [],
+                "top_neg": self.top_k(layer, n, k=k, pole="-") if k > 0 else [],
+            }
+        )
+
     def attach(self, tokenizer_or_handle: Any) -> ActivationStore:
         self.tokenizer = getattr(tokenizer_or_handle, "tokenizer", tokenizer_or_handle)
         return self
