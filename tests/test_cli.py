@@ -259,6 +259,33 @@ def test_prereg_create_and_check_cli_roundtrip_and_exit_codes(capsys, tmp_path):
     _fails(capsys, ["prereg", "check", str(tmp_path / "missing.json"), str(res_path)], "not found", code=2)
 
 
+def test_scan_cli_all_modes_and_validation(capsys, tmp_path):
+    dw = _json(capsys, ["scan", "--mode", "weight", "--layer", "0", "--layer", "1", "--k", "5", "--emit-recipe",
+                        "--tiny", "--json"])
+    assert dw["kind"] == "scan" and dw["scan_mode"] == "weight" and dw["layers"] == [0, 1]
+    assert len(dw["entropy_null_candidates"]) == 5 and "emitted_recipe" in dw
+
+    dc = _json(capsys, ["scan", "--mode", "contrastive", "--preset", "factual_vs_math", "--layer", "1",
+                        "--k", "4", "--n-perm", "5", "--emit-recipe", "--recipe-k", "3", "--tiny", "--json"])
+    assert dc["kind"] == "scan" and dc["scan_mode"] == "contrastive" and dc["preset"] == "factual_vs_math"
+    assert len(dc["candidates"]) == 4 and len(dc["emitted_recipe"]["terms"]) == 3
+
+    do = _json(capsys, ["scan", "--mode", "outliers", "--layer", "0", "--k", "4", "--text",
+                        "The river rose over its banks today.", "--tiny", "--json"])
+    assert do["kind"] == "scan" and do["scan_mode"] == "outliers" and len(do["heavy_tail"]) == 4
+
+    # Human-readable text output
+    assert cli.main(["scan", "--mode", "weight", "--layer", "0", "--k", "3", "--tiny"]) == 0
+    assert "Weight-space neuron scan" in capsys.readouterr().out
+
+    # Bad args -> exit 2
+    _fails(capsys, ["scan", "--mode", "contrastive", "--tiny"], "either --preset or --pos-file/--neg-file", code=2)
+    _fails(capsys, ["scan", "--mode", "weight", "--preset", "injection", "--tiny"], "only valid with --mode contrastive",
+           code=2)
+    _fails(capsys, ["scan", "--mode", "contrastive", "--preset", "injection", "--train-frac", "1.5", "--tiny"],
+           "--train-frac", code=2)
+
+
 def test_version_is_in_sync_everywhere():
     import tomllib
     from pathlib import Path

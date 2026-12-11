@@ -797,7 +797,115 @@ def _cmd_transplant(args: argparse.Namespace) -> int:
     return 0
 
 
-# ============================================================================ 10. prereg
+# ============================================================================ 10. scan
+def _cmd_scan(args: argparse.Namespace) -> int:
+    from assay.analysis import scan as SC
+
+    layers = args.layer or None
+    if args.mode == "contrastive":
+        if not (0.0 < args.train_frac < 1.0):
+            raise CLIError(f"--train-frac must lie strictly in (0, 1), got {args.train_frac!r}")
+        has_preset = bool(args.preset)
+        has_files = bool(args.pos_file or args.neg_file)
+        if has_preset == has_files:
+            raise CLIError("--mode contrastive requires either --preset or --pos-file/--neg-file")
+        if has_files and not (args.pos_file and args.neg_file):
+            raise CLIError("--pos-file and --neg-file go together")
+        h = _load(args)
+        if has_preset:
+            r = SC.scan_contrastive_neurons(
+                h,
+                layers=layers,
+                k=args.k,
+                train_frac=args.train_frac,
+                n_perm=args.n_perm,
+                seed=args.seed,
+                position=args.position,
+                preset=args.preset,
+            )
+        else:
+            pos = _read_lines(args.pos_file, "--pos-file")
+            neg = _read_lines(args.neg_file, "--neg-file")
+            r = SC.scan_contrastive_neurons(
+                h,
+                pos,
+                neg,
+                layers=layers,
+                k=args.k,
+                train_frac=args.train_frac,
+                n_perm=args.n_perm,
+                seed=args.seed,
+                position=args.position,
+            )
+        payload = r.to_dict()
+        lines = [
+            f"Contrastive neuron scan on {_model_label(args, h)} ({r.preset}, {r.position}, layers={r.layers}):",
+            f"  train {r.n_pos_train}+{r.n_neg_train} / eval {r.n_pos_eval}+{r.n_neg_eval}, "
+            f"{r.n_perm} eval permutations; significant raw={r.n_significant_raw}, Holm={r.n_significant_holm}",
+        ]
+        for c in r.candidates[: min(10, len(r.candidates))]:
+            lines.append(
+                f"  {c.ref:<12} train_d={c.train_cohens_d:+.3f}  eval_d={c.eval_cohens_d:+.3f}  "
+                f"eval_auroc={c.eval_auroc:.3f}  p={c.p_perm:.3g}  p_holm={c.p_perm_holm:.3g}"
+            )
+        if args.emit_recipe and r.candidates:
+            rec = r.to_recipe(k=min(args.recipe_k, len(r.candidates)), dose=args.recipe_dose)
+            payload["emitted_recipe"] = rec.to_dict()
+            lines.append(f"  emitted recipe: {rec.canonical_str}")
+        lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+        _emit(args, payload, "\n".join(lines))
+        return 0
+
+    if args.preset or args.pos_file or args.neg_file:
+        raise CLIError(f"--preset / --pos-file / --neg-file are only valid with --mode contrastive (got {args.mode})")
+
+    h = _load(args)
+    if args.mode == "weight":
+        r = SC.scan_weight_neurons(h, layers=layers, k=args.k)
+        payload = r.to_dict()
+        lines = [f"Weight-space neuron scan on {_model_label(args, h)} ({r.family}, layers={r.layers}, zero forwards):"]
+        lines.append("  entropy-null candidates (lowest eta_u):")
+        for c in r.entropy_null_candidates[: min(5, len(r.entropy_null_candidates))]:
+            lines.append(
+                f"    {c.ref:<12} eta_u={c.eta_u:.3f} (pct {c.eta_u_layer_pct:.1%})  "
+                f"||w||={c.write_norm:.4g} (z={c.write_norm_z:+.2f})  kurt={c.vocab_kurtosis:.2f}"
+            )
+        lines.append("  high-kurtosis writers:")
+        for c in r.high_kurtosis_writers[: min(5, len(r.high_kurtosis_writers))]:
+            lines.append(
+                f"    {c.ref:<12} kurt={c.vocab_kurtosis:.2f} (z={c.vocab_kurtosis_z:+.2f})  "
+                f"eta_u={c.eta_u:.3f}  ||w||={c.write_norm:.4g}"
+            )
+        if args.emit_recipe and r.entropy_null_candidates:
+            rec = r.to_recipe(k=min(args.recipe_k, len(r.entropy_null_candidates)), dose=args.recipe_dose)
+            payload["emitted_recipe"] = rec.to_dict()
+            lines.append(f"  emitted recipe: {rec.canonical_str}")
+        lines += ["", r.caveat]
+        _emit(args, payload, "\n".join(lines))
+        return 0
+
+    # outliers
+    texts = [t for t in (args.text or []) if t.strip()] or None
+    r = SC.scan_activation_outliers(h, texts=texts, layers=layers, k=args.k)
+    payload = r.to_dict()
+    lines = [
+        f"Activation outlier scan on {_model_label(args, h)} ({r.n_texts} passage(s), {r.n_body_tokens} body tokens):",
+        f"  pos-0 sinks: {len(r.pos0_sinks)}  dead neurons: {len(r.dead_neurons)}",
+    ]
+    for c in r.pos0_sinks[: min(5, len(r.pos0_sinks))]:
+        lines.append(f"  sink  {c.ref:<12} pos0/body={c.pos0_to_body_peak_ratio:.2f}x  pos0={c.pos0_abs_max:.4g}")
+    for c in r.heavy_tail[: min(5, len(r.heavy_tail))]:
+        lines.append(f"  tail  {c.ref:<12} kurtosis={c.body_kurtosis:.2f}  crest={c.body_crest:.2f}")
+    if args.emit_recipe and r.heavy_tail:
+        rec = r.to_recipe(k=min(args.recipe_k, len(r.heavy_tail)), dose=args.recipe_dose)
+        payload["emitted_recipe"] = rec.to_dict()
+        lines.append(f"  emitted recipe: {rec.canonical_str}")
+    lines += ["", r.caveat]
+    _emit(args, payload, "\n".join(lines))
+    return 0
+
+
+# ============================================================================ 11. prereg
 def _parse_threshold_item(raw: str) -> tuple[str, Any]:
     if "=" not in raw:
         raise CLIError(f"--threshold must have the form KEY=VALUE, got {raw!r}")
@@ -1181,10 +1289,31 @@ def build_parser() -> argparse.ArgumentParser:
     prk.add_argument("--json", action="store_true", help="print the verification & provenance receipt as strict JSON")
     prk.add_argument("--out", metavar="PATH", help="also write the JSON receipt to PATH")
     prk.set_defaults(func=_cmd_prereg)
+
+    sc = sub.add_parser("scan", help="discover candidate neurons (weight-space, contrastive train/eval, or outliers)")
+    sc.add_argument("--mode", choices=["weight", "contrastive", "outliers"], default="weight",
+                    help="weight (zero forwards), contrastive (train/eval + Holm), or outliers (one-pass record)")
+    sc.add_argument("--layer", type=_int_in(0, 100_000), action="append",
+                    help="layer index to scan (repeatable; default: all layers)")
+    sc.add_argument("--preset", choices=["injection", "factual_vs_math", "formal_vs_casual"], default=None,
+                    help="built-in contrastive prompt preset (contrastive mode)")
+    sc.add_argument("--pos-file", metavar="PATH", help="positive prompts file, one per line (contrastive mode)")
+    sc.add_argument("--neg-file", metavar="PATH", help="negative prompts file, one per line (contrastive mode)")
+    sc.add_argument("--text", action="append", help="passage to scan (repeatable; outliers mode)")
+    sc.add_argument("--k", type=_int_in(1, 10_000), default=20, help="top candidates to keep (default 20)")
+    sc.add_argument("--n-perm", type=_int_in(1, 10_000), default=19, help="eval permutations (contrastive mode)")
+    sc.add_argument("--train-frac", type=_finite_float, default=0.5, help="train split fraction (contrastive mode)")
+    sc.add_argument("--position", choices=["last", "mean"], default="last", help="token reduction (contrastive mode)")
+    sc.add_argument("--seed", type=int, default=0)
+    sc.add_argument("--emit-recipe", action="store_true", help="emit a canonical RecipeSpec from the top candidates")
+    sc.add_argument("--recipe-k", type=_int_in(1, 1000), default=5, help="number of terms in --emit-recipe (default 5)")
+    sc.add_argument("--recipe-dose", type=_finite_float, default=1.0, help="dose magnitude for --emit-recipe")
+    model_flags(sc)
+    sc.set_defaults(func=_cmd_scan)
     return p
 
 
-_NUMERIC_FLAGS = ("--scales", "--doses-a", "--doses-b", "--value", "--scale", "--dose")
+_NUMERIC_FLAGS = ("--scales", "--doses-a", "--doses-b", "--value", "--scale", "--dose", "--recipe-dose")
 _NEGATIVE_VALUE = re.compile(r"^-(?:[0-9.]|inf|nan)", re.IGNORECASE)
 
 
