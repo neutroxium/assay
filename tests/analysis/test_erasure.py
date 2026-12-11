@@ -133,6 +133,16 @@ def test_haar_orthogonal_directions_exact_orthogonality_and_causal_erasure_test(
     json.dumps(payload, allow_nan=False)
 
 
+@pytest.mark.parametrize("dtype", ["float32", "bfloat16"])
+def test_erasure_post_auroc_is_none_at_full_strength_across_low_precision_dtypes(dtype):
+    h = tiny_model("qwen3", dtype=dtype, n_layers=3, d_model=32, d_mlp=64)
+    cd = extract_concept_direction(h, preset="factual_vs_math", layer=1, train_frac=0.5, seed=0)
+    full = causal_erasure_test(h, cd, n_controls=1, strength=1.0, seed=0)
+    assert full.heldout_auroc_before is not None and full.heldout_auroc_after is None
+    half = causal_erasure_test(h, cd, n_controls=1, strength=0.5, seed=0)
+    assert half.heldout_auroc_after is not None
+
+
 @pytest.mark.parametrize("family", ["qwen3", "gpt2", "llama", "gemma2"])
 def test_compile_erasure_zeroes_write_leakage_and_restores_bit_for_bit(family):
     h = tiny_model(family, dtype="float64", n_layers=3, d_model=32, d_mlp=64)

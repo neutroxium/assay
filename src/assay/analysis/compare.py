@@ -246,13 +246,18 @@ def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
     return out
 
 
-def _is_finite_number(v: Any) -> bool:
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
-        return False
+def _is_numeric_scalar(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _strict_finite_float(v: Any, key: str) -> float:
     try:
-        return math.isfinite(float(v))
-    except OverflowError:
-        return False
+        out = float(v)
+    except OverflowError as e:
+        raise ValueError(f"metric {key!r} overflows float64") from e
+    if not math.isfinite(out):
+        raise ValueError(f"metric {key!r} is non-finite: {v!r}")
+    return out
 
 
 def _parse_nonneg_tol(name: str, value: Any) -> float:
@@ -326,13 +331,25 @@ def compare_runs(
         if leaf in _SKIP_METRIC_LEAF_NAMES:
             continue
         va, vb = fa[k], fb[k]
-        if not (_is_finite_number(va) and _is_finite_number(vb)):
+        num_a, num_b = _is_numeric_scalar(va), _is_numeric_scalar(vb)
+        if not (num_a or num_b):
             continue
-        a_f, b_f = float(va), float(vb)
+        if num_a and not num_b:
+            _strict_finite_float(va, k)
+            setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
+            continue
+        if num_b and not num_a:
+            _strict_finite_float(vb, k)
+            setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
+            continue
+        a_f = _strict_finite_float(va, k)
+        b_f = _strict_finite_float(vb, k)
         delta = b_f - a_f
         abs_d = abs(delta)
         denom = max(abs(a_f), abs(b_f), 1e-12)
         rel_d = 0.0 if abs_d == 0.0 else abs_d / denom
+        if not (math.isfinite(delta) and math.isfinite(rel_d)):
+            raise ValueError(f"metric {k!r} difference overflows float64 ({a_f!r} vs {b_f!r})")
         within = abs_d <= atol_f + rtol_f * max(abs(a_f), abs(b_f))
         sign_flip = bool((a_f > atol_f and b_f < -atol_f) or (a_f < -atol_f and b_f > atol_f))
         metric_diffs.append(

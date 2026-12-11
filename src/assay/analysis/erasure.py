@@ -451,15 +451,19 @@ def causal_erasure_test(
     proj_after = (r_erased @ u).numpy()
     rms_before = float(np.sqrt(np.mean(proj_before ** 2)))
     rms_after = float(np.sqrt(np.mean(proj_after ** 2)))
+    r_vec_rms = float(np.sqrt(np.mean(np.sum(r_clean.numpy() ** 2, axis=-1))))
     drop_frac = 1.0 - rms_after / max(rms_before, 1e-12)
+
+    eps = float(torch.finfo(h.dtype).eps) if h.dtype.is_floating_point else 1e-7
+    roundoff_floor = max(1e-9 * max(rms_before, 1.0), 4.0 * eps * max(r_vec_rms, rms_before, 1.0))
 
     auc_before = auc_after = None
     if target_texts is None and pos_eval and neg_eval:
         n_pe = len(pos_eval)
         auc_before = float(auroc(proj_before[:n_pe], proj_before[n_pe:]))
-        # When full projection erasure zeroes r . u down to floating-point rounding noise, post-erasure AUROC
-        # would only rank ~1e-16 roundoff signs; report None instead of a noise-dominated AUROC.
-        if rms_after > 1e-9 * max(rms_before, 1.0):
+        # When full projection erasure (strength == 1) zeroes r . u or residual projection sits within dtype
+        # roundoff noise, post-erasure AUROC would only rank roundoff signs; report None instead.
+        if abs(float(strength) - 1.0) > 1e-12 and rms_after > roundoff_floor:
             auc_after = float(auroc(proj_after[:n_pe], proj_after[n_pe:]))
 
     # 2. Target & collateral KL / JS for u and for n_controls Haar-random orthogonal directions

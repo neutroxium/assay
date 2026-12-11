@@ -167,17 +167,26 @@ def test_compare_runs_reproducibility_diffs_sign_flips_and_rendering(tmp_path: P
     with pytest.raises(ValueError, match="different assay kinds"):
         compare_runs(a1, tr)
 
-    # Huge integer tolerances and metric values fail cleanly without OverflowError
+    # Huge integer tolerances, overflowing payload metrics, and overflowing deltas raise ValueError (never silent match)
     with pytest.raises(ValueError, match="overflows float64"):
         compare_runs(a1, a2, rtol=10**400)
     with pytest.raises(ValueError, match="overflows float64"):
         compare_runs(a1, a2, atol=10**400)
     d_huge_a = json.loads(json.dumps(d1))
     d_huge_b = json.loads(json.dumps(d1))
-    d_huge_a["huge_int"] = 10**400
-    d_huge_b["huge_int"] = 10**400
-    comp_huge = compare_runs(d_huge_a, d_huge_b)
-    assert comp_huge.exact_match is True
+    d_huge_b["random_neuron_controls"]["kl_recipe"] = 10**400
+    with pytest.raises(ValueError, match="overflows float64"):
+        compare_runs(d_huge_a, d_huge_b)
+    d_inf_a = json.loads(json.dumps(d1))
+    d_inf_b = json.loads(json.dumps(d1))
+    d_inf_a["random_neuron_controls"]["kl_recipe"] = 1.7e308
+    d_inf_b["random_neuron_controls"]["kl_recipe"] = -1.7e308
+    with pytest.raises(ValueError, match="overflows float64"):
+        compare_runs(d_inf_a, d_inf_b)
+    # Replacing a finite metric with None must break exact_match
+    d_none = json.loads(json.dumps(d1))
+    d_none["random_neuron_controls"]["kl_recipe"] = None
+    assert compare_runs(d1, d_none).exact_match is False
 
 
 def test_v05_public_exports_complete_and_importable():
