@@ -108,6 +108,11 @@ _EXPORTS: dict[str, str] = {
     "scan_weight_neurons": "assay.analysis.scan",
     "scan_contrastive_neurons": "assay.analysis.scan",
     "scan_activation_outliers": "assay.analysis.scan",
+    # directional concept erasure
+    "extract_concept_direction": "assay.analysis.erasure",
+    "causal_erasure_test": "assay.analysis.erasure",
+    "compile_erasure": "assay.analysis.erasure",
+    "erasure_equality_check": "assay.analysis.erasure",
 }
 
 __all__ = [
@@ -128,6 +133,7 @@ __all__ = [
     "TransplantChainResult", "WeightDiffSummary", "fit_orthogonal_procrustes",
     "evaluate_procrustes", "layerwise_procrustes_profile", "ProcrustesProfile",
     "scan_weight_neurons", "scan_contrastive_neurons", "scan_activation_outliers",
+    "extract_concept_direction", "causal_erasure_test", "compile_erasure", "erasure_equality_check",
 ]
 
 assert set(__all__) == {"__version__", *_EXPORTS}
@@ -135,6 +141,12 @@ assert set(__all__) == {"__version__", *_EXPORTS}
 if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
     from assay.analysis.audit import RecipeSpec, RecipeTerm, audit_recipe, heldout_passages, parse_recipe
     from assay.analysis.causal import ablation_test, steer
+    from assay.analysis.erasure import (
+        causal_erasure_test,
+        compile_erasure,
+        erasure_equality_check,
+        extract_concept_direction,
+    )
     from assay.analysis.interactions import (
         decompose_persona_vector,
         find_coupled_pairs,

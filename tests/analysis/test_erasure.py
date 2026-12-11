@@ -203,4 +203,12 @@ def test_erasure_equality_check_compiled_vs_hook_and_post_mlp_caveat(family):
     json.dumps(eq.to_dict(), allow_nan=False)
 
 
+def test_erasure_public_exports():
+    import assay
+
+    for name in ("extract_concept_direction", "causal_erasure_test", "compile_erasure", "erasure_equality_check"):
+        assert name in assay.__all__ and getattr(assay, name) is not None
+
+
+
 
