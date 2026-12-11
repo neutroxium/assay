@@ -266,7 +266,8 @@ class _Handler(BaseHTTPRequestHandler):
             return
         path = self._path()
         cancel = _CANCEL_PATH.fullmatch(path)
-        limits = {"/api/run": MAX_RUN_BODY, "/api/inspect-json": MAX_INSPECT_BODY, "/api/compare": MAX_INSPECT_BODY}
+        limits = {"/api/run": MAX_RUN_BODY, "/api/inspect-json": MAX_INSPECT_BODY,
+                  "/api/compare": MAX_INSPECT_BODY, "/api/report": MAX_INSPECT_BODY}
         limit = 1024 if cancel else limits.get(path)
         if limit is None:
             self._error(404, "no such endpoint")
@@ -301,6 +302,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._run(body)
         elif path == "/api/compare":
             self._compare(body)
+        elif path == "/api/report":
+            self._report(body)
         else:
             self._inspect(body)
 
@@ -391,6 +394,58 @@ class _Handler(BaseHTTPRequestHandler):
             self._error(400, str(e))
             return
         self._json(200, {"ok": True, "comparison": comp.to_dict()})
+
+    def _report(self, body: Any) -> None:
+        from assay.analysis.report import render_html_report, render_markdown_report
+
+        allowed = {"format", "job_id", "data", "title"}
+        if not isinstance(body, dict) or set(body) - allowed:
+            self._error(400, 'send {"format": "md"|"html", "job_id": "..." | "data": {...}}')
+            return
+        fmt = body.get("format", "md")
+        if fmt not in ("md", "html"):
+            self._error(400, 'format must be "md" or "html"')
+            return
+        has_job = body.get("job_id") is not None
+        has_data = body.get("data") is not None
+        if has_job == has_data:
+            self._error(400, "provide exactly one of job_id or data")
+            return
+        if has_job:
+            if not isinstance(body["job_id"], str):
+                self._error(400, "job_id must be a 16-hex job id string")
+                return
+            resolved = self._resolve_result(body["job_id"], "job_id")
+            if resolved is None:
+                return
+            payload, default_name = resolved
+        else:
+            if not isinstance(body["data"], dict):
+                self._error(400, "data must be a JSON object; file paths are not read over HTTP")
+                return
+            payload, default_name = body["data"], "assay-report"
+        raw_title = body.get("title")
+        if raw_title is None:
+            title = default_name if has_job else None
+        elif isinstance(raw_title, str) and len(raw_title) <= 300 and "\x00" not in raw_title:
+            title = sanitize_message(raw_title) or None
+        else:
+            self._error(400, "title must be a short string")
+            return
+        try:
+            rendered = (
+                render_html_report(payload, title=title)
+                if fmt == "html"
+                else render_markdown_report(payload, title=title)
+            )
+        except (ValueError, TypeError, RecursionError) as e:
+            self._error(400, str(e))
+            return
+        stem = re.sub(r"[^A-Za-z0-9._-]+", "-", (title or default_name).strip()).strip("-")[:80] or "assay-report"
+        ext = "html" if fmt == "html" else "md"
+        ctype = "text/html; charset=utf-8" if fmt == "html" else "text/markdown; charset=utf-8"
+        self._json(200, {"ok": True, "format": fmt, "content_type": ctype, "filename": f"{stem}.{ext}",
+                         "content": rendered})
 
 
 class WorkbenchServer(ThreadingHTTPServer):

@@ -300,8 +300,8 @@ def test_own_origin_is_accepted(server):
 @pytest.mark.parametrize("token", [None, "", "wrong", "é"])
 def test_post_without_the_token_is_403(server, token):
     payload = {"verb": "oscilloscope", "params": {"tiny": True, "ref": "L1 N5 +"}}
-    for path in ["/api/run", "/api/inspect-json", "/api/compare", "/api/jobs/0123456789abcdef/cancel",
-                 "/api/anything"]:
+    for path in ["/api/run", "/api/inspect-json", "/api/compare", "/api/report",
+                 "/api/jobs/0123456789abcdef/cancel", "/api/anything"]:
         status, body = post(server, path, payload, token=token)
         assert status == 403 and "Token" in body["error"]
     assert not server.runner.jobs()
@@ -313,7 +313,7 @@ def test_token_prefix_is_not_enough(server):
 
 # ---------------------------------------------------------------- bodies, paths, sources
 @pytest.mark.parametrize("path,limit", [("/api/run", MAX_RUN_BODY), ("/api/inspect-json", MAX_INSPECT_BODY),
-                                        ("/api/compare", MAX_INSPECT_BODY),
+                                        ("/api/compare", MAX_INSPECT_BODY), ("/api/report", MAX_INSPECT_BODY),
                                         ("/api/jobs/0123456789abcdef/cancel", 1024)])
 def test_oversized_bodies_are_413(server, path, limit):
     status, body = post(server, path, b"x" * (limit + 1))
@@ -354,7 +354,7 @@ def test_static_path_traversal_is_refused(server, path):
 
 
 def test_get_on_post_endpoints_is_404(server):
-    for path in ["/api/run", "/api/inspect-json", "/api/compare", "/api/jobs/0123456789abcdef"]:
+    for path in ["/api/run", "/api/inspect-json", "/api/compare", "/api/report", "/api/jobs/0123456789abcdef"]:
         assert get(server, path)[0] == 404
 
 
@@ -625,6 +625,39 @@ def test_compare_endpoint_jobs_raw_and_security(shared, tmp_path):
     assert post(shared, "/api/compare", b'{"a": {"x": NaN}, "b": {"x": 1}}')[0] == 400
     assert post(shared, "/api/compare", {"a": j1["id"]})[0] == 400
     assert post(shared, "/api/compare", {"a": j1["id"], "b": j2["id"], "rtol": -1})[0] == 400
+
+
+def test_report_endpoint_markdown_html_and_security(shared, tmp_path):
+    job = finished(shared, "trajectory", {"tiny": True, "texts": ["The river rose over its banks today."]})
+
+    # Markdown from job_id with security headers verified
+    raw_req = json.dumps({"format": "md", "job_id": job["id"]}).encode()
+    st, hdrs, raw = request(shared, "POST", "/api/report", raw_req, token=shared.token)
+    assert st == 200
+    _assert_security_headers(hdrs)
+    assert hdrs["cache-control"] == "no-store"
+    md_resp = strict(raw)
+    assert md_resp["ok"] is True and md_resp["format"] == "md" and md_resp["filename"].endswith(".md")
+    assert "| Layer" in md_resp["content"]
+
+    # Standalone HTML from raw data with hostile script tag in title -> strictly escaped
+    st, html_resp = post(shared, "/api/report", {"format": "html", "data": job["result"],
+                                                 "title": "Report <script>alert(1)</script>"})
+    assert st == 200 and html_resp["format"] == "html" and html_resp["filename"].endswith(".html")
+    assert html_resp["content"].startswith("<!DOCTYPE html>")
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_resp["content"]
+    assert "<script" not in html_resp["content"].lower()
+
+    # File paths and malformed requests are refused
+    f = tmp_path / "traj.json"
+    f.write_text(json.dumps(job["result"]), encoding="utf-8")
+    assert post(shared, "/api/report", {"format": "md", "data": str(f)})[0] == 400
+    assert post(shared, "/api/report", {"format": "md", "job_id": str(f)})[0] == 400
+    assert post(shared, "/api/report", {"format": "pdf", "job_id": job["id"]})[0] == 400
+    assert post(shared, "/api/report", {"format": "md"})[0] == 400
+    assert post(shared, "/api/report", {"format": "md", "job_id": job["id"], "data": job["result"]})[0] == 400
+    assert post(shared, "/api/report", {"format": "md", "job_id": "0123456789abcdef"})[0] == 404
+    assert post(shared, "/api/report", b'{"format": "md", "data": {"x": NaN}}')[0] == 400
 
 
 def test_the_model_is_loaded_once_and_reused(shared):
