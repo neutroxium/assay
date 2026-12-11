@@ -1,0 +1,83 @@
+"""Tests for technical report rendering (assay.analysis.report) and run comparison."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict
+from pathlib import Path
+
+from assay.analysis.audit import audit_recipe
+from assay.analysis.causal import ablation_test, steer
+from assay.analysis.erasure import causal_erasure_test, extract_concept_direction
+from assay.analysis.interactions import decompose_persona_vector, find_coupled_pairs, measure_pair_synergy
+from assay.analysis.oscilloscope import inspect_neuron_oscilloscope
+from assay.analysis.phase import sweep_dose_phase, sweep_pair_landscape
+from assay.analysis.report import detect_report_kind, render_markdown_report
+from assay.analysis.scan import scan_activation_outliers, scan_contrastive_neurons, scan_weight_neurons
+from assay.analysis.trajectory import compare_steered_trajectory, token_logit_lens_grid, trace_logit_trajectory
+from assay.analysis.transplant import audit_transplant
+from assay.analysis.verify import Procedure, equality_check
+from assay.core.testing import tiny_model, tiny_transplant_pair
+
+
+def test_render_markdown_report_covers_all_assay_kinds(tmp_path: Path):
+    h = tiny_model("qwen3", dtype="float32", n_layers=3, d_model=32, d_mlp=64)
+    texts = ["The river rose over its banks today.", "A small creek feeds the lake below."]
+
+    aud = audit_recipe(h, "L0 N2 +1.0", prompts=["Who are you?"], n_controls=2, n_mixtures=2, run_position_split=False)
+    ph = sweep_dose_phase(h, "L1 N3 +1.0", scales=(-1.0, 1.0), prompts=["Who are you?"], n_mixtures=2)
+    ls = sweep_pair_landscape(h, "L0 N2 +1", "L1 N3 -1", texts, doses_a=(0.0, 1.0), doses_b=(0.0, 1.0), n_controls=2)
+    ab = ablation_test(h, texts, 0, 2, n_controls=2, metric="kl")
+    st_rows = steer(h, "Who are you?", "L0 N2 +1", doses=(-1.0, 0.0, 1.0), max_new_tokens=3, k=3)
+    eq = equality_check(h, Procedure(0, (2,), "add", 0.5), texts)
+    osc = inspect_neuron_oscilloscope(h, "L1 N3 +", texts[0], max_tokens=16)
+    dec = decompose_persona_vector(h, ["Pos A 1", "Pos A 2", "Pos A 3", "Pos A 4"],
+                                   ["Neg B 1", "Neg B 2", "Neg B 3", "Neg B 4"], 1, k=4, n_rotations=1, n_random=1,
+                                   check_necessity=False, gen_tokens=2)
+    syn = measure_pair_synergy(h, "L0 N2 +1", "L1 N3 -1", texts, n_controls=2)
+    cp = find_coupled_pairs(h, 0, 1, k=3)
+    sc_w = scan_weight_neurons(h, layers=[0], k=3)
+    sc_c = scan_contrastive_neurons(h, preset="factual_vs_math", layers=[0], k=3, n_perm=3)
+    sc_o = scan_activation_outliers(h, texts=texts, layers=[0], k=3)
+    cd = extract_concept_direction(h, preset="factual_vs_math", layer=1)
+    er = causal_erasure_test(h, cd, n_controls=2)
+    tr_c = trace_logit_trajectory(h, texts)
+    tr_s = compare_steered_trajectory(h, texts, "L1 N3 +1.0")
+    tr_g = token_logit_lens_grid(h, texts[0], max_tokens=8)
+    hb, ht = tiny_transplant_pair("qwen3", n_layers=2, d_model=32, d_mlp=64)
+    tp = audit_transplant(hb, ht, run_necessity=False, run_depth_quartiles=False, run_neuron_transplant=False,
+                          run_recruitment=False)
+
+    payloads = {
+        "audit": aud.to_dict(),
+        "phase_curve": ph.to_dict(),
+        "phase_landscape": ls.to_dict(),
+        "ablate": {"ref": "L0 N2 +", "n_passages": 2, **asdict(ab), "n_controls": ab.n_controls},
+        "steer": {"ref": "L0 N2 +", "prompt": "Who are you?", "dose": 1.0, "rows": st_rows},
+        "verify": {"procedure": eq.procedure, "verified": eq.equal and eq.restored, "equality": asdict(eq), "controls": None},
+        "oscilloscope": osc.to_dict(),
+        "decompose": dec.to_dict(),
+        "interactions_synergy": syn.to_dict(),
+        "interactions_coupled": {"src_layer": 0, "dst_layer": 1, "metric": "cosine", "pole": "+",
+                                 "pairs": [{**asdict(p), "source": p.source, "target": p.target} for p in cp]},
+        "scan_weight": sc_w.to_dict(),
+        "scan_contrastive": sc_c.to_dict(),
+        "scan_outliers": sc_o.to_dict(),
+        "erasure": er.to_dict(),
+        "trajectory_clean": tr_c.to_dict(),
+        "trajectory_steered": tr_s.to_dict(),
+        "trajectory_grid": tr_g.to_dict(),
+        "transplant": tp.to_dict(),
+    }
+
+    for name, payload in payloads.items():
+        expected_kind = name.split("_")[0] if name.startswith(("scan_", "trajectory_")) else name
+        assert detect_report_kind(payload) == expected_kind, name
+        md = render_markdown_report(payload)
+        assert md.startswith("# Assay Report:"), name
+        assert "| " in md, name
+
+    # Loading directly from a JSON file path works identically
+    p = tmp_path / "audit.json"
+    p.write_text(json.dumps(aud.to_dict(), allow_nan=False), encoding="utf-8")
+    assert render_markdown_report(p) == render_markdown_report(aud)
