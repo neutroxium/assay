@@ -207,6 +207,58 @@ def test_transplant_cli_extended_flags(capsys):
     assert "Procrustes residual geometry" in text
 
 
+def test_prereg_create_and_check_cli_roundtrip_and_exit_codes(capsys, tmp_path):
+    pre_path = tmp_path / "prereg.json"
+    res_path = tmp_path / "audit.json"
+    receipt_path = tmp_path / "receipt.json"
+
+    # Run a tiny audit first to know exact tiny model name, then verify compliant prereg -> exit 0
+    audit_d = _json(
+        capsys,
+        [
+            "audit", "L1 N5 +1.0", "--tiny", "--json", "--out", str(res_path),
+            "--no-position-split", "--prompt", "Who are you?", "--seed", "3", *FAST_AUDIT,
+        ],
+    )
+    model_name = audit_d["model"]
+
+    created = _json(
+        capsys,
+        [
+            "prereg", "create", "--verb", "audit", "--model", model_name,
+            "--recipe", "L1N5+1", "--prompt", "Who are you?",
+            "--threshold", "ood_warn_ratio=1.0", "--n-controls", "3", "--seed", "3",
+            "--created-utc", "2026-11-26T00:00:00Z", "--json", "--out", str(pre_path),
+        ],
+    )
+    assert created["verb"] == "audit" and len(created["spec_sha256"]) == 64
+    assert json.loads(pre_path.read_text(encoding="utf-8")) == created
+
+    checked = _json(
+        capsys,
+        ["prereg", "check", str(pre_path), str(res_path), "--json", "--out", str(receipt_path)],
+    )
+    assert checked["passed"] is True and checked["deviations"] == []
+    assert json.loads(receipt_path.read_text(encoding="utf-8")) == checked
+
+    # Deviation (seed mismatch in result) -> exit 1
+    bad_res = tmp_path / "bad_audit.json"
+    tampered = json.loads(res_path.read_text(encoding="utf-8"))
+    tampered["settings"]["seed"] = 99
+    tampered["random_neuron_controls"]["seed"] = 99
+    bad_res.write_text(json.dumps(tampered, allow_nan=False), encoding="utf-8")
+    assert cli.main(["prereg", "check", str(pre_path), str(bad_res), "--json"]) == 1
+    cap = capsys.readouterr()
+    dev_d = json.loads(cap.out)
+    assert dev_d["passed"] is False and any("seed mismatch" in m for m in dev_d["deviations"])
+    assert "deviation" in cap.err
+
+    # Bad args -> exit 2
+    _fails(capsys, ["prereg", "create", "--verb", "unknown", "--model", "m"], "unknown pre-registration verb", code=2)
+    _fails(capsys, ["prereg", "create", "--verb", "audit", "--model", "m", "--threshold", "a=nan"], "finite", code=2)
+    _fails(capsys, ["prereg", "check", str(tmp_path / "missing.json"), str(res_path)], "not found", code=2)
+
+
 def test_version_is_in_sync_everywhere():
     import tomllib
     from pathlib import Path

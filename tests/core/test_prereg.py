@@ -245,3 +245,23 @@ def test_provenance_receipt_is_deterministic_and_binds_exact_files(tmp_path: Pat
     assert r3["receipt_sha256"] != r1["receipt_sha256"]
 
 
+def test_prereg_cli_catches_tampered_prereg_file_with_exit_1(capsys, tmp_path: Path):
+    from assay import cli
+
+    pre = tmp_path / "pre.json"
+    res = tmp_path / "res.json"
+    spec = _sample_spec(model="tiny-qwen3", model_revision=None, prompts=("Who are you?",), n_controls=3, seed=0)
+    save_prereg(spec, pre)
+    res.write_text(json.dumps({"model": "tiny-qwen3"}), encoding="utf-8")
+
+    # Tamper with frozen prereg file without updating spec_sha256
+    data = json.loads(pre.read_text(encoding="utf-8"))
+    data["n_controls"] = 1
+    pre.write_text(json.dumps(data), encoding="utf-8")
+
+    code = cli.main(["prereg", "check", str(pre), str(res)])
+    err = capsys.readouterr().err
+    assert code == 1 and "integrity failure" in err and "Traceback" not in err
+
+
+

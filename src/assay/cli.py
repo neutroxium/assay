@@ -797,7 +797,124 @@ def _cmd_transplant(args: argparse.Namespace) -> int:
     return 0
 
 
-# ============================================================================ 10. serve
+# ============================================================================ 10. prereg
+def _parse_threshold_item(raw: str) -> tuple[str, Any]:
+    if "=" not in raw:
+        raise CLIError(f"--threshold must have the form KEY=VALUE, got {raw!r}")
+    key, val_s = raw.split("=", 1)
+    key = key.strip()
+    if not key:
+        raise CLIError(f"--threshold key is empty in {raw!r}")
+    val_stripped = val_s.strip()
+    if val_stripped.lower() in ("nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
+        raise CLIError(f"--threshold {key!r}: value must be finite, got {val_stripped!r}")
+    try:
+        val = json.loads(val_stripped, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non-finite {c}")))
+    except ValueError as e:
+        if "non-finite" in str(e):
+            raise CLIError(f"--threshold {key!r}: values must be finite") from None
+        val = val_stripped
+    return key, val
+
+
+def _cmd_prereg(args: argparse.Namespace) -> int:
+    from assay.core.prereg import PreregSpec, provenance_receipt
+
+    if args.subaction == "create":
+        prompts = [p for p in (args.prompt or []) if p.strip()]
+        if args.prompts_file:
+            prompts.extend(_read_lines(args.prompts_file, "--prompts-file"))
+        thresholds: dict[str, Any] = {}
+        if args.thresholds_json:
+            try:
+                raw_t = json.loads(
+                    args.thresholds_json,
+                    parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non-finite {c}")),
+                )
+            except ValueError as e:
+                raise CLIError(f"--thresholds-json: {e}") from None
+            if not isinstance(raw_t, dict):
+                raise CLIError("--thresholds-json must be a JSON object")
+            thresholds.update(raw_t)
+        for item in args.threshold or []:
+            k, v = _parse_threshold_item(item)
+            thresholds[k] = v
+        try:
+            spec = PreregSpec(
+                verb=args.verb,
+                model=args.model,
+                model_revision=args.revision,
+                recipe=args.recipe,
+                prompts=tuple(prompts),
+                thresholds=thresholds,
+                n_controls=args.n_controls,
+                seed=args.seed,
+                notes=args.notes,
+                created_utc=args.created_utc,
+            )
+        except (ValueError, TypeError) as e:
+            raise CLIError(str(e)) from None
+        payload = spec.to_dict()
+        lines = [
+            f"Pre-registration frozen: verb={spec.verb} model={spec.model}",
+            f"  spec_sha256: {spec.spec_sha256()}",
+            f"  n_controls:  {spec.n_controls}  seed: {spec.seed}  prompts: {len(spec.prompts)}",
+        ]
+        if spec.recipe is not None:
+            lines.append(f"  recipe:      {spec.recipe_canonical} (sha256 {spec.recipe_sha256 or 'n/a'})")
+        if spec.model_revision is not None:
+            lines.append(f"  revision:    {spec.model_revision}")
+        if spec.thresholds:
+            lines.append(f"  thresholds:  {json.dumps(spec.thresholds, sort_keys=True, allow_nan=False)}")
+        lines.append(f"  created_utc: {spec.created_utc}")
+        if args.out:
+            spec.save(args.out)
+            if args.json:
+                print(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False))
+            else:
+                print("\n".join(lines))
+                print(f"Saved {args.out}")
+            return 0
+        _emit(args, payload, "\n".join(lines))
+        return 0
+
+    # check
+    p_pre = Path(args.prereg)
+    p_res = Path(args.result)
+    if not p_pre.is_file():
+        raise CLIError(f"pre-registration file not found: {args.prereg}")
+    if not p_res.is_file():
+        raise CLIError(f"result file not found: {args.result}")
+    try:
+        receipt = provenance_receipt(p_pre, p_res)
+    except ValueError as e:
+        msg = str(e)
+        if "integrity failure" in msg:
+            print(f"assay prereg check: {msg}", file=sys.stderr)
+            return 1
+        raise CLIError(msg) from None
+    status = "COMPLIANT" if receipt["passed"] else "DEVIATION"
+    lines = [
+        f"Pre-registration check: {status} (verb={receipt['verb']}, model={receipt['model']})",
+        f"  spec_sha256:    {receipt['spec_sha256']}",
+        f"  receipt_sha256: {receipt['receipt_sha256']}",
+        f"  prereg file:    {receipt['prereg_file']} (sha256 {receipt['prereg_file_sha256'][:16]})",
+        f"  result file:    {receipt['result_file']} (sha256 {receipt['result_file_sha256'][:16]})",
+        "  checks:         " + ", ".join(f"{k}={'ok' if v else 'FAIL'}" for k, v in receipt["checks"].items()),
+    ]
+    for dev in receipt["deviations"]:
+        lines.append(f"  deviation:      {dev}")
+    _emit(args, receipt, "\n".join(lines))
+    if not receipt["passed"]:
+        print(
+            f"assay prereg check: {len(receipt['deviations'])} deviation(s) found",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+# ============================================================================ 11. serve
 def _cmd_serve(args: argparse.Namespace) -> int:
     from assay.web.server import LOOPBACK_HOSTS, load_preload, serve
 
@@ -1037,6 +1154,33 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--allow-pickle", action="store_true",
                     help="let workbench jobs load pickled .bin/.pt weights (off by default)")
     sv.set_defaults(func=_cmd_serve)
+
+    pr = sub.add_parser("prereg", help="freeze a cryptographic pre-registration spec and verify saved results")
+    prs = pr.add_subparsers(dest="subaction", required=True, metavar="<create|check>")
+    prc = prs.add_parser("create", help="freeze experiment parameters into a SHA-256-sealed pre-registration JSON")
+    prc.add_argument("--verb", required=True, help="assay verb (e.g. audit, phase_curve, erasure, scan, trajectory)")
+    prc.add_argument("--model", default=DEFAULT_MODEL, help=f"target model id or path (default {DEFAULT_MODEL})")
+    prc.add_argument("--revision", default=None, help="frozen model revision (branch, tag or commit)")
+    prc.add_argument("--recipe", default=None, help='frozen recipe string, e.g. "L10 N5 +1.0"')
+    prc.add_argument("--prompt", action="append", help="frozen prompt (repeatable)")
+    prc.add_argument("--prompts-file", metavar="PATH", help="UTF-8 file with frozen prompts, one per non-empty line")
+    prc.add_argument("--threshold", action="append", metavar="KEY=VALUE",
+                     help="frozen numeric/string threshold (repeatable, e.g. alpha=0.05)")
+    prc.add_argument("--thresholds-json", default=None, help='JSON object of frozen thresholds, e.g. \'{"alpha":0.05}\'')
+    prc.add_argument("--n-controls", type=_int_in(0, 100_000), default=19, help="minimum control count (default 19)")
+    prc.add_argument("--seed", type=int, default=0, help="frozen random seed (default 0)")
+    prc.add_argument("--notes", default="", help="free-text pre-registration notes")
+    prc.add_argument("--created-utc", default="", help="explicit ISO-8601 UTC timestamp (default: now)")
+    prc.add_argument("--json", action="store_true", help="print the frozen pre-registration as strict JSON")
+    prc.add_argument("--out", metavar="PATH", help="write the frozen pre-registration JSON to PATH")
+    prc.set_defaults(func=_cmd_prereg)
+
+    prk = prs.add_parser("check", help="verify a saved `assay --json` output against a frozen pre-registration JSON")
+    prk.add_argument("prereg", metavar="PREREG_JSON", help="path to the frozen pre-registration JSON file")
+    prk.add_argument("result", metavar="RESULT_JSON", help="path to a saved `assay --json` output file")
+    prk.add_argument("--json", action="store_true", help="print the verification & provenance receipt as strict JSON")
+    prk.add_argument("--out", metavar="PATH", help="also write the JSON receipt to PATH")
+    prk.set_defaults(func=_cmd_prereg)
     return p
 
 
