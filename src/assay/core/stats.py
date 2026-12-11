@@ -25,6 +25,8 @@ __all__ = [
     "benjamini_hochberg",
     "bootstrap_ci",
     "bootstrap_diff_ci",
+    "cohens_d",
+    "cliffs_delta",
     "loo_zscores",
     "robust_zscore",
     "wilson_ci",
@@ -258,6 +260,52 @@ def bootstrap_diff_ci(
         boots[start:end] = _eval_boot_block(xa[ia], stat) - _eval_boot_block(xb[ib], stat)
     lo, hi = np.quantile(boots, [alpha / 2.0, 1.0 - alpha / 2.0])
     return float(lo), float(hi)
+
+
+def cohens_d(
+    a: Sequence[float] | np.ndarray,
+    b: Sequence[float] | np.ndarray,
+    *,
+    hedges: bool = False,
+) -> float:
+    """Standardised mean difference ``(mean(a) - mean(b)) / s_pooled`` (unbiased pooled SD).
+
+    With ``hedges=True``, applies the exact Hedges small-sample correction ``J(df)`` (requires ``df = n_a + n_b - 2
+    >= 2``). When the pooled SD is 0, returns ``0.0`` if the means agree and ``+-inf`` otherwise.
+    """
+    xa = _finite_floats(list(a) if not isinstance(a, np.ndarray) else a, "a")
+    xb = _finite_floats(list(b) if not isinstance(b, np.ndarray) else b, "b")
+    na, nb = xa.size, xb.size
+    if na < 1 or nb < 1 or na + nb < 3:
+        raise ValueError(f"cohens_d needs non-empty a and b with len(a) + len(b) >= 3, got ({na}, {nb})")
+    df = na + nb - 2
+    if hedges and df < 2:
+        raise ValueError(f"hedges correction requires degrees of freedom >= 2 (len(a) + len(b) >= 4), got df={df}")
+    ma, mb = float(xa.mean()), float(xb.mean())
+    diff = ma - mb
+    ss = float(np.sum((xa - ma) ** 2)) + float(np.sum((xb - mb) ** 2))
+    sp = math.sqrt(ss / df)
+    if sp == 0.0:
+        return 0.0 if diff == 0.0 else math.copysign(math.inf, diff)
+    d = diff / sp
+    if hedges:
+        j = math.exp(math.lgamma(df / 2.0) - 0.5 * math.log(df / 2.0) - math.lgamma((df - 1.0) / 2.0))
+        d *= j
+    return float(d)
+
+
+def cliffs_delta(a: Sequence[float] | np.ndarray, b: Sequence[float] | np.ndarray) -> float:
+    """Non-parametric Cliff's delta in ``[-1, 1]``: ``P(a > b) - P(a < b) = 2 * auroc(a, b) - 1``."""
+    xa = _finite_floats(list(a) if not isinstance(a, np.ndarray) else a, "a")
+    xb = _finite_floats(list(b) if not isinstance(b, np.ndarray) else b, "b")
+    if xa.size == 0 or xb.size == 0:
+        raise ValueError("cliffs_delta needs at least one value in both a and b")
+    bs = np.sort(xb)
+    n_gt = int(np.searchsorted(bs, xa, side="left").sum())
+    n_le = int(np.searchsorted(bs, xa, side="right").sum())
+    total = int(xa.size * xb.size)
+    n_lt = total - n_le
+    return float(max(-1.0, min(1.0, (n_gt - n_lt) / total)))
 
 
 def loo_zscores(values: np.ndarray | Sequence[float]) -> np.ndarray:

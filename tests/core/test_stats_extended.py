@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pytest
 
 from assay.core.stats import (
     TIE_TOL,
+    auroc,
     benjamini_hochberg,
     bootstrap_ci,
     bootstrap_diff_ci,
+    cliffs_delta,
+    cohens_d,
     empirical_p_lower,
     empirical_p_two_sided,
     empirical_p_upper,
@@ -173,3 +178,54 @@ def test_bootstrap_diff_ci_paired_and_unpaired():
         bootstrap_diff_ci([1.0, 2.0], [1.0], paired=True)
     with pytest.raises(ValueError):
         bootstrap_diff_ci([], [1.0])
+
+
+def test_cohens_d_pooled_hedges_and_zero_variance():
+    a = np.array([2.0, 4.0, 6.0, 8.0])
+    b = np.array([1.0, 3.0, 5.0, 7.0])
+    # Both have ddof=1 variance = 20/3, so s_pooled = sqrt(20/3), diff = 1.0
+    want = 1.0 / math.sqrt(20.0 / 3.0)
+    d = cohens_d(a, b)
+    assert d == pytest.approx(want, rel=0, abs=1e-15)
+    assert cohens_d(b, a) == pytest.approx(-d, rel=0, abs=1e-15)
+    # Scale invariance
+    assert cohens_d(3.0 * a + 5.0, 3.0 * b + 5.0) == pytest.approx(d, rel=0, abs=1e-14)
+    # Hedges' g shrinks magnitude slightly and equals J(df) * d
+    g = cohens_d(a, b, hedges=True)
+    assert 0.0 < g < d
+    df = 6
+    j = math.exp(math.lgamma(df / 2.0) - 0.5 * math.log(df / 2.0) - math.lgamma((df - 1.0) / 2.0))
+    assert g == pytest.approx(d * j, rel=0, abs=1e-15)
+    # Zero variance
+    assert cohens_d([2.0, 2.0], [2.0, 2.0]) == 0.0
+    assert cohens_d([3.0, 3.0], [2.0, 2.0]) == math.inf
+    assert cohens_d([2.0, 2.0], [3.0, 3.0]) == -math.inf
+    assert cohens_d([3.0, 3.0], [2.0, 2.0], hedges=True) == math.inf
+    # Small-sample validation
+    with pytest.raises(ValueError):
+        cohens_d([1.0], [2.0])
+    with pytest.raises(ValueError):
+        cohens_d([1.0], [2.0, 3.0], hedges=True)
+    with pytest.raises(FloatingPointError):
+        cohens_d([1.0, float("nan")], [2.0, 3.0])
+
+
+def test_cliffs_delta_exact_ties_and_auroc_identity():
+    assert cliffs_delta([3.0, 4.0], [1.0, 2.0]) == 1.0
+    assert cliffs_delta([1.0, 2.0], [3.0, 4.0]) == -1.0
+    assert cliffs_delta([1.0, 2.0], [1.0, 2.0]) == 0.0
+    assert cliffs_delta([5.0], [5.0]) == 0.0
+    # Matches 2 * auroc - 1 and brute-force pairwise count across arbitrary ties
+    rng = np.random.default_rng(42)
+    a = rng.integers(-3, 4, size=17).astype(np.float64)
+    b = rng.integers(-3, 4, size=23).astype(np.float64)
+    brute = float(((a[:, None] > b[None, :]).sum() - (a[:, None] < b[None, :]).sum()) / (a.size * b.size))
+    cd = cliffs_delta(a, b)
+    assert cd == pytest.approx(brute, rel=0, abs=1e-15)
+    assert cd == pytest.approx(2.0 * auroc(a, b) - 1.0, rel=0, abs=1e-15)
+    assert cliffs_delta(b, a) == pytest.approx(-cd, rel=0, abs=1e-15)
+    assert -1.0 <= cd <= 1.0
+    with pytest.raises(ValueError):
+        cliffs_delta([], [1.0])
+    with pytest.raises(FloatingPointError):
+        cliffs_delta([1.0], [float("inf")])
