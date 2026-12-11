@@ -60,10 +60,13 @@ saved result file opened, compared, or exported through the page.
   time on hostile loops, so only pass `--chat-template` for tokenizers you trust.
 - **Input files and cache deletion are bounded.** `--pos-file`, `--neg-file`, `--roles-json`, and `--prompts-file` must
   be regular files of at most 2 MiB, checked before reading (directories and FIFOs are refused, exit code 2).
-  Pre-registration files are SHA-256 tamper-checked on load (`PreregSpec`). `assay cache clear` requires explicit
-  `--yes`, refuses symlinks, filesystem roots, and `$HOME`, and confines deletion strictly inside resolved
-  `cache_dir()`. Standalone HTML reports (`assay report --format html` and `/api/report`) strictly escape every data
-  string via `html.escape(..., quote=True)` and emit zero `<script>` tags and zero external URLs.
+  Pre-registration files require a valid lowercase 64-hex `spec_sha256` on load and reject unknown or mismatched
+  derived fields (`PreregSpec`; tamper-evident when `spec_sha256` is recorded externally). `assay cache clear` requires
+  explicit `--yes`, refuses symlinks, filesystem roots, and `$HOME`, and removes only Assay's known cache
+  subdirectories (`resid_norms`, `corpus`) inside resolved `cache_dir()`. Markdown reports escape raw HTML tag openers
+  (`<`) and line-leading blockquote markers (`>`) in interpolated payload fields, titles, warnings, and caveats; standalone HTML reports (`assay report
+  --format html` and `/api/report`) escape every data string via `html.escape(..., quote=True)`, include a strict
+  `Content-Security-Policy` `<meta>` tag, and emit zero `<script>` tags and zero external URLs.
 - **No telemetry.** Assay sends nothing anywhere. It uses the network only when Hugging Face libraries download a
   model or tokenizer you named, or when you call `Corpus.fineweb`. Set `HF_HUB_OFFLINE=1` to forbid even that. The
   test suite runs with it set.

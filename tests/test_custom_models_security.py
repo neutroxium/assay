@@ -676,7 +676,7 @@ def test_cli_text_file_limits_exit_2(tmp_path, capsys):
     assert "not valid JSON" in capsys.readouterr().err
 
 
-# ============================================================================ 10. Fable C1-C3 & NB security regressions
+# ============================================================================ 10. Security hardening regressions
 def test_lora_fan_in_fan_out_mismatch_refused_on_square_layers(tmp_path):
     # C1: square Linear with fan_in_fan_out=True and square GPT-2 Conv1D with fan_in_fan_out=False must refuse
     h_q = tiny_model("qwen3", seed=0, n_layers=2, d_model=64, d_mlp=128, dtype="float64")

@@ -65,3 +65,31 @@ def test_example_04_trajectory_and_multilayer_verify(tmp_path, capsys):
     assert data["steered_trajectory"]["causality_barrier_ok"] is True
     assert data["steered_trajectory"]["max_pre_edit_kl"] == 0.0
     assert data["multilayer_verify"]["equal"] is True and data["multilayer_verify"]["restored"] is True
+
+
+def test_readme_python_api_workflow_offline(tmp_path):
+    """Execute the exact README Python API sequence offline on tiny fixtures."""
+    import assay
+
+    h = assay.tiny_model("qwen3", dtype="float64", n_layers=3, d_model=32, d_mlp=64)
+    spec = assay.PreregSpec(verb="audit", model=h.name, recipe="L1 N5 +1.3", prompts=("Who are you?",),
+                            n_controls=3, seed=0)
+    prereg_path = tmp_path / "prereg.json"
+    spec.save(prereg_path)
+    loaded = assay.PreregSpec.load(prereg_path)
+
+    res = assay.audit_recipe(h, "L1 N5 +1.3", prompts=["Who are you?"], n_controls=3, n_mixtures=3, seed=0)
+    check = assay.verify_result_against_prereg(res.to_dict(), loaded)
+    assert check.passed is True
+    assert len(res.prompt_kl_ci_95) == 2 and res.holm_p_values
+
+    scan = assay.scan_contrastive_neurons(h, layers=[0, 1], preset="factual_vs_math", k=4, n_perm=5, seed=0)
+    recipe = scan.to_recipe(k=3, dose=1.0)
+    eq = assay.recipe_equality_check(h, recipe, ["The quick brown fox jumps over the lazy dog."])
+    assert eq.equal and eq.restored
+
+    base, tuned = assay.tiny_transplant_pair("qwen3", n_layers=2, d_model=32, d_mlp=64)
+    tr = assay.audit_transplant(base, tuned, n_controls=2, run_layer_profile=True, run_component_synergy=True,
+                                run_procrustes=True)
+    markdown = assay.render_markdown_report(tr)
+    assert "# Assay Report: transplant" in markdown and base.name in markdown

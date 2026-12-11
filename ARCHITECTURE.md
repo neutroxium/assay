@@ -2,7 +2,7 @@
 
 The package is `assay` (Python >= 3.11, `src/` layout). It has 33 Python modules plus 4 static workbench assets.
 `core/` loads checkpoints and LoRA adapters, resolves model families, hooks MLP neurons and residual streams, runs the
-chunked forward engine, enforces cryptographic pre-registration, and holds all statistical estimators. `analysis/` has
+chunked forward engine, checks pre-registration integrity digests, and holds all statistical estimators. `analysis/` has
 one module per instrument, each coded against `core.model.ModelHandle`. `cli.py` is the command line, and `web/` is a
 local loopback workbench that runs the same commands. Method definitions live in [docs/METHODS.md](docs/METHODS.md).
 
@@ -21,7 +21,7 @@ src/assay/
     hooks.py           record, record_residual, intervene, Intervention, ResidAdd, ResidProjectOut, PositionGate, NeuronRef
     model.py           load_model, wrap_model, apply_lora_adapter, ModelHandle, preflight & source allowlist
     norms.py           residual_unit: median residual norm per layer (the dose unit), atomic disk cache
-    prereg.py          PreregSpec, verify_result_against_prereg, provenance_receipt (SHA-256 lockbox)
+    prereg.py          PreregSpec, verify_result_against_prereg, provenance_receipt (canonical SHA-256 integrity digest)
     ram.py             ram_gb: RAM budget (ASSAY_RAM_GB, host total, cgroup limit, free memory)
     registry.py        FamilySpec, Adapter, 12 registered families (including looped `ouro`), detect_family
     stats.py           empirical_p_{upper,lower,two_sided}, holm_bonferroni, benjamini_hochberg,
@@ -41,7 +41,7 @@ src/assay/
     phase.py           sweep_dose_phase (p_sweep, Holm, JS), sweep_pair_landscape (p_grid, Holm)
     procrustes.py      fit_orthogonal_procrustes (minimum-norm polar completion), evaluate_procrustes,
                        layerwise_procrustes_profile (drift-permutation null + Holm)
-    report.py          render_markdown_report, render_html_report (zero-external-asset HTML5, strict escaping)
+    report.py          render_markdown_report (HTML-escaped), render_html_report (zero-external-asset HTML5, CSP meta)
     scan.py            scan_weight_neurons (zero forwards), scan_contrastive_neurons (train/eval + Holm),
                        scan_activation_outliers (pos-0 sinks, heavy-tail, dead neurons)
     trajectory.py      trace_logit_trajectory, compare_steered_trajectory (causality barrier), token_logit_lens_grid
@@ -187,12 +187,14 @@ All invariants below are enforced by automated offline tests in `tests/`:
   and `procrustes` run separate forward passes with SHA-256 split digests and zero leakage.
 - **Transplants are reversible and exact.** `patch_weights` restores original storage (`data_ptr()` included) in
   `finally`; `full_weights_sha256` of Base and Target match before and after every audit.
-- **Procrustes uniqueness.** `fit_orthogonal_procrustes` produces the unique minimum-norm orthogonal completion
-  minimizing `||Q - I_d||_F` even when `N < d`, invariant to subspace representation.
+- **Procrustes minimum-norm completion.** `fit_orthogonal_procrustes` produces the minimum-norm orthogonal completion
+  minimizing `||Q - I_d||_F` even when `N < d` (unique whenever `U_2^T V_2` is nonsingular, which holds in general
+  position), invariant to subspace representation.
 - **One conservative p-value estimator.** Every empirical p-value comes from `stats.empirical_p_upper` / `_lower` /
   `_two_sided` with `TIE_TOL = 1e-12`; multiple tests carry Holm-Bonferroni or Benjamini-Hochberg adjustments.
-- **Cryptographic pre-registration integrity.** Any byte edit to a saved `PreregSpec` fails SHA-256 verification on
-  load; `provenance_receipt` detects verb, model, recipe, seed, control-budget, prompt, and threshold deviations.
+- **Pre-registration integrity.** Loading a saved `PreregSpec` requires a lowercase 64-hex `spec_sha256` matching the
+  canonical fields and rejects unknown or edited derived fields (tamper-evident once `spec_sha256` is committed
+  externally); `provenance_receipt` detects verb, model, recipe, seed, control-budget, prompt, and threshold deviations.
 - **Strict output & security boundaries.** Strict RFC 8259 JSON (`allow_nan=False`), zero tracebacks on CLI/HTTP
   errors, `trust_remote_code=False` and safetensors-only by default, strict CSP with zero inline scripts/styles or
   external resources in the workbench, and zero telemetry (`HF_HUB_OFFLINE=1` across the entire test suite).

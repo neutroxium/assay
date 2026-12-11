@@ -73,8 +73,8 @@ rounding: in float64 the tests require agreement with the plain hooked forward t
 `chunk_rows` and `condition_batch_size` settings to `< 1e-12`.
 
 **Pre-registration.** Every result is exploratory unless the verb, model, recipe, prompts, thresholds, controls and
-seed were fixed before the run. `assay prereg` (`assay.core.prereg`) freezes those fields in a SHA-256-sealed JSON
-artifact and verifies saved results against it; see Section 8.
+seed were fixed before the run. `assay prereg` (`assay.core.prereg`) freezes those fields in a JSON artifact with a
+canonical SHA-256 integrity digest and verifies saved results against it; see Section 8.
 
 ## 1. Audit (`assay audit`, `audit_recipe`)
 
@@ -264,8 +264,9 @@ time from final hidden states.
   corrupts held-out generalization. `fit_orthogonal_procrustes` solves the minimum-norm Procrustes problem exactly via
   the joint row-subspace factorization `Q = I_d + V (Q_m - I_m) V^T` (`V in R^{d x m}` orthonormal basis of
   `span(rows(X), rows(Y))`, `m <= min(2N, d)`), setting `Q_m = U_1 V_1^T + U_2 polar(U_2^T V_2) V_2^T` and `I` on
-  `V_perp`. This uniquely minimizes `||Q - I_d||_F` among all Procrustes optima in `O(d m^2 + m^3)` time without
-  materializing a `d x d` matrix. `evaluate_procrustes` fits both uncentered and train-centered maps strictly on
+  `V_perp`. This minimizes `||Q - I_d||_F` among all Procrustes optima (uniquely whenever `U_2^T V_2` is nonsingular,
+  which holds in general position) in `O(d m^2 + m^3)` time without materializing a `d x d` matrix. `evaluate_procrustes`
+  fits both uncentered and train-centered maps strictly on
   disjoint calibration tokens and scores held-out `R_rot = 1 - E_proc / E_raw` (returning `None` whenever
   `E_raw <= 1e-12`) plus `heldout_mean_shift_r2`. Its exchangeable **drift-permutation null** permutes the training
   drift vectors `Delta_tr = Y_tr - X_tr` across Base rows `X_tr` (preserving Base activations, drift norms, and mean
@@ -304,20 +305,23 @@ after an exception; `full_weights_sha256` (name, dtype, shape and raw bytes of e
 must match before and after, or the CLI exits 1. Components are scored one at a time and the network is nonlinear, so
 recoveries are not additive.
 
-## 8. Cryptographic pre-registration (`assay prereg`; `assay.core.prereg`)
+## 8. Pre-registration integrity & provenance (`assay prereg`; `assay.core.prereg`)
 
 `PreregSpec` freezes `verb`, `model`, optional `model_revision`, `recipe` (canonicalized with `recipe_sha256`),
 `prompts`, `thresholds`, minimum `n_controls`, `seed`, `notes` and `created_utc` into a canonical sorted-key RFC 8259
-JSON payload sealed by `spec_sha256 = SHA-256(canonical_json)`. Loading a saved pre-registration recomputes the digest
-and raises an integrity failure if any field was edited post-hoc.
+JSON payload with integrity digest `spec_sha256 = SHA-256(canonical_json)`. Loading a saved pre-registration requires
+a valid lowercase 64-hex `spec_sha256` matching the canonical payload and rejects unknown top-level keys or mismatched
+derived fields.
 
 `verify_result_against_prereg` checks verb identity, model name, canonical recipe and recipe SHA-256, control budget
-(`actual >= frozen`), exact seed, prompt count and text equality, and every overlapping threshold recorded in the
-result. `provenance_receipt` binds raw file SHA-256 hashes of both files plus the canonical result JSON hash into a
-deterministic `receipt_sha256` (CLI exits `0` on compliance, `1` on deviation or tamper).
+(`actual >= frozen` for null-calibrated verbs), exact seed (when stochastic), prompt count and text equality, and every
+frozen threshold (missing threshold keys are reported as deviations). `provenance_receipt` binds raw file SHA-256
+hashes of both files plus the canonical result JSON hash into a deterministic `receipt_sha256` (CLI exits `0` on
+compliance, `1` on deviation or integrity failure).
 
-*Caveat:* SHA-256 sealing proves integrity between a specification file and a result file; proving that the spec
-predated data inspection still requires committing or timestamping `spec_sha256` externally before running experiments.
+*Caveat:* SHA-256 is unkeyed, so anyone with write access to the file can recompute `spec_sha256`. Tamper-evidence and
+proof that the specification predated data inspection require committing or timestamping `spec_sha256` externally
+before running experiments.
 
 ## 9. Neuron discovery scanner (`assay scan`; `assay.analysis.scan`)
 

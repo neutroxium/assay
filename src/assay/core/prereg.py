@@ -412,7 +412,7 @@ class PreregSpec:
 
     @classmethod
     def load(cls, path: str | Path) -> PreregSpec:
-        """Load and tamper-verify a saved pre-registration JSON file."""
+        """Load and integrity-verify a saved pre-registration JSON file."""
         p = Path(path)
         if not p.is_file():
             raise FileNotFoundError(f"pre-registration file not found: {p}")

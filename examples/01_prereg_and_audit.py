@@ -1,4 +1,4 @@
-"""Offline end-to-end workflow: cryptographic pre-registration, 4-axis recipe audit, and provenance receipt.
+"""Offline end-to-end workflow: pre-registration integrity digest, 4-axis recipe audit, and provenance receipt.
 
     python examples/01_prereg_and_audit.py
     python examples/01_prereg_and_audit.py --out-dir ./out_prereg

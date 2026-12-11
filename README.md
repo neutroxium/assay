@@ -12,7 +12,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square)
 ![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2d6a4f?style=flat-square)
 ![Version v0.5.0](https://img.shields.io/badge/version-v0.5.0-1f4e79?style=flat-square)
-![Offline Tests](https://img.shields.io/badge/offline%20tests-842%20passing-2d6a4f?style=flat-square)
+![Offline Tests](https://img.shields.io/badge/offline%20tests-845%20passing-2d6a4f?style=flat-square)
 ![CPU-First · Zero Telemetry](https://img.shields.io/badge/runtime-CPU--first%20%C2%B7%20zero%20telemetry-334155?style=flat-square)
 
 <br>
@@ -39,7 +39,7 @@ Assay turns claims about individual MLP neurons, residual directions, and fine-t
 
 - **Matched null calibration** — every causal test ranks against exchangeable controls using `p = (1 + #{c >= T - 1e-12}) / (n + 1)` with Holm-Bonferroni / Benjamini-Hochberg adjustments and prompt-level 95% percentile bootstrap CIs.
 - **Exact weight & batch parity** — single-layer edits, multi-layer recipes, and directional erasures compile into `down_proj` weights, match hooked logits within dtype tolerance, and verify bit-for-bit SHA-256 restoration. The chunked engine matches naive hooks to `< 1e-11` in float64.
-- **Cryptographic pre-registration** — `assay prereg` freezes verb, model, canonical recipe SHA-256, prompts, seed, control budget, and thresholds into a tamper-evident JSON lockbox and issues SHA-256 provenance receipts.
+- **Pre-registration digests** — `assay prereg` freezes verb, model, canonical recipe SHA-256, prompts, seed, control budget, and thresholds into a canonical SHA-256 integrity JSON (tamper-evident when `spec_sha256` is committed externally) and issues deterministic provenance receipts.
 - **Strict leakage hygiene** — disjoint calibration/evaluation passage slots, separate train/eval forwards with SHA-256 split digests in `scan`, `erasure`, and `procrustes`, and exact pre-edit causality-barrier checks in `trajectory`.
 - **Safe by default** — `trust_remote_code=False`, safetensors-only weights, header preflight before loading, pure-safetensors LoRA merging, loopback-only stdlib workbench with strict CSP, and zero telemetry.
 
@@ -122,7 +122,7 @@ import assay
 # 1. Load a checkpoint (or use assay.tiny_model("qwen3") offline)
 h = assay.load_model("Qwen/Qwen3-0.6B", dtype="auto")
 
-# 2. Freeze a cryptographic pre-registration spec before running
+# 2. Freeze a pre-registration spec before running
 spec = assay.PreregSpec(verb="audit", model=h.name, recipe="L16 N570 +1.3", prompts=("Who are you?",), n_controls=19, seed=0)
 spec.save("prereg.json")
 
@@ -134,7 +134,7 @@ print(check.passed, res.prompt_kl_ci_95, res.holm_p_values)
 # 4. Discover contrastive neurons -> emit canonical RecipeSpec -> verify multi-layer weight parity
 scan = assay.scan_contrastive_neurons(h, layers=[14, 16], preset="factual_vs_math", k=10, n_perm=49, seed=0)
 recipe = scan.to_recipe(k=3, dose=1.0)
-eq = assay.recipe_equality_check(h, recipe)
+eq = assay.recipe_equality_check(h, recipe, ["The quick brown fox jumps over the lazy dog."])
 assert eq.equal and eq.restored
 
 # 5. Diff Base -> Target with per-layer profile, synergy, and orthogonal Procrustes geometry
@@ -169,7 +169,7 @@ Assay operates directly on a model's native MLP neurons, residual streams, and p
 - [circuit-tracer](https://github.com/safety-research/circuit-tracer) — attribution graphs over learned cross-layer transcoders;
 - [Neuronpedia](https://www.neuronpedia.org) — hosted feature dashboards and explanations at scale.
 
-Assay focuses narrowly on falsification-first hypothesis testing: matched null calibration, calibrated residual-norm dose units, float64-verified chunked batching, reversible weight compilation, and tamper-evident pre-registration.
+Assay focuses narrowly on falsification-first hypothesis testing: matched null calibration, calibrated residual-norm dose units, float64-verified chunked batching, reversible weight compilation, and SHA-256 pre-registration digests.
 
 ---
 
@@ -196,7 +196,7 @@ Assay focuses narrowly on falsification-first hypothesis testing: matched null c
 | `assay scan --mode weight\|contrastive\|outliers` | Neuron discovery scanner (zero-forward weights, train/eval contrastive + Holm, or activation outliers; `--emit-recipe`) |
 | `assay erase --layer 10 --preset factual_vs_math` | Train/eval concept direction extraction, orthogonal-null erasure test, and `--compile-check` |
 | `assay trajectory [--recipe "..."] [--token-grid]` | Chunked layerwise logit-lens trajectory (clean, steered causality barrier, or per-token grid) |
-| `assay prereg create \| check` | Freeze a SHA-256-sealed pre-registration JSON and verify saved results with provenance receipts |
+| `assay prereg create \| check` | Freeze a pre-registration JSON with a canonical SHA-256 integrity digest and verify saved results with provenance receipts |
 | `assay report RUN.json --format md\|html` | Render any saved `assay --json` output into Markdown or standalone zero-script HTML5 |
 | `assay compare A.json B.json` | Side-by-side reproducibility check and metric/verdict/setting diff between two runs |
 | `assay info` / `assay doctor` / `assay cache` / `assay serve` | Model & family inspection, offline environment diagnostics, bounded cache management, and local workbench |
@@ -278,7 +278,7 @@ Every script under `examples/` runs completely offline on `tiny_model` in second
 
 ## Caveats
 
-- **Pre-registration integrity vs. timestamping.** `assay prereg` cryptographically proves that a specification matches a saved result file without tampering, but proving that the specification was written *before* inspecting data still requires committing or timestamping `spec_sha256` externally before running.
+- **Pre-registration integrity vs. timestamping.** `assay prereg` computes an unkeyed canonical SHA-256 integrity digest (`spec_sha256`) and rejects missing, malformed, or edited fields on load. Because anyone with write access to the file can recompute an unkeyed SHA-256, it is tamper-evident only once `spec_sha256` is committed or timestamped externally before running.
 - **Small nulls have coarse p-value floors.** With 19 controls, the smallest attainable p-value is `1 / 20 = 0.05` ("beat every control"), which cannot survive Holm-Bonferroni correction across multiple tests. Raise `--n-controls`, `--n-mixtures`, or `--n-perm` for reportable claims.
 - **Post-MLP norms.** Gemma2, Gemma3, OLMo2, and OLMo3 normalize the MLP output before adding it to the residual stream; doses there are exact at the MLP output and approximate in the residual stream.
 - **Built-in text sets are small.** The 120 built-in passages are disjoint by slot (60 calibration, 60 evaluation), but they are not a corpus. Pass domain-appropriate `--text` / `--prompt` inputs for substantive claims.
