@@ -3,7 +3,7 @@
     from assay.core.testing import tiny_model
     h = tiny_model("qwen3")          # ModelHandle, 2 layers, d_model=64, d_mlp=128, no network
 
-Families: qwen3, qwen3_5, llama, mistral, gemma2, gemma3, gpt2, gpt_neox (alias pythia), olmo.
+Families: qwen2, qwen3, qwen3_5, llama, mistral, gemma, gemma2, gemma3, gpt2, gpt_neox (alias pythia), olmo.
 Known HF quirk: gemma2 (eager attention) in float64 with LEFT padding yields NaN rows;
 use right padding (the default) or float32 there.
 
@@ -15,17 +15,27 @@ used by ModelHandle / Corpus / ActivationStore (``__call__``, ``encode``, ``deco
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
+from types import SimpleNamespace
 from typing import Any
 
 import torch
+from torch import nn
 
-from .model import ModelHandle, resolve_dtype
+from .model import ModelHandle, resolve_dtype, wrap_model
 from .registry import FAMILY_ALIASES, get_adapter
 
-__all__ = ["ByteTokenizer", "tiny_config", "tiny_model", "tiny_transplant_pair", "TINY_FAMILIES"]
+__all__ = [
+    "ByteTokenizer",
+    "tiny_config",
+    "tiny_model",
+    "tiny_looped_model",
+    "tiny_transplant_pair",
+    "TINY_FAMILIES",
+]
 
-TINY_FAMILIES = ("qwen3", "qwen3_5", "llama", "mistral", "gemma2", "gemma3", "gpt2", "gpt_neox", "olmo")
+TINY_FAMILIES = ("qwen2", "qwen3", "qwen3_5", "llama", "mistral", "gemma", "gemma2", "gemma3", "gpt2", "gpt_neox", "olmo")
 
 
 class ByteTokenizer:
@@ -192,7 +202,9 @@ def tiny_config(
         max_position_embeddings=512,
         **common,
     )
-    if fam == "qwen3":
+    if fam == "qwen2":
+        cfg = tf.Qwen2Config(tie_word_embeddings=True if tie is None else tie, **llama_like)
+    elif fam == "qwen3":
         cfg = tf.Qwen3Config(head_dim=hd, tie_word_embeddings=True if tie is None else tie, **llama_like)
     elif fam == "qwen3_5":
         types = ["linear_attention" if (i + 1) % 2 else "full_attention" for i in range(n_layers)]
@@ -213,6 +225,13 @@ def tiny_config(
         cfg = tf.MistralConfig(head_dim=hd, tie_word_embeddings=False if tie is None else tie, **llama_like)
     elif fam == "olmo":
         cfg = tf.Olmo2Config(tie_word_embeddings=False if tie is None else tie, **llama_like)
+    elif fam == "gemma":
+        cfg = tf.GemmaConfig(
+            head_dim=hd,
+            hidden_activation="gelu_pytorch_tanh",
+            tie_word_embeddings=True if tie is None else tie,
+            **llama_like,
+        )
     elif fam == "gemma2":
         cfg = tf.Gemma2Config(
             head_dim=hd,
@@ -355,3 +374,124 @@ def tiny_transplant_pair(
             proj.weight += (torch.randn(proj.weight.shape, generator=g) * attn_std).to(proj.weight)
     target.meta["transplant_edits"] = {"neurons": edited, "attn_layer": layers[0]}
     return base, target
+
+
+def tiny_looped_model(
+    seed: int = 0,
+    *,
+    total_ut_steps: int = 3,
+    n_layers: int = 2,
+    d_model: int = 32,
+    d_mlp: int = 64,
+    vocab_size: int = ByteTokenizer.vocab_size,
+    dtype: str | torch.dtype = "float32",
+) -> ModelHandle:
+    """Minimal deterministic Ouro-style looped causal LM (``n_layers`` physical layers x ``total_ut_steps`` passes)."""
+    if isinstance(total_ut_steps, bool) or not isinstance(total_ut_steps, int) or total_ut_steps < 1:
+        raise ValueError(f"total_ut_steps must be an integer >= 1, got {total_ut_steps!r}")
+    if isinstance(n_layers, bool) or not isinstance(n_layers, int) or n_layers < 1:
+        raise ValueError(f"n_layers must be an integer >= 1, got {n_layers!r}")
+    dt = resolve_dtype(dtype)
+    g = torch.Generator().manual_seed(seed)
+
+    def _lin(i: int, o: int, scale: float = 0.25) -> nn.Linear:
+        m = nn.Linear(i, o, bias=False, dtype=torch.float64)
+        with torch.no_grad():
+            m.weight.copy_(torch.randn(o, i, generator=g, dtype=torch.float64) * scale)
+        return m
+
+    class _RMS(nn.Module):
+        def __init__(self, d: int):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(d, dtype=torch.float64))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.weight * x * torch.rsqrt((x * x).mean(-1, keepdim=True) + 1e-6)
+
+    class _Attn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.q_proj, self.k_proj, self.v_proj, self.o_proj = (_lin(d_model, d_model) for _ in range(4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+            t = x.shape[1]
+            sc = (q @ k.transpose(-2, -1)) / math.sqrt(d_model)
+            mask = torch.triu(torch.ones(t, t, dtype=torch.bool, device=x.device), diagonal=1)
+            sc = sc.masked_fill(mask, float("-inf"))
+            return self.o_proj(torch.softmax(sc, -1) @ v)
+
+    class _MLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj, self.up_proj, self.down_proj = (
+                _lin(d_model, d_mlp),
+                _lin(d_model, d_mlp),
+                _lin(d_mlp, d_model),
+            )
+            self.act_fn = nn.SiLU()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    class _Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn, self.mlp = _Attn(), _MLP()
+            self.input_layernorm, self.input_layernorm_2 = _RMS(d_model), _RMS(d_model)
+            self.post_attention_layernorm, self.post_attention_layernorm_2 = _RMS(d_model), _RMS(d_model)
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            x = x + self.input_layernorm_2(self.self_attn(self.input_layernorm(x)))
+            x = x + self.post_attention_layernorm_2(self.mlp(self.post_attention_layernorm(x)))
+            return x
+
+    class _OuroInner(nn.Module):
+        def __init__(self, cfg: SimpleNamespace):
+            super().__init__()
+            self.config = cfg
+            self.embed_tokens = nn.Embedding(vocab_size, d_model, dtype=torch.float64)
+            with torch.no_grad():
+                self.embed_tokens.weight.copy_(torch.randn(vocab_size, d_model, generator=g, dtype=torch.float64) * 0.3)
+            self.layers = nn.ModuleList([_Layer() for _ in range(n_layers)])
+            self.norm = _RMS(d_model)
+            self.early_exit_gate = _lin(d_model, 1)
+
+        def forward(self, input_ids: torch.Tensor):
+            h = self.embed_tokens(input_ids)
+            hs_list, gates = [], []
+            for _ in range(self.config.total_ut_steps):
+                for layer in self.layers:
+                    h = layer(h)
+                h = self.norm(h)
+                hs_list.append(h)
+                gates.append(self.early_exit_gate(h))
+            return h, hs_list, gates
+
+    class OuroForCausalLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(
+                model_type="ouro",
+                total_ut_steps=total_ut_steps,
+                vocab_size=vocab_size,
+                hidden_size=d_model,
+                max_position_embeddings=512,
+            )
+            self.model = _OuroInner(self.config)
+            self.lm_head = _lin(d_model, vocab_size)
+
+        def forward(self, input_ids: torch.Tensor, attention_mask=None, use_cache=False, exit_at_step=None, **kw):
+            h, hs_list, _ = self.model(input_ids)
+            sel_h = hs_list[exit_at_step] if exit_at_step is not None else h
+            return SimpleNamespace(logits=self.lm_head(sel_h))
+
+    model = OuroForCausalLM().to(dt).eval()
+    return wrap_model(
+        model,
+        ByteTokenizer(),
+        name=f"tiny-ouro-s{seed}",
+        device="cpu",
+        dtype=dt,
+        meta={"tiny": True, "seed": seed, "total_ut_steps": total_ut_steps},
+    )

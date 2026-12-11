@@ -3,7 +3,7 @@ import torch
 
 from assay.core.hooks import NeuronRef, record
 from assay.core.registry import detect_family, get_adapter
-from assay.core.testing import TINY_FAMILIES, ByteTokenizer
+from assay.core.testing import TINY_FAMILIES, ByteTokenizer, tiny_looped_model
 
 TEXTS = ["Hello there, world.", "a", "Neurons all the way down!"]
 
@@ -52,9 +52,25 @@ def test_hook_point_is_down_proj_input(make_tiny, family):
 
 
 def test_tied_embeddings(make_tiny):
-    for fam in ("qwen3", "qwen3_5", "gemma2", "gpt2"):
+    for fam in ("qwen2", "qwen3", "qwen3_5", "gemma", "gemma2", "gpt2"):
         assert make_tiny(fam).adapter.tied, fam
     assert not make_tiny("llama").adapter.tied
+
+
+def test_tiny_looped_model_ouro_fixture():
+    h1 = tiny_looped_model(seed=0, total_ut_steps=3, n_layers=2, dtype="float64")
+    h2 = tiny_looped_model(seed=0, total_ut_steps=3, n_layers=2, dtype="float64")
+    assert h1.family == "ouro" and h1.adapter.loop_steps == 3 and h1.adapter.has_post_mlp_norm
+    assert h1.n_layers == 2 and h1.d_model == 32 and h1.d_mlp == 64
+    out1 = h1.forward(["hello world"])
+    out2 = h2.forward(["hello world"])
+    torch.testing.assert_close(out1, out2, atol=0, rtol=0)
+    step0 = h1.model(**h1.model_inputs(["hello world"]), exit_at_step=0).logits
+    assert float((out1 - step0).abs().max()) > 1e-4
+    with pytest.raises(ValueError):
+        tiny_looped_model(total_ut_steps=0)
+    with pytest.raises(ValueError):
+        tiny_looped_model(n_layers=0)
 
 
 @pytest.mark.parametrize("family", ["qwen3", "qwen3_5", "llama", "gpt2"])
