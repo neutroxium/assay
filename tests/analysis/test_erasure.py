@@ -8,7 +8,14 @@ import numpy as np
 import pytest
 import torch
 
-from assay.analysis.erasure import ConceptDirection, extract_concept_direction
+from assay.analysis.erasure import (
+    ConceptDirection,
+    ErasureTestResult,
+    causal_erasure_test,
+    extract_concept_direction,
+    haar_orthogonal_directions,
+)
+from assay.core.hooks import count_hooks
 from assay.core.testing import tiny_model
 
 
@@ -79,3 +86,40 @@ def test_extract_concept_direction_recovers_planted_axis_with_zero_eval_leakage(
         extract_concept_direction(h, pos, neg, layer=99)
     with pytest.raises(ValueError, match="at least 2"):
         extract_concept_direction(h, ["only one"], ["neg1", "neg2"], layer=0)
+
+
+def test_haar_orthogonal_directions_exact_orthogonality_and_causal_erasure_test():
+    h = tiny_model("qwen3", dtype="float64", n_layers=3, d_model=32, d_mlp=64)
+    cd = extract_concept_direction(h, preset="factual_vs_math", layer=1, train_frac=0.5, seed=0)
+    u = cd.unit_tensor()
+    orthos = haar_orthogonal_directions(u, 15, np.random.default_rng(7))
+    assert len(orthos) == 15
+    for w in orthos:
+        assert float(torch.linalg.vector_norm(w)) == pytest.approx(1.0, abs=1e-12)
+        assert abs(float(w @ u)) < 1e-13
+
+    hooks_before = count_hooks(h)
+    res = causal_erasure_test(h, cd, n_controls=5, strength=1.0, seed=1)
+    assert count_hooks(h) == hooks_before
+    assert isinstance(res, ErasureTestResult)
+    assert res.layer == 1 and res.n_controls == 5
+    # At strength=1.0, ResidProjectOut zeroes the projection along u completely
+    assert res.proj_rms_after < 1e-12
+    assert res.projection_drop_fraction == pytest.approx(1.0, abs=1e-11)
+    assert res.target_kl >= 0.0 and res.collateral_kl >= 0.0
+    assert res.target_js >= 0.0 and res.collateral_js >= 0.0
+    assert len(res.control_target_kls) == 5 and len(res.control_collateral_kls) == 5
+    assert 1 <= res.rank_target_kl <= 6 and res.p_target_kl == pytest.approx(res.rank_target_kl / 6)
+    assert 1 <= res.rank_selectivity <= 6 and res.p_selectivity == pytest.approx(res.rank_selectivity / 6)
+    assert res.heldout_auroc_before is not None and res.heldout_auroc_after is not None
+
+    # Strength 0.0 leaves logits completely unchanged
+    r0 = causal_erasure_test(h, cd, n_controls=2, strength=0.0, seed=1)
+    assert r0.target_kl == pytest.approx(0.0, abs=1e-12)
+    assert r0.collateral_kl == pytest.approx(0.0, abs=1e-12)
+    assert r0.projection_drop_fraction == pytest.approx(0.0, abs=1e-12)
+
+    payload = res.to_dict()
+    assert payload["kind"] == "erasure"
+    json.dumps(payload, allow_nan=False)
+

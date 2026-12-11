@@ -17,16 +17,28 @@ from typing import Any
 import numpy as np
 import torch
 
+from assay.core.engine import (
+    UNEMBED_ROW_CHUNK,
+    jensen_shannon_rows,
+    kl_rows,
+    last_token_sel,
+    next_token_sel,
+    unembed_rows,
+)
+from assay.core.hooks import ResidProjectOut, intervene
 from assay.core.model import ModelHandle
-from assay.core.stats import auroc, cohens_d, json_safe
+from assay.core.stats import auroc, cohens_d, empirical_p_upper, json_safe
 
-from .audit import EXPLORATORY, _capture
+from .audit import EXPLORATORY, _capture, _check_finite, heldout_passages
 from .interactions import _vec_at
 from .scan import get_scan_preset
 
 __all__ = [
     "ConceptDirection",
+    "ErasureTestResult",
     "extract_concept_direction",
+    "haar_orthogonal_directions",
+    "causal_erasure_test",
 ]
 
 
@@ -213,3 +225,316 @@ def extract_concept_direction(
         preset=preset_name,
         dtype=str(h.dtype).replace("torch.", ""),
     )
+
+
+# ============================================================================ causal erasure test
+class _StopAtHead(Exception):
+    pass
+
+
+def _as_unit_direction(direction: ConceptDirection | torch.Tensor | np.ndarray | Sequence[float], d_model: int) -> torch.Tensor:
+    if isinstance(direction, ConceptDirection):
+        u = direction.unit_tensor(dtype=torch.float64, device="cpu")
+    else:
+        raw = direction.detach().double().cpu() if torch.is_tensor(direction) else torch.as_tensor(np.asarray(direction, dtype=np.float64))
+        if raw.dim() != 1 or raw.shape[0] != d_model:
+            raise ValueError(f"direction must be 1-D of length d_model={d_model}, got {tuple(raw.shape)}")
+        if not bool(torch.isfinite(raw).all()):
+            raise ValueError("direction must be finite")
+        n = float(torch.linalg.vector_norm(raw))
+        if n <= 1e-12:
+            raise ValueError("direction must have non-zero norm")
+        u = raw / n
+    if u.shape != (d_model,):
+        raise ValueError(f"direction length {u.shape[0]} != d_model={d_model}")
+    return u
+
+
+def haar_orthogonal_directions(
+    u: torch.Tensor,
+    n_controls: int,
+    rng: np.random.Generator,
+) -> list[torch.Tensor]:
+    """Draw ``n_controls`` Haar-uniform unit directions in ``R^d`` orthogonal to unit vector ``u``."""
+    u = u.detach().double().cpu().reshape(-1)
+    d = int(u.shape[0])
+    if d < 2:
+        raise ValueError(f"need d_model >= 2 for orthogonal directions, got {d}")
+    un = float(torch.linalg.vector_norm(u))
+    if un <= 1e-12:
+        raise ValueError("u must have non-zero norm")
+    u = u / un
+    out: list[torch.Tensor] = []
+    for _ in range(n_controls):
+        for _attempt in range(16):
+            z = torch.from_numpy(rng.standard_normal(d))
+            for _ in range(2):  # re-orthogonalize for float64-exact u . w == 0
+                z = z - (z @ u) * u
+            zn = float(torch.linalg.vector_norm(z))
+            if zn > 1e-12:
+                out.append(z / zn)
+                break
+        else:
+            raise FloatingPointError("failed to sample a non-zero direction orthogonal to u")
+    return out
+
+
+def _hidden_at_sel(h: ModelHandle, inputs: dict[str, torch.Tensor], sel: torch.Tensor, ivs: Sequence[Any]) -> torch.Tensor:
+    sel_d = sel.to(inputs["input_ids"].device)
+    got: dict[str, torch.Tensor] = {}
+
+    def head(module, args, output):
+        hs = output[0] if isinstance(output, tuple) else output
+        got["hs"] = hs[sel_d].detach()
+        raise _StopAtHead
+
+    with intervene(h, list(ivs)), torch.no_grad():
+        hd = h.adapter.layer(h.n_layers - 1).register_forward_hook(head)
+        try:
+            try:
+                h.model(**inputs, use_cache=False)
+            except _StopAtHead:
+                pass
+        finally:
+            hd.remove()
+    return got["hs"]
+
+
+def _chunked_kl_js(
+    h: ModelHandle,
+    hs_clean: torch.Tensor,
+    hs_edited: torch.Tensor,
+    *,
+    chunk_rows: int = UNEMBED_ROW_CHUNK,
+) -> tuple[float, float]:
+    n = int(hs_clean.shape[0])
+    if n == 0:
+        raise ValueError("no positions selected to score")
+    kl_parts: list[torch.Tensor] = []
+    js_parts: list[torch.Tensor] = []
+    for r0 in range(0, n, chunk_rows):
+        r1 = min(r0 + chunk_rows, n)
+        lp0 = torch.log_softmax(unembed_rows(h, hs_clean[r0:r1]), dim=-1)
+        lp1 = torch.log_softmax(unembed_rows(h, hs_edited[r0:r1]), dim=-1)
+        kl_parts.append(kl_rows(lp0, lp1))
+        js_parts.append(jensen_shannon_rows(lp0, lp1))
+    kl_v = float(torch.cat(kl_parts).mean())
+    js_v = float(torch.cat(js_parts).mean())
+    _check_finite(kl_v, js_v)
+    return kl_v, js_v
+
+
+@dataclass(frozen=True)
+class ErasureTestResult:
+    model: str
+    family: str
+    layer: int
+    strength: float
+    position: str
+    n_target_texts: int
+    n_collateral_texts: int
+    n_controls: int
+    seed: int
+    proj_rms_before: float
+    proj_rms_after: float
+    projection_drop_fraction: float
+    heldout_auroc_before: float | None
+    heldout_auroc_after: float | None
+    target_kl: float
+    target_js: float
+    collateral_kl: float
+    collateral_js: float
+    selectivity_ratio: float
+    control_target_kls: list[float]
+    control_collateral_kls: list[float]
+    control_selectivity_ratios: list[float]
+    rank_target_kl: int
+    p_target_kl: float
+    rank_collateral_kl: int
+    p_collateral_kl: float
+    rank_selectivity: int
+    p_selectivity: float
+    warnings: list[str]
+    caveat: str
+    dtype: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        d = json_safe(asdict(self))
+        d["kind"] = "erasure"
+        return d
+
+
+def causal_erasure_test(
+    h: ModelHandle,
+    direction: ConceptDirection | torch.Tensor | np.ndarray | Sequence[float],
+    *,
+    layer: int | None = None,
+    target_texts: Sequence[str] | None = None,
+    collateral_texts: Sequence[str] | None = None,
+    n_controls: int = 19,
+    strength: float = 1.0,
+    seed: int = 0,
+    position: str | None = None,
+    chunk_rows: int = UNEMBED_ROW_CHUNK,
+) -> ErasureTestResult:
+    """Measure causal erasure via :class:`~assay.core.hooks.ResidProjectOut` against Haar-random orthogonal nulls.
+
+    Applies ``ResidProjectOut(layer, u, strength=strength)`` and compares:
+      * residual projection RMS drop along ``u`` on ``target_texts`` (plus held-out AUROC before/after when given a
+        :class:`ConceptDirection`);
+      * ``target_kl = KL(P_clean || P_erased)`` at the last token of ``target_texts``;
+      * ``collateral_kl = KL(P_clean || P_erased)`` over next-token predictions of disjoint ``collateral_texts``;
+      * ``selectivity_ratio = target_kl / max(collateral_kl, 1e-8)``;
+    ranking against ``n_controls`` Haar-random unit directions orthogonal to ``u`` at the same ``layer`` using
+    :func:`assay.core.stats.empirical_p_upper`.
+    """
+    if isinstance(direction, ConceptDirection):
+        resolved_layer = direction.layer if layer is None else int(layer)
+        resolved_pos = direction.position if position is None else position
+        pos_eval = list(direction.pos_eval)
+        neg_eval = list(direction.neg_eval)
+    else:
+        if layer is None:
+            raise ValueError("layer is required when direction is a raw vector rather than ConceptDirection")
+        resolved_layer = int(layer)
+        resolved_pos = "last" if position is None else position
+        pos_eval = []
+        neg_eval = []
+
+    if not 0 <= resolved_layer < h.n_layers:
+        raise IndexError(f"layer {resolved_layer} out of range [0, {h.n_layers})")
+    if resolved_pos not in ("last", "mean"):
+        raise ValueError(f"position must be 'last' or 'mean', got {resolved_pos!r}")
+    if isinstance(n_controls, bool) or not isinstance(n_controls, int) or n_controls < 1:
+        raise ValueError(f"n_controls must be an integer >= 1, got {n_controls!r}")
+    if isinstance(strength, bool) or not (isinstance(strength, (int, float)) and math.isfinite(strength)):
+        raise ValueError(f"strength must be a finite number, got {strength!r}")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+
+    u = _as_unit_direction(direction, h.d_model)
+
+    if target_texts is None:
+        if pos_eval or neg_eval:
+            tgt = pos_eval + neg_eval
+        else:
+            raise ValueError("give target_texts when direction is not a ConceptDirection with eval splits")
+    else:
+        tgt = [t for t in target_texts if isinstance(t, str) and t.strip()]
+    if not tgt:
+        raise ValueError("target_texts must contain at least one non-empty string")
+
+    col = (
+        heldout_passages(0, max_chars=100)[:6]
+        if collateral_texts is None
+        else [t for t in collateral_texts if isinstance(t, str) and t.strip()]
+    )
+    if not col:
+        raise ValueError("collateral_texts must contain at least one non-empty string")
+
+    # 1. Measure projection drop along u on target_texts (and heldout AUROC before/after when eval split known)
+    tgt_batch = h.model_inputs(tgt)
+    cap_clean = _capture(h, tgt_batch, resid=[resolved_layer], clean=True)
+    r_clean = _vec_at(cap_clean["resid"][resolved_layer], cap_clean["mask"], resolved_pos)
+    iv_target = ResidProjectOut(resolved_layer, u, strength=float(strength))
+    with intervene(h, [iv_target]):
+        cap_erased = _capture(h, tgt_batch, resid=[resolved_layer], clean=False)
+    r_erased = _vec_at(cap_erased["resid"][resolved_layer], cap_erased["mask"], resolved_pos)
+
+    proj_before = (r_clean @ u).numpy()
+    proj_after = (r_erased @ u).numpy()
+    rms_before = float(np.sqrt(np.mean(proj_before ** 2)))
+    rms_after = float(np.sqrt(np.mean(proj_after ** 2)))
+    drop_frac = 1.0 - rms_after / max(rms_before, 1e-12)
+
+    auc_before = auc_after = None
+    if target_texts is None and pos_eval and neg_eval:
+        n_pe = len(pos_eval)
+        auc_before = float(auroc(proj_before[:n_pe], proj_before[n_pe:]))
+        auc_after = float(auroc(proj_after[:n_pe], proj_after[n_pe:]))
+
+    # 2. Target & collateral KL / JS for u and for n_controls Haar-random orthogonal directions
+    tgt_sel = last_token_sel(tgt_batch["attention_mask"])
+    col_batch = h.model_inputs(col)
+    col_sel = next_token_sel(col_batch["attention_mask"])
+    if not bool(col_sel.any()):
+        raise ValueError("collateral_texts have no next-token predictions (texts too short)")
+
+    hs_tgt_clean = _hidden_at_sel(h, tgt_batch, tgt_sel, [])
+    hs_col_clean = _hidden_at_sel(h, col_batch, col_sel, [])
+
+    hs_tgt_u = _hidden_at_sel(h, tgt_batch, tgt_sel, [iv_target])
+    hs_col_u = _hidden_at_sel(h, col_batch, col_sel, [iv_target])
+    tgt_kl, tgt_js = _chunked_kl_js(h, hs_tgt_clean, hs_tgt_u, chunk_rows=chunk_rows)
+    col_kl, col_js = _chunked_kl_js(h, hs_col_clean, hs_col_u, chunk_rows=chunk_rows)
+    sel_ratio = tgt_kl / max(col_kl, 1e-8)
+
+    rng = np.random.default_rng(np.random.SeedSequence(seed).spawn(1)[0])
+    orthos = haar_orthogonal_directions(u, n_controls, rng)
+    ctrl_tkl: list[float] = []
+    ctrl_ckl: list[float] = []
+    ctrl_sel: list[float] = []
+    for w in orthos:
+        iv_w = ResidProjectOut(resolved_layer, w, strength=float(strength))
+        hs_tw = _hidden_at_sel(h, tgt_batch, tgt_sel, [iv_w])
+        hs_cw = _hidden_at_sel(h, col_batch, col_sel, [iv_w])
+        tk, _ = _chunked_kl_js(h, hs_tgt_clean, hs_tw, chunk_rows=chunk_rows)
+        ck, _ = _chunked_kl_js(h, hs_col_clean, hs_cw, chunk_rows=chunk_rows)
+        ctrl_tkl.append(tk)
+        ctrl_ckl.append(ck)
+        ctrl_sel.append(tk / max(ck, 1e-8))
+
+    r_tkl, p_tkl = empirical_p_upper(tgt_kl, ctrl_tkl)
+    r_ckl, p_ckl = empirical_p_upper(col_kl, ctrl_ckl)
+    r_sel, p_sel = empirical_p_upper(sel_ratio, ctrl_sel)
+
+    warnings: list[str] = []
+    if h.truncated:
+        warnings.append("Truncated model (max_layer): logits do not represent full-network predictions.")
+    if 1.0 / (1 + n_controls) > 0.05:
+        warnings.append(
+            f"n_controls={n_controls} gives smallest attainable p={1.0 / (1 + n_controls):.3g} > 0.05 "
+            "(use n_controls >= 19)."
+        )
+
+    caveat = (
+        f"Causal erasure at layer {resolved_layer} (strength={strength:g}) on {len(tgt)} target text(s) and "
+        f"{len(col)} disjoint collateral passage(s), ranked against {n_controls} Haar-random unit directions "
+        f"orthogonal to u (smallest attainable p={1.0 / (1 + n_controls):.3g}). Projecting out one linear direction "
+        "removes its linear projection at that layer; later attention/MLP layers can partially re-create correlated "
+        "features. " + EXPLORATORY
+    )
+    return ErasureTestResult(
+        model=h.name,
+        family=h.family,
+        layer=resolved_layer,
+        strength=float(strength),
+        position=resolved_pos,
+        n_target_texts=len(tgt),
+        n_collateral_texts=len(col),
+        n_controls=n_controls,
+        seed=int(seed),
+        proj_rms_before=rms_before,
+        proj_rms_after=rms_after,
+        projection_drop_fraction=float(drop_frac),
+        heldout_auroc_before=auc_before,
+        heldout_auroc_after=auc_after,
+        target_kl=tgt_kl,
+        target_js=tgt_js,
+        collateral_kl=col_kl,
+        collateral_js=col_js,
+        selectivity_ratio=float(sel_ratio),
+        control_target_kls=ctrl_tkl,
+        control_collateral_kls=ctrl_ckl,
+        control_selectivity_ratios=ctrl_sel,
+        rank_target_kl=int(r_tkl),
+        p_target_kl=float(p_tkl),
+        rank_collateral_kl=int(r_ckl),
+        p_collateral_kl=float(p_ckl),
+        rank_selectivity=int(r_sel),
+        p_selectivity=float(p_sel),
+        warnings=warnings,
+        caveat=caveat,
+        dtype=str(h.dtype).replace("torch.", ""),
+    )
+
