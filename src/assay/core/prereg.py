@@ -1,9 +1,10 @@
-"""Cryptographic pre-registration lockbox for falsification-first assay runs.
+"""Pre-registration integrity specifications for falsification-first assay runs.
 
 Every assay experiment is exploratory unless its verb, target model, recipe, prompts, control budget, seed and
-decision thresholds were frozen beforehand. :class:`PreregSpec` writes those fields to an immutable JSON artifact
-sealed with a canonical SHA-256 digest (:meth:`PreregSpec.spec_sha256`). Any post-hoc edit to a saved pre-registration
-file invalidates the stored digest on load.
+decision thresholds were frozen beforehand. :class:`PreregSpec` writes those fields to a JSON artifact sealed with a
+canonical SHA-256 integrity digest (:meth:`PreregSpec.spec_sha256`). Loading a saved file verifies the stored digest
+and rejects missing, malformed or edited fields; because SHA-256 is unkeyed, tamper-evidence holds when
+``spec_sha256`` is recorded externally (for example in a git commit, log or registry) before the run.
 
 Zero dependency on :mod:`assay.analysis`: this module lives in :mod:`assay.core` and keeps the one-way dependency
 boundary intact.
@@ -72,6 +73,23 @@ _VERB_ALIASES: dict[str, str] = {
 }
 
 _ISO_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$", re.ASCII)
+_LOWER_SHA256_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
+_ALLOWED_PREREG_KEYS = frozenset({
+    "schema_version",
+    "verb",
+    "model",
+    "model_revision",
+    "recipe",
+    "prompts",
+    "thresholds",
+    "n_controls",
+    "seed",
+    "notes",
+    "created_utc",
+    "recipe_canonical",
+    "recipe_sha256",
+    "spec_sha256",
+})
 
 # Matches assay.analysis.audit.parse_recipe's compact grammar without importing assay.analysis.
 _MODEL_PREFIX_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+|tiny-[A-Za-z0-9_.-]+)$")
@@ -325,10 +343,17 @@ class PreregSpec:
         return out
 
     @classmethod
-    def from_dict(cls, data: Mapping[str, Any]) -> PreregSpec:
-        """Construct and validate a :class:`PreregSpec` from a JSON object, verifying ``spec_sha256`` if present."""
+    def from_dict(cls, data: Mapping[str, Any], *, require_sha256: bool = True) -> PreregSpec:
+        """Construct and validate a :class:`PreregSpec` from a JSON object.
+
+        Rejects unknown top-level fields, mismatched derived ``recipe_canonical`` / ``recipe_sha256`` fields, and
+        (unless ``require_sha256=False``) missing, non-lowercase, or mismatched ``spec_sha256`` digests.
+        """
         if not isinstance(data, Mapping):
             raise ValueError(f"pre-registration JSON must be an object, got {type(data).__name__}")
+        extra = sorted(set(data.keys()) - _ALLOWED_PREREG_KEYS)
+        if extra:
+            raise ValueError(f"pre-registration integrity failure: unexpected field(s) {extra!r}")
         ver = data.get("schema_version", PREREG_SCHEMA_VERSION)
         if isinstance(ver, bool) or ver != PREREG_SCHEMA_VERSION:
             raise ValueError(f"unsupported pre-registration schema_version: {ver!r}")
@@ -347,10 +372,23 @@ class PreregSpec:
             notes=data.get("notes", ""),
             created_utc=data.get("created_utc", ""),
         )
+        if "recipe_canonical" in data and data["recipe_canonical"] != spec.recipe_canonical:
+            raise ValueError(
+                f"pre-registration integrity failure: stored recipe_canonical {data['recipe_canonical']!r} "
+                f"does not match {spec.recipe_canonical!r}"
+            )
+        if "recipe_sha256" in data and data["recipe_sha256"] != spec.recipe_sha256:
+            raise ValueError(
+                f"pre-registration integrity failure: stored recipe_sha256 {data['recipe_sha256']!r} "
+                f"does not match {spec.recipe_sha256!r}"
+            )
         claimed = data.get("spec_sha256")
-        if claimed is not None:
+        if claimed is None:
+            if require_sha256:
+                raise ValueError("pre-registration integrity failure: missing required spec_sha256")
+        else:
             actual = spec.spec_sha256()
-            if not isinstance(claimed, str) or claimed.lower() != actual:
+            if not isinstance(claimed, str) or not _LOWER_SHA256_RE.match(claimed) or claimed != actual:
                 raise ValueError(
                     f"pre-registration integrity failure: stored spec_sha256 {claimed!r} does not match "
                     f"recomputed {actual!r}"
@@ -754,7 +792,7 @@ def verify_result_against_prereg(
             if not exact_ok:
                 deviations.append("prompt texts differ from pre-registered prompts")
 
-    # 7. Overlapping threshold parameters recorded in result or result['settings']
+    # 7. Frozen threshold parameters must be recorded in result or result['settings'] and match
     if spec.thresholds:
         settings = res.get("settings") if isinstance(res.get("settings"), Mapping) else {}
         thresh_ok = True
@@ -764,6 +802,10 @@ def verify_result_against_prereg(
             elif k in settings:
                 actual_val = settings[k]
             else:
+                thresh_ok = False
+                deviations.append(
+                    f"threshold {k!r} missing from result JSON (pre-registration froze {expected_val!r})"
+                )
                 continue
             if isinstance(expected_val, (int, float)) and not isinstance(expected_val, bool):
                 if (

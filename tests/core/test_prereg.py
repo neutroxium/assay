@@ -101,6 +101,27 @@ def test_prereg_atomic_save_load_and_tamper_detection(tmp_path: Path):
     with pytest.raises(ValueError, match="integrity failure"):
         load_prereg(p)
 
+    # Deleting spec_sha256 after tampering must NOT bypass verification
+    no_hash = dict(raw)
+    no_hash.pop("spec_sha256")
+    p.write_text(json.dumps(no_hash, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="missing required spec_sha256"):
+        load_prereg(p)
+
+    # Uppercased hash, unknown extra keys, and mismatched derived recipe fields are rejected
+    good_raw = spec.to_dict()
+    for mutator in (
+        lambda d: d.__setitem__("spec_sha256", d["spec_sha256"].upper()),
+        lambda d: d.__setitem__("injected", "evil"),
+        lambda d: d.__setitem__("recipe_canonical", "L99N0+1"),
+        lambda d: d.__setitem__("recipe_sha256", "0" * 64),
+    ):
+        bad = dict(good_raw)
+        mutator(bad)
+        p.write_text(json.dumps(bad, indent=2), encoding="utf-8")
+        with pytest.raises(ValueError, match="integrity failure"):
+            load_prereg(p)
+
 
 def test_prereg_strict_validation_rejects_non_finite_and_malformed(tmp_path: Path):
     with pytest.raises(ValueError, match="unknown pre-registration verb"):
@@ -192,6 +213,7 @@ def test_verify_result_against_prereg_passes_and_catches_every_deviation(tmp_pat
         ("prompt_count", lambda d: d["settings"].__setitem__("prompts", ["Who are you?"]), "prompt count mismatch"),
         ("prompt_text", lambda d: d["settings"].__setitem__("prompts", ["Who are you?", "Different prompt."]), "prompt texts differ"),
         ("threshold", lambda d: d["settings"].__setitem__("ood_warn_ratio", 2.5), "threshold 'ood_warn_ratio' mismatch"),
+        ("missing_threshold", lambda d: d["settings"].pop("ood_warn_ratio"), "threshold 'ood_warn_ratio' missing"),
     ]
     for label, mutator, expected_msg in cases:
         tampered = json.loads(json.dumps(res))
