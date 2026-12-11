@@ -1064,6 +1064,76 @@
     ];
   }
 
+  // ------------------------------------------------------------------ erasure
+  function erasureView(d) {
+    const er = isObj(d.erasure) ? d.erasure : d;
+    const dir = isObj(d.direction) ? d.direction : {};
+    const cc = isObj(d.compile_check) ? d.compile_check : null;
+    const aucBefore = er.heldout_auroc_before !== undefined && er.heldout_auroc_before !== null
+      ? er.heldout_auroc_before : d.heldout_auroc;
+    const aucAfter = er.heldout_auroc_after;
+    const rmsBefore = er.proj_rms_before;
+    const rmsAfter = er.proj_rms_after;
+    const ctrlSel = nums(er.control_selectivity_ratios || d.control_selectivity_ratios);
+    const stripGroups = [
+      { label: "target KL", target: num(d.target_kl), controls: nums(d.control_target_kls),
+        note: P_NOTE(d.p_target_kl) },
+      { label: "collateral KL", target: num(d.collateral_kl), controls: nums(d.control_collateral_kls),
+        note: P_NOTE(d.p_collateral_kl) },
+    ];
+    if (ctrlSel.length) {
+      stripGroups.push({ label: "selectivity ratio", target: num(d.selectivity_ratio), controls: ctrlSel,
+        note: P_NOTE(d.p_selectivity) });
+    }
+    const out = [
+      section(null,
+        h("h2", { text: `Directional concept erasure at L${text(d.layer)}` }),
+        h("p", { class: "subtitle", text: `${text(d.model)} · ${text(d.family)} · preset ${text(d.preset || "custom")} `
+          + `· ${text(d.position || "last")} · strength ${fmt(d.strength)} · ${fmt(d.n_controls)} orthogonal controls` }),
+        tiles(
+          tile("Held-out AUROC", aucAfter !== undefined && aucAfter !== null
+            ? `${fmt(aucBefore)} → ${fmt(aucAfter)}` : fmt(aucBefore),
+            dir.heldout_cohens_d !== undefined ? `Cohen's d ${fmt(dir.heldout_cohens_d)}` : null),
+          tile("Projection RMS drop", pct(d.projection_drop_fraction),
+            rmsBefore !== undefined ? `${fmt(rmsBefore)} → ${fmt(rmsAfter)}` : null),
+          tile("Target KL (p)", `${fmt(d.target_kl)} (${fmt(d.p_target_kl)})`, `JS ${fmt(d.target_js)}`),
+          tile("Selectivity (p)", `${fmt(d.selectivity_ratio)} (${fmt(d.p_selectivity)})`,
+            `collateral KL ${fmt(d.collateral_kl)}`)),
+        warnings(d.warnings),
+        h("div", { class: "chart-grid" },
+          rmsBefore !== undefined ? hbars({ compact: true, title: "Projection RMS along concept direction",
+            subtitle: "Residual stream projection before vs after ResidProjectOut.",
+            series: [{ cls: "fill-s1", label: "RMS" }],
+            rows: [{ label: "before erasure", values: [num(rmsBefore)] },
+              { label: "after erasure", values: [num(rmsAfter)],
+                note: `drop ${pct(d.projection_drop_fraction)}` }] }) : null,
+          hbars({ compact: true, title: "Target vs collateral divergence",
+            subtitle: "KL and Jensen-Shannon divergence from clean model.",
+            series: [{ cls: "fill-s1", label: "KL" }, { cls: "fill-s2", label: "JS" }],
+            rows: [{ label: "target texts", values: [num(d.target_kl), num(d.target_js)] },
+              { label: "collateral texts", values: [num(d.collateral_kl), num(d.collateral_js)] }] })),
+        stripPlot({ title: "Target direction vs Haar-random orthogonal nulls",
+          subtitle: `${fmt(d.n_controls)} random unit directions orthogonal to u (min p ${fmt(1 / (1 + num(d.n_controls)))}).`,
+          targetLabel: "concept direction", controlLabel: "orthogonal nulls", groups: stripGroups })),
+    ];
+    if (cc) {
+      const shaAfter = text(cc.fingerprint_after);
+      out.push(section("Compiled down_proj erasure check",
+        h("div", { class: "badges" },
+          check(cc.equal === true, "down_proj hook == compiled weights", "hook DIFFERS from compiled weights"),
+          check(cc.restored === true, `weights restored bit for bit · sha256 ${shaAfter.slice(0, 16)}`,
+            "weights NOT restored")),
+        tiles(
+          tile("Max |logit diff|", fmt(cc.mlp_hook_max_abs_diff), `tolerance ${fmt(cc.tolerance)} (${text(cc.dtype)})`),
+          tile("Write leakage before", fmt(cc.write_leakage_before)),
+          tile("Write leakage after", fmt(cc.write_leakage_after))),
+        table(["SHA-256 fingerprint", "value"], [["before", text(cc.fingerprint_before)], ["after", shaAfter]]),
+        caveat(cc.caveat)));
+    }
+    out.push(caveat(d.caveat));
+    return out;
+  }
+
   // ------------------------------------------------------------------ dispatch
   function tree(value, depth = 0, budget = { n: 4000 }) {
     if (budget.n-- <= 0) return h("span", { text: "…" });
@@ -1083,12 +1153,14 @@
     phase_landscape: landscapeView, ablate: ablateView, steer: steerView, verify: verifyView,
     oscilloscope: oscilloscopeView, interactions_coupled: coupledView, interactions_synergy: synergyView,
     decompose: decomposeView, decompose_roles: rolesView, benchmark: benchmarkView, scan: scanView,
+    erasure: erasureView,
   };
 
   function detectKind(d) {
     if (!isObj(d)) return "unknown";
     const has = (...keys) => keys.every((k) => d[k] !== undefined && d[k] !== null);
     if (d.kind === "scan" || has("scan_mode", "layers")) return "scan";
+    if (d.kind === "erasure" || has("projection_drop_fraction", "control_target_kls")) return "erasure";
     if (isObj(d.models) && Object.values(d.models).some((m) => isObj(m) && isObj(m.audit))) return "transplant_study";
     if (has("components", "weight_diff", "integrity")) return "transplant";
     if (has("dose_audit", "random_neuron_controls")) return "audit";
