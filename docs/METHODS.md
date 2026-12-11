@@ -27,13 +27,37 @@ residual stream.
 each category calibrate dose units and natural activation ranges; slots 5-9 are the default held-out evaluation set
 (`assay.core._passages`, `heldout_passages`). No default evaluation passage is a calibration passage.
 
-**KL.** Unless stated otherwise, KL is `KL(P_clean || P_edited)` of the next-token distribution, computed per scored
-position as `sum exp(lp_clean) * (lp_clean - lp_edited)`, clamped at 0, then averaged (`assay.core.engine.kl_rows`).
+**Divergences and token-distribution metrics (`assay.core.engine`).** Unless stated otherwise, KL is
+`KL(P_clean || P_edited)` of the next-token distribution, computed per scored position as
+`sum exp(lp_clean) * (lp_clean - lp_edited)`, clamped at 0, then averaged (`kl_rows`). Additional bounded, NaN-safe
+rowwise metrics share the same `[..., V]` log-probability interface:
 
-**Empirical p-values.** `p = (1 + #{controls with T_c >= T - 1e-12}) / (n_controls + 1)`
-(`assay.core.stats.empirical_p_upper`). A control within `1e-12` below the target counts as a tie, and a tie counts
-against the target, so float rounding can never produce a win. Non-finite statistics are refused. With the default 19
-controls the smallest possible p is 0.05; a p of 0.05 means "beat every control", not "rare at 5%".
+- **Jensen-Shannon divergence (`jensen_shannon_rows`):** symmetric and bounded in `[0, ln 2]` nats, computed in
+  log-space via `log M = logaddexp(lp_p, lp_q) - ln 2` with zero-mass events contributing `0`.
+- **Total variation distance (`tv_distance_rows`):** `0.5 * ||P - Q||_1 in [0, 1]`.
+- **Top-k Jaccard overlap (`topk_overlap_rows`):** `|top_k(P) ∩ top_k(Q)| / |top_k(P) ∪ top_k(Q)| in [0, 1]`.
+- **Rank shift and top-1 flip rate (`rank_shift_rows`, `top1_flip_rows`):** exact argmax rank displacement and binary
+  top-1 flip indicator.
+
+**Empirical p-values, multiple testing, effect sizes, and bootstrap CIs (`assay.core.stats`).**
+
+- **Empirical p-values:** `p = (1 + #{controls with T_c >= T - 1e-12}) / (n_controls + 1)` (`empirical_p_upper`),
+  with symmetric lower-tail `empirical_p_lower` and equal-tailed two-sided
+  `p = min(1, 2 * min(p_upper, p_lower))` (`empirical_p_two_sided`). A control within `TIE_TOL = 1e-12` of the target
+  counts as a tie against the target, so float rounding never creates a win. Non-finite statistics raise
+  `FloatingPointError`. With the default 19 controls the smallest attainable p is 0.05 ("beat every control").
+- **Multiple-testing corrections:** step-down **Holm-Bonferroni** family-wise error rate adjustment
+  `q_(k) = min(1, max_{j <= k} (m - j + 1) * p_(j))` (`holm_bonferroni`) and step-up **Benjamini-Hochberg** FDR
+  q-values `q_(k) = min(1, min_{j >= k} (m / j) * p_(j))` (`benjamini_hochberg`), both order-preserving and
+  tie-invariant. `audit_recipe`, `sweep_dose_phase`, `sweep_pair_landscape`, `audit_transplant` neuron sweeps,
+  `scan_contrastive_neurons`, and `layerwise_procrustes_profile` attach Holm-adjusted p-values alongside raw p-values.
+- **Percentile bootstrap CIs:** `bootstrap_ci` and `bootstrap_diff_ci` compute deterministic `(1 - alpha)` percentile
+  intervals (`n_resamples = 2000`, `alpha = 0.05`, explicit `seed`; constant or length-1 samples return `(v, v)`
+  exactly). Used for prompt-level 95% CIs on `audit_recipe` (`prompt_kl_ci_95`) and `audit_transplant`
+  (`kl_recovery_ci95`, `kl_knockout_ci95`).
+- **Effect sizes & spectral ranks:** unbiased pooled-SD `cohens_d` (with optional exact Hedges small-sample correction
+  `J(df)`), non-parametric `cliffs_delta = P(a > b) - P(a < b) = 2 * auroc - 1`, tie-averaged `spearman_rho`,
+  spectral entropy `effective_rank = exp(-sum p_i log p_i)` (`p_i = s_i^p / sum s^p`), and `stable_rank = ||s||_2^2 / s_max^2`.
 
 **Exact batched engine.** Axes (b) and (c) of the audit and the dose sweep share one engine (`assay.core.engine`):
 
@@ -207,26 +231,57 @@ tokenized once by the Base tokenizer. Every real position of a target prompt is 
 time from final hidden states.
 
 - sufficiency, Base with the subset's Target values: `kl_recovery = 1 − KL(P_T‖P_patch) / max(KL(P_T‖P_B), 1e-12)`,
-  `top1_match_target`, `target_nll_recovery = (NLL_B − NLL_patch) / (NLL_B − NLL_T)` of Target's greedy tokens, and
-  `collateral_kl_base = KL(P_B‖P_patch)` on `base_texts`;
-- necessity, Target with the subset's Base values: `kl_knockout = KL(P_T‖P_knock) / max(KL(P_T‖P_B), 1e-12)`;
+  bounded `js_recovery = 1 − JS(P_T, P_patch) / max(JS(P_T, P_B), 1e-12)`, `top1_match_target`,
+  `target_nll_recovery = (NLL_B − NLL_patch) / (NLL_B − NLL_T)` of Target's greedy tokens,
+  `collateral_kl_base = KL(P_B‖P_patch)` and `collateral_ratio = collateral_kl_base / max(collateral_reference_kl, 1e-12)`
+  on `base_texts`, prompt-level 95% bootstrap CI `kl_recovery_ci95` when `>= 2` target prompts exist, and optional
+  per-domain scores (`prompt_domains`);
+- necessity, Target with the subset's Base values: `kl_knockout = KL(P_T‖P_knock) / max(KL(P_T‖P_B), 1e-12)` and
+  prompt-level 95% bootstrap CI `kl_knockout_ci95`;
 - `efficiency = kl_recovery / max(rel_frob, 1e-12)`.
+
+**Extended transplant analyses.**
+
+- *Per-layer profile (`--layer-profile`, `run_layer_profile=True`)*: transplants every decoder layer `0..n_layers-1`
+  individually (all parameters belonging to that layer) for sufficiency and necessity.
+- *Component synergy (`--synergy`, `run_component_synergy=True`)*: transplants `attn_all ∪ mlp_all` jointly and
+  compares `joint_sufficiency.kl_recovery` against `attn_kl_recovery + mlp_kl_recovery` (`synergy_gap`, `synergy_ratio`).
+- *Multi-stage training chains (`audit_transplant_chain`)*: audits every consecutive transition
+  `stage[i] -> stage[i+1]` plus the cumulative `stage[0] -> stage[-1]` diff, reporting per-stage attribution and the
+  weight-cancellation ratio `||W_final - W_0||_F / sum_i ||W_{i+1} - W_i||_F` (`< 1` indicates later stages partially
+  cancel earlier weight moves).
+- *Orthogonal Procrustes residual geometry (`--procrustes`, `assay.analysis.procrustes`)*: measures whether Base ->
+  Target residual-stream drift at each layer is explained by an orthogonal rotation `Q in O(d)`. Because typical
+  evaluation batches have `N < d`, a naive full `d x d` SVD leaves an arbitrary `(d - r)`-dimensional nullspace that
+  corrupts held-out generalization. `fit_orthogonal_procrustes` solves the minimum-norm Procrustes problem exactly via
+  the joint row-subspace factorization `Q = I_d + V (Q_m - I_m) V^T` (`V in R^{d x m}` orthonormal basis of
+  `span(rows(X), rows(Y))`, `m <= min(2N, d)`), setting `Q_m = U_1 V_1^T + U_2 polar(U_2^T V_2) V_2^T` and `I` on
+  `V_perp`. This uniquely minimizes `||Q - I_d||_F` among all Procrustes optima in `O(d m^2 + m^3)` time without
+  materializing a `d x d` matrix. `evaluate_procrustes` fits both uncentered and train-centered maps strictly on
+  disjoint calibration tokens and scores held-out `R_rot = 1 - E_proc / E_raw` (returning `None` whenever
+  `E_raw <= 1e-12`) plus `heldout_mean_shift_r2`. Its exchangeable **drift-permutation null** permutes the training
+  drift vectors `Delta_tr = Y_tr - X_tr` across Base rows `X_tr` (preserving Base activations, drift norms, and mean
+  drift while breaking `Delta` vs `X` dependence), ranked via `empirical_p_upper` per layer with `holm_bonferroni`
+  adjustment across layers.
 
 A component with no modified element is not run: its scores are the unpatched model's. `sanity` reports the full
 transplant (should be 1) and the full revert (should be 1).
 
 **Controls.**
 
-- *Norm-matched SwiGLU channels* (gated MLPs): with `f_min = min(||ΔW_gate||, ||ΔW_up||, ||ΔW_down||) > 0`, each
-  channel's diff is scaled by `f_min / ||ΔW_c||` and scored both ways, so channel size cannot explain a ranking.
-  Each row reports the *realised* post-cast Frobenius norm on Base and emits a warning if dtype rounding (e.g.
-  small `bfloat16` diffs) moves it by more than 1% from `f_min`.
+- *Norm-matched SwiGLU channels* (gated MLPs, with low-precision `bfloat16`/`float16` rounding control): with
+  `f_min = min(||ΔW_gate||, ||ΔW_up||, ||ΔW_down||) > 0`, each channel's diff is scaled in float64 by `f_min / ||ΔW_c||`,
+  added to Base, and cast back to the model's parameter dtype, so raw channel diff size cannot explain a ranking. Each
+  row reports the *realised* post-cast Frobenius norm `||cast(W_base + s ΔW) - W_base||_F` (`realised_diff_frob`),
+  computes `efficiency` against that realised norm, and emits a warning if dtype rounding (e.g. small `bfloat16`
+  updates quantising toward zero) moves the realised norm by more than 1% from `f_min`.
 - *Depth quartiles*: `range(n_layers)` in at most 4 contiguous blocks; all parameters of a block's layers are moved.
 - *Top-k% neurons*: `k = max(1, round(frac · n_layers · d_mlp))` neurons with the largest `d[L, n]`, `k_L` per layer,
   take Target's gate/up/down vectors. Null 1: `k_L` random neurons per layer (outside the top set when the layer has
   room) carry their own real diffs. Null 2: the *same* top diff vectors are added at `k_L` random indices per layer
   (matched norms up to dtype rounding and sparsity, no alignment). Each null has `n_controls` draws; `p =
-  empirical_p_upper(kl_recovery, draws)`, so the floor is `1/(1 + n_controls)`.
+  empirical_p_upper(kl_recovery, draws)`, so the floor is `1/(1 + n_controls)`, with Holm-Bonferroni adjusted
+  `p_random_subset_holm` and `p_permuted_index_holm` across all evaluated `k_fracs`.
 - *Recruitment*: per-neuron Base peak `|a|` on 24 calibration passages (first token of each excluded) against `d[L, n]`:
   Spearman ρ (numpy, average ranks for ties) over all neurons, per quartile and per layer, and the median within-layer
   Base-peak percentile of the top-1% and top-5% most-moved neurons (low = dormant neurons were recruited).
