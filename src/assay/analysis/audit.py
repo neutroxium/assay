@@ -55,7 +55,7 @@ from assay.core.engine import (
 )
 from assay.core.hooks import Intervention, PositionGate, intervene, suspended
 from assay.core.model import ModelHandle
-from assay.core.stats import empirical_p_upper, json_safe
+from assay.core.stats import bootstrap_ci, empirical_p_upper, holm_bonferroni, json_safe
 from assay.core.store import ActivationStore
 
 __all__ = [
@@ -555,6 +555,11 @@ class RandomNeuronControlSummary:
     p_prompt_kl: float
     rank_abs_delta_loss: int
     p_abs_delta_loss: float
+    prompt_kl_rows: list[float] = field(default_factory=list)
+    prompt_kl_ci_95: tuple[float, float] = (0.0, 0.0)
+    p_eval_kl_holm: float = 1.0
+    p_prompt_kl_holm: float = 1.0
+    p_abs_delta_loss_holm: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -574,6 +579,8 @@ class RotatedMixtureControlSummary:
     p_eval_kl: float
     rank_prompt_kl: int
     p_prompt_kl: float
+    p_eval_kl_holm: float = 1.0
+    p_prompt_kl_holm: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -606,6 +613,8 @@ class RecipeAuditResult:
     verdict_flags: dict[str, Any]
     caveat: str
     settings: dict[str, Any] = field(default_factory=dict)
+    prompt_kl_ci_95: tuple[float, float] = (0.0, 0.0)
+    holm_p_values: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-safe dict (non-finite floats become the strings "inf", "-inf", "nan")."""
@@ -618,6 +627,8 @@ class RecipeAuditResult:
             "position_split": json_safe(self.position_split),
             "warnings": list(self.warnings),
             "verdict_flags": json_safe(self.verdict_flags),
+            "prompt_kl_ci_95": json_safe(self.prompt_kl_ci_95),
+            "holm_p_values": json_safe(self.holm_p_values),
             "settings": json_safe(self.settings),
             "caveat": self.caveat,
         }
@@ -773,7 +784,8 @@ class _EvalSet:
     def measure(self, conditions: Sequence[dict[int, torch.Tensor]]) -> list[tuple[float, float, float]]:
         """(eval KL(P_clean || P_c), prompt last-token KL, delta loss) for every condition ``c``, in order."""
         ev = self.eval_runner.score_kl_loss(conditions, self.nxt)
-        pr = self.prompt_runner.score_kl_loss(conditions)
+        pr = self.prompt_runner.score_kl_rows(conditions)
+        self.last_prompt_kl_rows = [[float(x) for x in rows.tolist()] for _, rows in pr]
         out = []
         for (kl, loss), (pkl, _) in zip(ev, pr):
             dl = loss - self.loss0
@@ -1152,12 +1164,17 @@ def audit_recipe(
     r_e, p_e = empirical_p_upper(kl_r, c_kl)
     r_p, p_p = empirical_p_upper(pkl_r, c_pkl)
     r_l, p_l = empirical_p_upper(abs(dl_r), [abs(x) for x in c_dl])
+    recipe_prompt_rows = ev.last_prompt_kl_rows[0] if getattr(ev, "last_prompt_kl_rows", None) else [pkl_r]
+    prompt_ci = bootstrap_ci(recipe_prompt_rows, stat="mean", n_resamples=1000, alpha=0.05, seed=seed)
+    p_e_h, p_p_h, p_l_h = holm_bonferroni([p_e, p_p, p_l])
     rand = RandomNeuronControlSummary(
         n_controls=n_controls, seed=seed, eval_n_passages=len(eval_texts), eval_n_pred_tokens=ev.n_pred,
         loss_clean=ev.loss0, loss_recipe=ev.loss0 + dl_r, delta_loss_recipe=dl_r, kl_recipe=kl_r,
         prompt_kl_recipe=pkl_r, selectivity_ratio=pkl_r / max(kl_r, 1e-8), control_neurons=control_neurons,
         control_delta_losses=c_dl, control_kls=c_kl, control_prompt_kls=c_pkl, rank_eval_kl=r_e, p_eval_kl=p_e,
         rank_prompt_kl=r_p, p_prompt_kl=p_p, rank_abs_delta_loss=r_l, p_abs_delta_loss=p_l,
+        prompt_kl_rows=recipe_prompt_rows, prompt_kl_ci_95=prompt_ci, p_eval_kl_holm=p_e_h, p_prompt_kl_holm=p_p_h,
+        p_abs_delta_loss_holm=p_l_h,
     )
 
     # ---- axis (c), continued
@@ -1174,12 +1191,22 @@ def audit_recipe(
                         "write dynamically; compare the empirical residual shifts reported alongside.")
     r_me, p_me = empirical_p_upper(kl_r, m_kl)
     r_mp, p_mp = empirical_p_upper(pkl_r, m_pkl)
+    p_me_h, p_mp_h = holm_bonferroni([p_me, p_mp])
     rot = RotatedMixtureControlSummary(
         n_mixtures=n_mixtures, seed=seed, layer_target_write_norms=tau, has_post_mlp_norm=post,
         empirical_resid_shift_norm_recipe=emp_r, empirical_resid_shift_norm_mix_mean=emp_m, kl_recipe=kl_r,
         prompt_kl_recipe=pkl_r, mixture_kls=m_kl, mixture_prompt_kls=m_pkl, mixture_delta_losses=m_dl,
         rank_eval_kl=r_me, p_eval_kl=p_me, rank_prompt_kl=r_mp, p_prompt_kl=p_mp,
+        p_eval_kl_holm=p_me_h, p_prompt_kl_holm=p_mp_h,
     )
+    joint_h = holm_bonferroni([p_e, p_p, p_l, p_me, p_mp])
+    holm_joint = {
+        "random_eval_kl": joint_h[0],
+        "random_prompt_kl": joint_h[1],
+        "random_abs_delta_loss": joint_h[2],
+        "mixture_eval_kl": joint_h[3],
+        "mixture_prompt_kl": joint_h[4],
+    }
 
     # ---- axis (d)
     split = _position_split(h, recipe, prompts_fmt, gen_tokens) if run_position_split else None
@@ -1212,4 +1239,5 @@ def audit_recipe(
                 "chunk_rows": chunk_rows, "forward_passes": ev.n_passes, "prefix_cached_below_layer": min(recipe.layers)}
     return RecipeAuditResult(model=h.name, recipe=recipe, dose_audit=dose, random_neuron_controls=rand,
                              rotated_mixture_controls=rot, position_split=split, warnings=warnings,
-                             verdict_flags=flags, caveat=caveat, settings=settings)
+                             verdict_flags=flags, caveat=caveat, settings=settings,
+                             prompt_kl_ci_95=prompt_ci, holm_p_values=holm_joint)

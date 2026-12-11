@@ -504,3 +504,35 @@ def test_unmerged_duplicate_terms_match_merged_recipe():
     assert a.rotated_mixture_controls.layer_target_write_norms == b.rotated_mixture_controls.layer_target_write_norms
     assert a.rotated_mixture_controls.mixture_kls == b.rotated_mixture_controls.mixture_kls
     assert a.position_split.kl_all_from_clean == b.position_split.kl_all_from_clean
+
+
+def test_audit_bootstrap_ci_and_holm_bonferroni_p_values():
+    from assay.core.stats import bootstrap_ci, holm_bonferroni
+
+    h = tiny_model("qwen3", dtype="float64", n_layers=3)
+    prompts = ["Who are you?", "Tell me a quiet story.", "Explain how a compass works.", "What is 2 + 2?"]
+    r = A.audit_recipe(h, "L1 N5 +1.5", prompts=prompts, n_controls=4, n_mixtures=4, run_position_split=False, seed=5)
+    rn, rm = r.random_neuron_controls, r.rotated_mixture_controls
+    assert len(rn.prompt_kl_rows) == 4
+    assert float(np.mean(rn.prompt_kl_rows)) == pytest.approx(rn.prompt_kl_recipe, abs=1e-12)
+
+    exp_ci = bootstrap_ci(rn.prompt_kl_rows, stat="mean", n_resamples=1000, alpha=0.05, seed=5)
+    assert r.prompt_kl_ci_95 == exp_ci and rn.prompt_kl_ci_95 == exp_ci
+    assert r.prompt_kl_ci_95[0] <= rn.prompt_kl_recipe <= r.prompt_kl_ci_95[1]
+
+    exp_rn_h = holm_bonferroni([rn.p_eval_kl, rn.p_prompt_kl, rn.p_abs_delta_loss])
+    assert [rn.p_eval_kl_holm, rn.p_prompt_kl_holm, rn.p_abs_delta_loss_holm] == pytest.approx(exp_rn_h, abs=1e-12)
+    exp_rm_h = holm_bonferroni([rm.p_eval_kl, rm.p_prompt_kl])
+    assert [rm.p_eval_kl_holm, rm.p_prompt_kl_holm] == pytest.approx(exp_rm_h, abs=1e-12)
+    exp_joint = holm_bonferroni([rn.p_eval_kl, rn.p_prompt_kl, rn.p_abs_delta_loss, rm.p_eval_kl, rm.p_prompt_kl])
+    assert list(r.holm_p_values.values()) == pytest.approx(exp_joint, abs=1e-12)
+
+    # Single-prompt audit gives degenerate zero-width exact CI
+    r1 = A.audit_recipe(h, "L1 N5 +1.5", prompts=["Who are you?"], n_controls=3, n_mixtures=3,
+                        run_position_split=False, seed=5)
+    assert r1.prompt_kl_ci_95 == (r1.random_neuron_controls.prompt_kl_recipe,
+                                  r1.random_neuron_controls.prompt_kl_recipe)
+    d = r.to_dict()
+    assert "prompt_kl_ci_95" in d and "holm_p_values" in d
+    json.dumps(d, allow_nan=False)
+

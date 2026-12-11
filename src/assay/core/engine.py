@@ -546,7 +546,7 @@ class ConditionRunner:
                 "entropy_rows": ent, "top1_ids": top}
 
     def _score(self, conditions: Sequence[dict[int, torch.Tensor]], nxt: torch.Tensor | None, want_ent_top: bool,
-               chunk_rows: int | None) -> Iterator[dict[str, Any]]:
+               chunk_rows: int | None, *, want_kl_rows: bool = False) -> Iterator[dict[str, Any]]:
         chunks = self._chunks(chunk_rows)
         for hs in self.run_hidden(conditions):
             k = hs.shape[0]
@@ -572,6 +572,8 @@ class ConditionRunner:
             for j in range(k):
                 out: dict[str, Any] = {"kl": float(kl[j].mean()),
                                        "loss": None if loss is None else float(loss[j].mean())}
+                if want_kl_rows:
+                    out["kl_rows"] = kl[j].clone()
                 if want_ent_top:
                     out.update(entropy=float(ent[j].mean()), entropy_rows=ent[j].clone(), top1_ids=top[j].clone())
                 yield out
@@ -585,6 +587,11 @@ class ConditionRunner:
         """
         nxt = self._check_nxt(nxt_ids)
         return [(r["kl"], r["loss"]) for r in self._score(conditions, nxt, False, chunk_rows)]
+
+    def score_kl_rows(self, conditions: Sequence[dict[int, torch.Tensor]], *,
+                      chunk_rows: int | None = None) -> list[tuple[float, torch.Tensor]]:
+        """``(mean KL(P_clean || P_c), per-row KL [N_sel])`` for every condition ``c``, in order."""
+        return [(r["kl"], r["kl_rows"]) for r in self._score(conditions, None, False, chunk_rows, want_kl_rows=True)]
 
     def score_prompt_stats(self, conditions: Sequence[dict[int, torch.Tensor]], *, chunk_rows: int | None = None,
                            nxt_ids: torch.Tensor | None = None) -> list[dict[str, Any]]:
