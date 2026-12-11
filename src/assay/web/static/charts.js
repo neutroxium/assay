@@ -398,12 +398,20 @@
     return h("div", { class: "badges" }, one("base"), one("target"));
   }
 
+  function ciNote(ci) {
+    return Array.isArray(ci) && ci.length === 2 && Number.isFinite(num(ci[0])) && Number.isFinite(num(ci[1]))
+      ? `95% CI [${fmt(ci[0])}, ${fmt(ci[1])}]` : "";
+  }
+
   function suffNecRows(components) {
-    return Object.entries(obj(components)).map(([name, c]) => ({
-      label: name,
-      values: [num(obj(c.sufficiency).kl_recovery), num(obj(c.necessity).kl_knockout)],
-      note: `‖ΔW‖ ${fmt(c.diff_frob)} · rel ${fmt(c.rel_frob)}`,
-    }));
+    return Object.entries(obj(components)).map(([name, c]) => {
+      const ci = ciNote(obj(c.sufficiency).kl_recovery_ci95);
+      return {
+        label: name,
+        values: [num(obj(c.sufficiency).kl_recovery), num(obj(c.necessity).kl_knockout)],
+        note: [`‖ΔW‖ ${fmt(c.diff_frob)}`, `rel ${fmt(c.rel_frob)}`, ci].filter(Boolean).join(" · "),
+      };
+    });
   }
 
   function componentCharts(d) {
@@ -462,7 +470,12 @@
           hi: band("permuted_index_kl_recovery", (v) => Math.max(...v)) },
       ],
       readout: (i) => { const t = list[i]; return `top ${pct(t.frac, 0)} (k=${fmt(t.k)}): kl_recovery `
-        + `${fmt(t.kl_recovery)} · p_random ${fmt(t.p_random_subset)} · p_permuted ${fmt(t.p_permuted_index)}`
+        + `${fmt(t.kl_recovery)} · p_random ${fmt(t.p_random_subset)}`
+        + (t.p_random_subset_holm !== undefined && t.p_random_subset_holm !== null
+          ? ` (Holm ${fmt(t.p_random_subset_holm)})` : "")
+        + ` · p_permuted ${fmt(t.p_permuted_index)}`
+        + (t.p_permuted_index_holm !== undefined && t.p_permuted_index_holm !== null
+          ? ` (Holm ${fmt(t.p_permuted_index_holm)})` : "")
         + ` · ${pct(t.frob_fraction_of_mlp)} of MLP ‖ΔW‖`; },
     });
   }
@@ -510,19 +523,110 @@
           + fmt(sanity.full_revert_kl_knockout), "both should be 1")),
       warnings(d.warnings))];
     out.push(section("Where the change lives", componentCharts(d)));
+    const syn = isObj(d.component_synergy) ? d.component_synergy : null;
+    if (syn) {
+      const jsuff = obj(syn.joint_sufficiency);
+      const jnec = isObj(syn.joint_necessity) ? syn.joint_necessity : null;
+      out.push(section("Component synergy (attn_all + mlp_all)",
+        tiles(
+          tile("Joint sufficiency KL recovery", fmt(jsuff.kl_recovery), ciNote(jsuff.kl_recovery_ci95) || null),
+          tile("Additive sum (attn + mlp)", fmt(syn.additive_sum_kl_recovery),
+            `attn ${fmt(syn.attn_kl_recovery)} + mlp ${fmt(syn.mlp_kl_recovery)}`),
+          tile("Synergy gap (joint − sum)", fmt(syn.synergy_gap),
+            jnec ? `joint knockout ${fmt(jnec.kl_knockout)}` : null),
+          tile("Synergy ratio (joint / sum)", fmt(syn.synergy_ratio))),
+        hbars({ title: "Attention, MLP, additive sum, and joint transplant",
+          series: [{ cls: "fill-s1", label: "sufficiency KL recovery" }], refs: [{ v: 1, label: "1" }],
+          rows: [
+            { label: "attn_all alone", values: [num(syn.attn_kl_recovery)] },
+            { label: "mlp_all alone", values: [num(syn.mlp_kl_recovery)] },
+            { label: "additive sum", values: [num(syn.additive_sum_kl_recovery)] },
+            { label: "joint (attn + mlp)", values: [num(jsuff.kl_recovery)],
+              note: ciNote(jsuff.kl_recovery_ci95) },
+          ] })));
+    }
     const quartiles = arr(d.depth_quartiles);
     const layers = arr(wd.layers);
     if (quartiles.length || layers.length) {
       out.push(section("Depth", h("div", { class: "chart-grid" },
         quartiles.length ? hbars({ compact: true, title: "Depth quartiles", series: SUFF_NEC, rows: quartiles.map((q) => {
           const ls = arr(q.layers);
+          const ci = ciNote(obj(q.sufficiency).kl_recovery_ci95);
           return { label: `${text(q.quartile)} (L${text(ls[0])}–${text(ls[ls.length - 1])})`,
             values: [num(obj(q.sufficiency).kl_recovery), num(obj(q.necessity).kl_knockout)],
-            note: `rel ‖ΔW‖ ${fmt(q.rel_frob)}` };
+            note: [`rel ‖ΔW‖ ${fmt(q.rel_frob)}`, ci].filter(Boolean).join(" · ") };
         }) }) : null,
         layers.length ? lineChart({ compact: true, title: "Relative weight change by layer", xs: layers.map((l) => num(l.layer)),
           xLabel: "layer", series: [{ label: "‖ΔW‖ / ‖W‖", cls: "stroke-neutral", dot: "fill-neutral",
             values: layers.map((l) => num(l.rel_frob)) }] }) : null)));
+    }
+    const lp = arr(d.layer_profile);
+    if (lp.length) {
+      const lxs = lp.map((x) => num(x.layer));
+      const hasNec = lp.some((x) => isObj(x.necessity));
+      const lSeries = [{ label: "sufficiency KL recovery", cls: "stroke-s1", dot: "fill-s1",
+        values: lp.map((x) => num(obj(x.sufficiency).kl_recovery)) }];
+      if (hasNec) {
+        lSeries.push({ label: "necessity knockout", cls: "stroke-s2", dot: "fill-s2",
+          values: lp.map((x) => num(obj(x.necessity).kl_knockout)) });
+      }
+      out.push(section("Per-layer transplant profile",
+        switcher([
+          { label: "Layer curves", render: () => h("div", { class: "chart-grid" },
+            lineChart({ compact: true, title: "Per-layer sufficiency & necessity", xs: lxs, xLabel: "layer",
+              series: lSeries,
+              readout: (i) => { const r = lp[i]; const su = obj(r.sufficiency);
+                const ci = ciNote(su.kl_recovery_ci95);
+                return `L${text(r.layer)}: suff ${fmt(su.kl_recovery)}`
+                  + (ci ? ` (${ci})` : "")
+                  + (isObj(r.necessity) ? ` · nec ${fmt(r.necessity.kl_knockout)}` : "")
+                  + ` · rel ‖ΔW‖ ${fmt(r.rel_frob)} · top-1 ${pct(su.top1_match_target)}`; } }),
+            lineChart({ compact: true, title: "Per-layer collateral drift",
+              subtitle: "KL(P_Base ‖ P_patched) on base texts.", xs: lxs, xLabel: "layer",
+              series: [{ label: "collateral KL", cls: "stroke-s3", dot: "fill-s3",
+                values: lp.map((x) => num(obj(x.sufficiency).collateral_kl_base)) }] })) },
+          { label: "Per-layer bars", render: () => hbars({ title: "Per-layer transplant bars", series: SUFF_NEC,
+            rows: lp.map((r) => ({ label: `L${text(r.layer)}`,
+              values: [num(obj(r.sufficiency).kl_recovery), num(obj(r.necessity).kl_knockout)],
+              note: [`rel ${fmt(r.rel_frob)}`, ciNote(obj(r.sufficiency).kl_recovery_ci95)].filter(Boolean).join(" · ") })) }) },
+        ])));
+    }
+    const proc = isObj(d.procrustes) ? d.procrustes : null;
+    if (proc && arr(proc.layers).length) {
+      const pls = arr(proc.layers);
+      const pxs = pls.map((x) => num(x.layer));
+      out.push(section("Procrustes residual geometry",
+        h("p", { class: "subtitle", text: `${fmt(proc.n_train_tokens)} train / ${fmt(proc.n_test_tokens)} test tokens · `
+          + `${fmt(proc.n_permutations)} drift-permutation nulls (Holm-Bonferroni across layers)` }),
+        h("div", { class: "chart-grid" },
+          lineChart({ compact: true, title: "Held-out orthogonal Procrustes R_rot",
+            subtitle: "Minimum-norm polar nullspace completion; 1 = exact orthogonal rotation explains drift.",
+            xs: pxs, xLabel: "layer", hlines: [{ v: 0, label: "0", cls: "ref-line" }],
+            series: [
+              { label: "held-out R_rot (uncentered)", cls: "stroke-s1", dot: "fill-s1",
+                values: pls.map((x) => num(obj(x.eval).heldout_r_rot)) },
+              { label: "held-out R_rot (centered)", cls: "stroke-s2", dot: "fill-s2",
+                values: pls.map((x) => num(obj(x.eval).heldout_centered_r_rot)) },
+              { label: "mean-shift R²", cls: "stroke-s3", dot: "fill-s3",
+                values: pls.map((x) => num(obj(x.eval).heldout_mean_shift_r2)) }],
+            readout: (i) => { const r = pls[i]; const ev = obj(r.eval);
+              return `L${text(r.layer)}: R_rot ${fmt(ev.heldout_r_rot)} (p ${fmt(ev.p_heldout_r_rot)}, Holm `
+                + `${fmt(r.p_heldout_r_rot_holm)}) · centered ${fmt(ev.heldout_centered_r_rot)} `
+                + `(Holm ${fmt(r.p_heldout_centered_r_rot_holm)})`; } }),
+          lineChart({ compact: true, title: "Rotation distance ‖Q − I‖_F by layer",
+            subtitle: "Exact distance from identity on the joint train subspace.", xs: pxs, xLabel: "layer",
+            series: [
+              { label: "uncentered ‖Q − I‖_F", cls: "stroke-s1", dot: "fill-s1",
+                values: pls.map((x) => num(obj(x.eval).distance_to_identity)) },
+              { label: "centered ‖Q − I‖_F", cls: "stroke-s2", dot: "fill-s2",
+                values: pls.map((x) => num(obj(x.eval).centered_distance_to_identity)) }] })),
+        tableView(
+          ["layer", "heldout R_rot", "p", "Holm p", "centered R_rot", "p (cent.)", "Holm p (cent.)", "mean-shift R²", "‖Q−I‖_F"],
+          pls.map((r) => { const ev = obj(r.eval);
+            return [`L${text(r.layer)}`, fmt(ev.heldout_r_rot), fmt(ev.p_heldout_r_rot), fmt(r.p_heldout_r_rot_holm),
+              fmt(ev.heldout_centered_r_rot), fmt(ev.p_heldout_centered_r_rot), fmt(r.p_heldout_centered_r_rot_holm),
+              fmt(ev.heldout_mean_shift_r2), fmt(ev.distance_to_identity)]; }),
+          [1, 2, 3, 4, 5, 6, 7, 8])));
     }
     const neurons = arr(d.neuron_transplants);
     if (neurons.length) {
