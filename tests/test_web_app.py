@@ -453,6 +453,23 @@ def test_decompose_accepts_inline_prompts(shared):
     assert job["status"] == "done", job["error"]
 
 
+def test_transplant_extended_options(shared):
+    ns = build_namespace("transplant", {"tiny": True, "layer_profile": True, "procrustes": True, "synergy": True})
+    assert ns.layer_profile and ns.procrustes and ns.synergy
+    with pytest.raises(cli.CLIError, match="true or false"):
+        build_namespace("transplant", {"tiny": True, "layer_profile": "yes"})
+    job = finished(shared, "transplant", {
+        "tiny": True, "n_controls": 2, "run_neurons": False, "run_quartiles": False,
+        "run_recruitment": False, "layer_profile": True, "procrustes": True, "synergy": True,
+    })
+    assert job["status"] == "done" and job["exit_code"] == 0, job["error"]
+    res = job["result"]
+    assert len(res["layer_profile"]) == res["n_layers"]
+    assert res["component_synergy"]["joint_components"] == ["attn_all", "mlp_all"]
+    assert len(res["procrustes"]["layers"]) == res["n_layers"]
+    assert res["integrity"]["base_restored_bit_for_bit"] and res["integrity"]["target_restored_bit_for_bit"]
+
+
 def test_the_model_is_loaded_once_and_reused(shared):
     params = {"tiny": True, "ref": "L1 N5 +", "max_tokens": 8}
     finished(shared, "oscilloscope", params)

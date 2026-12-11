@@ -51,6 +51,7 @@ VERBS: dict[str, tuple[tuple[str, ...], tuple[str, ...], dict[str, str], tuple[s
         "chat_template": "chat_template", "prompts": "prompt", "base_texts": "base_text", "k_fracs": "k_fracs",
         "n_controls": "n_controls", "ut_step": "ut_step", "run_necessity": "!no_necessity",
         "run_neurons": "!no_neurons", "run_quartiles": "!no_quartiles", "run_recruitment": "!no_recruitment",
+        "layer_profile": "layer_profile", "procrustes": "procrustes", "synergy": "synergy",
         **_SEED}, ()),
     "audit": (("audit",), ("_",), {
         **_COMMON, **_SEED, "recipe": "recipe", "prompts": "prompt", "chat_template": "chat_template",
