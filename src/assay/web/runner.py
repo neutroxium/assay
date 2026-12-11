@@ -574,6 +574,13 @@ class JobRunner:
         with self._lock:
             return self._jobs[job_id].detail()
 
+    def counts(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "queued": len(self._queue),
+                "running": sum(1 for j in self._jobs.values() if j.status == "running"),
+            }
+
     def cancel(self, job_id: str) -> dict[str, Any]:
         with self._lock:
             job = self._jobs[job_id]

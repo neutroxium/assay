@@ -200,8 +200,9 @@ def _assert_security_headers(headers):
 
 
 def test_security_headers_on_every_response(server):
-    for method, path in [("GET", "/"), ("GET", "/api/session"), ("GET", "/static/app.js"), ("GET", "/nope"),
-                         ("GET", "/api/nope"), ("POST", "/api/run"), ("PUT", "/api/run"), ("OPTIONS", "/api/run")]:
+    for method, path in [("GET", "/"), ("GET", "/api/session"), ("GET", "/api/health"), ("GET", "/static/app.js"),
+                         ("GET", "/nope"), ("GET", "/api/nope"), ("POST", "/api/run"), ("PUT", "/api/run"),
+                         ("OPTIONS", "/api/run")]:
         status, headers, _ = request(server, method, path)
         _assert_security_headers(headers)
         assert headers["cache-control"] == ("no-store" if path.startswith("/api/") else "no-cache"), (path, status)
@@ -218,6 +219,40 @@ def test_static_page_and_session(server):
     assert status == 200 and session["token"] == server.token and len(server.token) >= 43
     assert session["allow_remote_code"] is False and session["allow_pickle"] is False
     assert "qwen3" in session["families"] and session["default_model"] == cli.DEFAULT_MODEL
+
+
+def test_health_endpoint_reports_status_and_queue_counts(server, monkeypatch):
+    from assay import __version__
+
+    status, headers, raw = request(server, "GET", "/api/health")
+    assert status == 200
+    _assert_security_headers(headers)
+    assert headers["cache-control"] == "no-store"
+    data = strict(raw)
+    assert data["ok"] is True and data["version"] == __version__
+    assert isinstance(data["uptime_seconds"], (int, float)) and data["uptime_seconds"] >= 0
+    assert data["queued"] == 0 and data["running"] == 0
+    assert "token" not in data
+    # Host and Origin protections apply identically to /api/health
+    assert request(server, "GET", "/api/health", hosts=["evil.example"])[0] == 403
+    assert request(server, "GET", "/api/health", headers={"Origin": "http://evil.example"})[0] == 403
+
+    release, running, peak = threading.Event(), [], []
+    monkeypatch.setattr(cli, "_cmd_oscilloscope", _blocking_command(release, running, peak))
+    params = {"tiny": True, "ref": "L1 N5 +"}
+    try:
+        j1 = run(server, "oscilloscope", params)[1]["job"]["id"]
+        deadline = time.monotonic() + 10
+        while not running and time.monotonic() < deadline:
+            time.sleep(0.01)
+        j2 = run(server, "oscilloscope", params)[1]["job"]["id"]
+        _, live = get(server, "/api/health")
+        assert live["running"] == 1 and live["queued"] == 1
+    finally:
+        release.set()
+    assert wait(server, j1)["status"] == "done" and wait(server, j2)["status"] == "done"
+    _, after = get(server, "/api/health")
+    assert after["running"] == 0 and after["queued"] == 0
 
 
 def test_each_server_gets_its_own_token(server):

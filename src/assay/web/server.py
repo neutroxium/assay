@@ -25,6 +25,7 @@ import socketserver
 import stat
 import sys
 import threading
+import time
 import urllib.parse
 import webbrowser
 from collections.abc import Sequence
@@ -221,6 +222,8 @@ class _Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/session":
                 self._json(200, self.server.session())
+            elif path == "/api/health":
+                self._json(200, self.server.health())
             elif path == "/api/jobs":
                 self._json(200, {"ok": True, "jobs": self.server.runner.jobs()})
             elif m := _JOB_PATH.fullmatch(path):
@@ -353,6 +356,7 @@ class WorkbenchServer(ThreadingHTTPServer):
         self.allow_remote_code = bool(trust_remote_code)
         self.allow_pickle = bool(allow_pickle)
         self.preloaded: list[dict[str, str]] = []
+        self.started_monotonic = time.monotonic()
         self.runner = JobRunner(trust_remote_code=trust_remote_code, allow_pickle=allow_pickle)
 
     def server_bind(self) -> None:
@@ -368,6 +372,14 @@ class WorkbenchServer(ThreadingHTTPServer):
                 "default_model": cli.DEFAULT_MODEL, "default_transplant_base": cli.DEFAULT_TRANSPLANT_BASE,
                 "preloaded_runs": list(self.preloaded), "allow_remote_code": self.allow_remote_code,
                 "allow_pickle": self.allow_pickle}
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "version": __version__,
+            "uptime_seconds": round(max(0.0, time.monotonic() - self.started_monotonic), 3),
+            **self.runner.counts(),
+        }
 
     def add_preloaded(self, name: str, data: Any) -> None:
         self.preloaded.append({"id": self.runner.add_imported(name, data), "name": name})
