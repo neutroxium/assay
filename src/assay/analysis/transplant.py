@@ -76,6 +76,7 @@ __all__ = [
     "Necessity",
     "ComponentAudit",
     "QuartileAudit",
+    "LayerTransplantAudit",
     "NeuronTransplant",
     "Recruitment",
     "TransplantAuditResult",
@@ -954,6 +955,21 @@ class QuartileAudit:
 
 
 @dataclass
+class LayerTransplantAudit:
+    """Single-layer sufficiency and necessity transplant audit for decoder layer ``layer``."""
+
+    layer: int
+    n_params: int
+    n_modified: int
+    diff_frob: float
+    rel_frob: float
+    sufficiency: Sufficiency
+    necessity: Necessity | None
+    efficiency: float
+    zero_diff: bool
+
+
+@dataclass
 class NeuronTransplant:
     frac: float
     k: int
@@ -1011,6 +1027,7 @@ class TransplantAuditResult:
     warnings: list[str]
     caveat: str
     n_forward_passes: int
+    layer_profile: list[LayerTransplantAudit] | None = None
 
     @property
     def restored(self) -> bool:
@@ -1022,6 +1039,8 @@ class TransplantAuditResult:
         d["components"] = {k: asdict(v) for k, v in self.components.items()}
         d["depth_quartiles"] = [asdict(q) for q in self.depth_quartiles]
         d["neuron_transplants"] = [asdict(n) for n in self.neuron_transplants]
+        if self.layer_profile is not None:
+            d["layer_profile"] = [asdict(lp) for lp in self.layer_profile]
         d["weight_diff"] = self.weight_diff.to_dict()
         return json_safe(d)
 
@@ -1143,6 +1162,7 @@ def audit_transplant(
     run_necessity: bool = True,
     run_norm_matched_channels: bool = True,
     run_depth_quartiles: bool = True,
+    run_layer_profile: bool = False,
     run_neuron_transplant: bool = True,
     run_recruitment: bool = True,
     compute_spectral: bool = True,
@@ -1287,6 +1307,29 @@ def audit_transplant(
                 layer_diff_frob=[wd.layers[L].diff_frob for L in q], layer_rel_frob=[wd.layers[L].rel_frob for L in q],
                 sufficiency=suff(names), necessity=nec(names) if run_necessity else None))
 
+    # 2b. per-layer transplant profile
+    layer_prof: list[LayerTransplantAudit] | None = None
+    if run_layer_profile:
+        layer_prof = []
+        for L in range(wd.n_layers):
+            ld = wd.layers[L]
+            names = [n for n, (_, lay) in wd.buckets.items() if lay == L]
+            s_l = suff(names)
+            n_l = nec(names) if run_necessity else None
+            layer_prof.append(
+                LayerTransplantAudit(
+                    layer=L,
+                    n_params=ld.n_params,
+                    n_modified=ld.n_modified,
+                    diff_frob=ld.diff_frob,
+                    rel_frob=ld.rel_frob,
+                    sufficiency=s_l,
+                    necessity=n_l,
+                    efficiency=s_l.kl_recovery / max(ld.rel_frob, DEN_FLOOR),
+                    zero_diff=ld.n_modified == 0,
+                )
+            )
+
     # 3. top-k% neuron transplants vs two nulls
     nts: list[NeuronTransplant] = []
     if run_neuron_transplant:
@@ -1303,6 +1346,7 @@ def audit_transplant(
         warnings.append("weights were NOT restored bit for bit; discard this run")
     settings = {"k_fracs": fracs, "n_controls": n_controls, "run_necessity": run_necessity,
                 "run_norm_matched_channels": run_norm_matched_channels, "run_depth_quartiles": run_depth_quartiles,
+                "run_layer_profile": run_layer_profile,
                 "run_neuron_transplant": run_neuron_transplant, "run_recruitment": run_recruitment,
                 "compute_spectral": compute_spectral, "recruitment_passages": recruitment_passages,
                 "chunk_rows": chunk_rows, "loop_steps": sc.loop_steps,
@@ -1315,7 +1359,8 @@ def audit_transplant(
         settings=settings, warnings=warnings,
         caveat=_caveat(sc.n_target_prompts, sc.n_target_positions, sc.n_base_texts, n_controls,
                        run_neuron_transplant),
-        n_forward_passes=sc.n_passes)
+        n_forward_passes=sc.n_passes,
+        layer_profile=layer_prof)
 
 
 # ============================================================================ neuron transplants

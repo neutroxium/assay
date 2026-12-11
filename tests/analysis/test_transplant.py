@@ -815,3 +815,25 @@ def test_sufficiency_js_divergence_and_collateral_ratio():
     m = r.components["mlp_all"].sufficiency
     assert 0.0 <= m.js_to_target <= math.log(2.0)
     assert m.collateral_ratio == pytest.approx(m.collateral_kl_base / sc.collateral_reference_kl, rel=1e-12)
+
+
+def test_per_layer_transplant_profile():
+    b, t = _pair(n_layers=3)  # only middle layer 1 is edited
+    r_off = T.audit_transplant(b, t, **{**FAST, "run_neuron_transplant": False, "run_depth_quartiles": False})
+    assert r_off.layer_profile is None and r_off.settings["run_layer_profile"] is False
+
+    r_on = T.audit_transplant(
+        b,
+        t,
+        **{**FAST, "run_neuron_transplant": False, "run_depth_quartiles": False, "run_layer_profile": True},
+    )
+    lp = r_on.layer_profile
+    assert lp is not None and len(lp) == 3 and [row.layer for row in lp] == [0, 1, 2]
+    assert lp[0].zero_diff and lp[0].sufficiency.kl_recovery == 0.0 and lp[0].necessity.kl_knockout == 0.0
+    assert lp[2].zero_diff and lp[2].sufficiency.kl_recovery == 0.0
+    assert not lp[1].zero_diff
+    assert lp[1].sufficiency.kl_recovery == pytest.approx(1.0, abs=EXACT)
+    assert lp[1].necessity.kl_knockout == pytest.approx(1.0, abs=EXACT)
+    assert r_on.restored
+    d = _strict_json(r_on)
+    assert len(d["layer_profile"]) == 3 and d["settings"]["run_layer_profile"] is True
