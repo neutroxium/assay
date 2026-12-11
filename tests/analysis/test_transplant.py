@@ -860,3 +860,26 @@ def test_component_synergy_joint_attn_plus_mlp():
     d = _strict_json(r)
     assert d["component_synergy"]["joint_components"] == ["attn_all", "mlp_all"]
     assert d["settings"]["run_component_synergy"] is True
+
+
+def test_audit_transplant_with_procrustes_geometry():
+    b, t = _pair(n_layers=3, d_model=32, d_mlp=64)
+    r = T.audit_transplant(
+        b,
+        t,
+        **{
+            **FAST,
+            "run_neuron_transplant": False,
+            "run_depth_quartiles": False,
+            "run_necessity": False,
+            "run_procrustes": True,
+            "procrustes_permutations": 3,
+        },
+    )
+    assert r.procrustes is not None
+    assert len(r.procrustes.layers) == 3
+    assert r.procrustes.layers[0].eval.heldout_r_rot is None
+    assert r.procrustes.layers[1].eval.heldout_r_rot is not None
+    assert r.restored
+    d = _strict_json(r)
+    assert d["settings"]["run_procrustes"] is True and len(d["procrustes"]["layers"]) == 3

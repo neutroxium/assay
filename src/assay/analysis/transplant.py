@@ -1044,19 +1044,21 @@ class TransplantAuditResult:
     n_forward_passes: int
     layer_profile: list[LayerTransplantAudit] | None = None
     component_synergy: ComponentSynergy | None = None
+    procrustes: Any | None = None
 
     @property
     def restored(self) -> bool:
         return bool(self.integrity["base_restored_bit_for_bit"] and self.integrity["target_restored_bit_for_bit"])
 
     def to_dict(self) -> dict[str, Any]:
-        d = {k: getattr(self, k) for k in self.__dataclass_fields__ if k != "weight_diff"}
+        d = {k: getattr(self, k) for k in self.__dataclass_fields__ if k not in ("weight_diff", "procrustes")}
         d = {k: (asdict(v) if hasattr(v, "__dataclass_fields__") else v) for k, v in d.items()}
         d["components"] = {k: asdict(v) for k, v in self.components.items()}
         d["depth_quartiles"] = [asdict(q) for q in self.depth_quartiles]
         d["neuron_transplants"] = [asdict(n) for n in self.neuron_transplants]
         if self.layer_profile is not None:
             d["layer_profile"] = [asdict(lp) for lp in self.layer_profile]
+        d["procrustes"] = None if self.procrustes is None else self.procrustes.to_dict()
         d["weight_diff"] = self.weight_diff.to_dict()
         return json_safe(d)
 
@@ -1180,10 +1182,12 @@ def audit_transplant(
     run_depth_quartiles: bool = True,
     run_layer_profile: bool = False,
     run_component_synergy: bool = False,
+    run_procrustes: bool = False,
     run_neuron_transplant: bool = True,
     run_recruitment: bool = True,
     compute_spectral: bool = True,
     recruitment_passages: int = 24,
+    procrustes_permutations: int = 19,
     chunk_rows: int = UNEMBED_ROW_CHUNK,
     ut_step: int | None = None,
     allow_dtype_mismatch: bool = False,
@@ -1376,6 +1380,19 @@ def audit_transplant(
     # 4. recruitment
     rec = _recruitment(h_base, wd.neuron_diff_norms, quartiles, recruitment_passages) if run_recruitment else None
 
+    # 5. layerwise Procrustes representation geometry
+    proc = None
+    if run_procrustes:
+        from assay.analysis.procrustes import layerwise_procrustes_profile
+
+        proc = layerwise_procrustes_profile(
+            h_base,
+            h_target,
+            n_permutations=procrustes_permutations,
+            ut_step=ut_step,
+            seed=seed,
+        )
+
     sha_b1, sha_t1 = full_weights_sha256(h_base), full_weights_sha256(h_target)
     integrity = {"base_sha256_before": sha_b0, "base_sha256_after": sha_b1, "target_sha256_before": sha_t0,
                  "target_sha256_after": sha_t1, "base_restored_bit_for_bit": sha_b0 == sha_b1,
@@ -1385,6 +1402,7 @@ def audit_transplant(
     settings = {"k_fracs": fracs, "n_controls": n_controls, "run_necessity": run_necessity,
                 "run_norm_matched_channels": run_norm_matched_channels, "run_depth_quartiles": run_depth_quartiles,
                 "run_layer_profile": run_layer_profile, "run_component_synergy": run_component_synergy,
+                "run_procrustes": run_procrustes, "procrustes_permutations": procrustes_permutations,
                 "run_neuron_transplant": run_neuron_transplant, "run_recruitment": run_recruitment,
                 "compute_spectral": compute_spectral, "recruitment_passages": recruitment_passages,
                 "chunk_rows": chunk_rows, "loop_steps": sc.loop_steps,
@@ -1399,7 +1417,8 @@ def audit_transplant(
                        run_neuron_transplant),
         n_forward_passes=sc.n_passes,
         layer_profile=layer_prof,
-        component_synergy=comp_syn)
+        component_synergy=comp_syn,
+        procrustes=proc)
 
 
 # ============================================================================ neuron transplants
