@@ -883,3 +883,97 @@ def test_static_allowlist_rejects_windows_aliases_and_sets_frame_ancestors(serve
     status, headers, _ = request(server, "GET", alias)
     assert status == 404
     assert "frame-ancestors 'none'" in headers.get("content-security-policy", "")
+
+
+def test_v05_end_to_end_pipeline_reports_compare_and_csp(shared):
+    """Run every new v0.5 verb end-to-end, export MD/HTML reports, compare runs, and check CSP headers."""
+    from assay.core.prereg import PreregSpec
+
+    payloads: dict[str, dict] = {}
+    for label, verb, params in [
+        ("scan_weight", "scan", {"tiny": True, "mode": "weight", "layers": [0], "k": 4, "emit_recipe": True}),
+        ("scan_contrastive", "scan", {"tiny": True, "mode": "contrastive", "layers": [0], "preset": "factual_vs_math",
+                                      "k": 4, "n_perm": 3}),
+        ("scan_outliers", "scan", {"tiny": True, "mode": "outliers", "layers": [0], "k": 3,
+                                   "texts": ["The river rose over its banks today."]}),
+        ("erasure", "erase", {"tiny": True, "layer": 1, "preset": "factual_vs_math", "n_controls": 2,
+                              "compile_check": True}),
+        ("trajectory_clean", "trajectory", {"tiny": True, "texts": ["The river rose over its banks today."]}),
+        ("trajectory_steered", "trajectory", {"tiny": True, "recipe": "L2 N5 +1.0",
+                                              "texts": ["The river rose over its banks today."]}),
+        ("trajectory_grid", "trajectory", {"tiny": True, "token_grid": True, "max_tokens": 8,
+                                           "texts": ["The river rose over its banks today."]}),
+        ("transplant_ext", "transplant", {"tiny": True, "n_controls": 2, "run_neurons": False, "run_quartiles": False,
+                                          "run_recruitment": False, "layer_profile": True, "procrustes": True,
+                                          "synergy": True}),
+        ("info_model", "info", {"tiny": True, "family": "qwen3"}),
+        ("info_families", "info", {"list_families": True}),
+    ]:
+        job = finished(shared, verb, params)
+        assert job["status"] == "done" and job["exit_code"] == 0, (label, job["error"])
+        json.dumps(job["result"], allow_nan=False)
+        payloads[label] = job["result"]
+
+        # Both Markdown and standalone HTML report exports succeed under strict CSP
+        for fmt in ("md", "html"):
+            req_bytes = json.dumps({"format": fmt, "job_id": job["id"]}).encode()
+            st, hdrs, raw = request(shared, "POST", "/api/report", req_bytes, token=shared.token)
+            assert st == 200, (label, fmt, raw)
+            _assert_security_headers(hdrs)
+            assert hdrs["cache-control"] == "no-store"
+            body = strict(raw)
+            assert body["ok"] is True and body["content"].strip()
+            if fmt == "html":
+                assert body["content"].startswith("<!DOCTYPE html>") and "<script" not in body["content"].lower()
+
+    # Side-by-side self-comparison over HTTP returns exact_match == True and strict JSON
+    st, cmp_resp = post(shared, "/api/compare", {"a": payloads["erasure"], "b": payloads["erasure"]})
+    assert st == 200 and cmp_resp["comparison"]["exact_match"] is True
+    payloads["compare"] = cmp_resp["comparison"]
+
+    # Prereg spec payload
+    spec = PreregSpec(verb="audit", model="tiny-qwen3", recipe="L1 N5 +1", prompts=("Who are you?",), n_controls=3)
+    payloads["prereg"] = spec.to_dict()
+
+    # Verify charts.js detectKind recognizes every real v0.5 payload
+    node = shutil.which("node")
+    if node is not None:
+        expected = {
+            "scan_weight": "scan",
+            "scan_contrastive": "scan",
+            "scan_outliers": "scan",
+            "erasure": "erasure",
+            "trajectory_clean": "trajectory",
+            "trajectory_steered": "trajectory",
+            "trajectory_grid": "trajectory",
+            "transplant_ext": "transplant",
+            "info_model": "info",
+            "info_families": "info",
+            "compare": "compare",
+            "prereg": "prereg",
+        }
+        script = (
+            "const fs = require('fs');\n"
+            "global.window = {};\n"
+            "global.document = { documentElement: { clientWidth: 1000 } };\n"
+            f"eval(fs.readFileSync({json.dumps(str(STATIC / 'charts.js'))}, 'utf8'));\n"
+            "const payloads = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+            "const out = {};\n"
+            "for (const [k, v] of Object.entries(payloads)) out[k] = window.AssayViews.detectKind(v);\n"
+            "process.stdout.write(JSON.stringify(out));\n"
+        )
+        done = subprocess.run([node, "-e", script], input=json.dumps(payloads), capture_output=True, text=True,
+                              timeout=60)
+        assert done.returncode == 0, done.stderr
+        assert json.loads(done.stdout) == expected
+
+
+def test_ui_demo_presets_and_compare_ids_are_wired():
+    page = (STATIC / "index.html").read_text(encoding="utf-8")
+    app_js = (STATIC / "app.js").read_text(encoding="utf-8")
+    for elem_id in ("compare-panel", "compare-a", "compare-b", "compare-go", "compare-hint", "compare-output"):
+        assert f'id="{elem_id}"' in page
+    presets_in_html = set(re.findall(r'data-preset-fill="(\w+)"', page))
+    assert presets_in_html
+    for key in presets_in_html:
+        assert f"{key}:" in app_js, key
