@@ -970,3 +970,72 @@ def test_audit_transplant_chain_multistage_attribution_and_cancellation():
         T.audit_transplant_chain([("only", h_base)])
     with pytest.raises(ValueError, match="unique"):
         T.audit_transplant_chain([("dup", h_base), ("dup", h_sft)])
+
+
+def test_to_csv_rows_and_format_markdown_table():
+    import csv
+    import io
+
+    b, t = _pair()
+    r = T.audit_transplant(
+        b,
+        t,
+        run_layer_profile=True,
+        **{**FAST, "k_fracs": (0.05, 0.25), "run_necessity": True, "run_depth_quartiles": True,
+           "run_neuron_transplant": True},
+    )
+    expected_counts = {
+        "components": len(r.components),
+        "quartiles": len(r.depth_quartiles),
+        "neurons": len(r.neuron_transplants),
+        "layers": b.n_layers,
+    }
+    for tbl, count in expected_counts.items():
+        rows = T.to_csv_rows(r, table=tbl)
+        assert rows == r.to_csv_rows(table=tbl)
+        assert len(rows) == count
+        # Strict JSON safety + csv.DictWriter / DictReader round-trip
+        assert json.loads(json.dumps(rows, allow_nan=False)) == rows
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+        parsed = list(csv.DictReader(io.StringIO(buf.getvalue())))
+        assert len(parsed) == count and list(parsed[0].keys()) == list(rows[0].keys())
+
+        md = T.format_markdown_table(r, table=tbl)
+        assert md == r.format_markdown_table(table=tbl)
+        lines = md.splitlines()
+        assert len(lines) == count + 2
+        assert lines[0].startswith("| ") and lines[0].endswith(" |")
+        assert lines[1].startswith("| ---") and lines[1].endswith(" |")
+        assert all(ln.count("|") == lines[0].count("|") for ln in lines)
+
+    # Check exact table columns & Holm p-values in neurons table
+    comp_rows = T.to_csv_rows(r, "components")
+    assert {"component", "kl_recovery", "js_recovery", "collateral_ratio", "kl_knockout", "efficiency"} <= set(
+        comp_rows[0]
+    )
+    neuron_rows = T.to_csv_rows(r, "neurons")
+    assert {"frac", "k", "p_random_subset", "p_random_subset_holm", "p_permuted_index_holm"} <= set(neuron_rows[0])
+    assert neuron_rows[0]["p_random_subset_holm"] == r.neuron_transplants[0].p_random_subset_holm
+
+    # Skipped sections return empty list / clean placeholder, and None necessity renders as n/a
+    r_min = T.audit_transplant(
+        b,
+        t,
+        **{**FAST, "run_necessity": False, "run_depth_quartiles": False, "run_neuron_transplant": False},
+    )
+    for skipped in ("quartiles", "neurons", "layers"):
+        assert T.to_csv_rows(r_min, skipped) == []
+        assert T.format_markdown_table(r_min, skipped) == f"_No {skipped} rows._"
+    md_min = T.format_markdown_table(r_min, "components")
+    assert "n/a" in md_min
+
+    # Validation
+    with pytest.raises(ValueError, match="table must be one of"):
+        T.to_csv_rows(r, "unknown")
+    with pytest.raises(ValueError, match="float_digits"):
+        T.format_markdown_table(r, "components", float_digits=-1)
+    with pytest.raises(ValueError, match="float_digits"):
+        T.format_markdown_table(r, "components", float_digits=True)

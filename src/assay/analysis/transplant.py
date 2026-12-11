@@ -85,6 +85,8 @@ __all__ = [
     "TransplantChainResult",
     "audit_transplant",
     "audit_transplant_chain",
+    "to_csv_rows",
+    "format_markdown_table",
     "spearman_rho",
     "depth_quartiles",
 ]
@@ -1138,6 +1140,14 @@ class TransplantAuditResult:
         d["weight_diff"] = self.weight_diff.to_dict()
         return json_safe(d)
 
+    def to_csv_rows(self, table: str = "components") -> list[dict[str, Any]]:
+        """Tabular rows suitable for :class:`csv.DictWriter` (see :func:`to_csv_rows`)."""
+        return to_csv_rows(self, table=table)
+
+    def format_markdown_table(self, table: str = "components", *, float_digits: int = 4) -> str:
+        """GitHub-flavoured Markdown table for ``table`` (see :func:`format_markdown_table`)."""
+        return format_markdown_table(self, table=table, float_digits=float_digits)
+
 
 # ============================================================================ statistics helpers
 def depth_quartiles(n_layers: int) -> list[list[int]]:
@@ -1709,3 +1719,138 @@ def audit_transplant_chain(
         stage_attribution=attribution,
         cumulative_summary=cum_summary,
     )
+
+
+# ============================================================================ tabular exports
+_EXPORT_TABLES = ("components", "quartiles", "neurons", "layers")
+
+
+def to_csv_rows(result: TransplantAuditResult, table: str = "components") -> list[dict[str, Any]]:
+    """Flatten one table of a :class:`TransplantAuditResult` into uniform JSON-safe dicts for :class:`csv.DictWriter`.
+
+    ``table`` must be one of ``"components"``, ``"quartiles"``, ``"neurons"``, or ``"layers"``.
+    Returns ``[]`` when the requested section was skipped (e.g. ``table="layers"`` when ``run_layer_profile=False``).
+    """
+    if table not in _EXPORT_TABLES:
+        raise ValueError(f"table must be one of {_EXPORT_TABLES}, got {table!r}")
+    rows: list[dict[str, Any]] = []
+    if table == "components":
+        for a in result.components.values():
+            rows.append(
+                {
+                    "component": a.component,
+                    "n_params": a.n_params,
+                    "n_modified": a.n_modified,
+                    "diff_frob": a.diff_frob,
+                    "rel_frob": a.rel_frob,
+                    "kl_recovery": a.sufficiency.kl_recovery,
+                    "kl_to_target": a.sufficiency.kl_to_target,
+                    "js_recovery": a.sufficiency.js_recovery,
+                    "top1_match_target": a.sufficiency.top1_match_target,
+                    "collateral_kl_base": a.sufficiency.collateral_kl_base,
+                    "collateral_ratio": a.sufficiency.collateral_ratio,
+                    "kl_knockout": None if a.necessity is None else a.necessity.kl_knockout,
+                    "efficiency": a.efficiency,
+                    "zero_diff": a.zero_diff,
+                }
+            )
+    elif table == "quartiles":
+        for q in result.depth_quartiles:
+            span = f"{q.layers[0]}-{q.layers[-1]}" if q.layers else ""
+            rows.append(
+                {
+                    "quartile": q.quartile,
+                    "layers": span,
+                    "diff_frob": q.diff_frob,
+                    "rel_frob": q.rel_frob,
+                    "kl_recovery": q.sufficiency.kl_recovery,
+                    "js_recovery": q.sufficiency.js_recovery,
+                    "top1_match_target": q.sufficiency.top1_match_target,
+                    "collateral_kl_base": q.sufficiency.collateral_kl_base,
+                    "collateral_ratio": q.sufficiency.collateral_ratio,
+                    "kl_knockout": None if q.necessity is None else q.necessity.kl_knockout,
+                }
+            )
+    elif table == "neurons":
+        for nt in result.neuron_transplants:
+            rows.append(
+                {
+                    "frac": nt.frac,
+                    "k": nt.k,
+                    "diff_frob": nt.diff_frob,
+                    "frob_fraction_of_mlp": nt.frob_fraction_of_mlp,
+                    "energy_fraction_of_mlp": nt.energy_fraction_of_mlp,
+                    "kl_recovery": nt.kl_recovery,
+                    "top1_match_target": nt.top1_match_target,
+                    "collateral_kl_base": nt.collateral_kl_base,
+                    "p_random_subset": nt.p_random_subset,
+                    "p_random_subset_holm": nt.p_random_subset_holm,
+                    "p_permuted_index": nt.p_permuted_index,
+                    "p_permuted_index_holm": nt.p_permuted_index_holm,
+                    "n_controls": nt.n_controls,
+                }
+            )
+    else:  # "layers"
+        for lp in result.layer_profile or []:
+            rows.append(
+                {
+                    "layer": lp.layer,
+                    "n_params": lp.n_params,
+                    "n_modified": lp.n_modified,
+                    "diff_frob": lp.diff_frob,
+                    "rel_frob": lp.rel_frob,
+                    "kl_recovery": lp.sufficiency.kl_recovery,
+                    "js_recovery": lp.sufficiency.js_recovery,
+                    "top1_match_target": lp.sufficiency.top1_match_target,
+                    "collateral_kl_base": lp.sufficiency.collateral_kl_base,
+                    "collateral_ratio": lp.sufficiency.collateral_ratio,
+                    "kl_knockout": None if lp.necessity is None else lp.necessity.kl_knockout,
+                    "efficiency": lp.efficiency,
+                    "zero_diff": lp.zero_diff,
+                }
+            )
+    return json_safe(rows)
+
+
+def _format_md_cell(value: Any, digits: int) -> str:
+    if value is None:
+        return "n/a"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if value == 0.0:
+            return f"{0.0:.{digits}f}"
+        if abs(value) < 1e-3 or abs(value) >= 1e4:
+            return f"{value:.{digits}g}"
+        return f"{value:.{digits}f}"
+    return str(value).replace("|", r"\|").replace("\n", " ")
+
+
+def format_markdown_table(
+    result: TransplantAuditResult,
+    table: str = "components",
+    *,
+    float_digits: int = 4,
+) -> str:
+    """Format one table of a :class:`TransplantAuditResult` as a GitHub-flavoured Markdown pipe table."""
+    if isinstance(float_digits, bool) or not isinstance(float_digits, int) or float_digits < 0:
+        raise ValueError(f"float_digits must be an integer >= 0, got {float_digits!r}")
+    rows = to_csv_rows(result, table=table)
+    if not rows:
+        return f"_No {table} rows._"
+    cols = list(rows[0].keys())
+    str_rows = [[_format_md_cell(r[c], float_digits) for c in cols] for r in rows]
+    widths = [max(len(c), *(len(sr[i]) for sr in str_rows)) for i, c in enumerate(cols)]
+    numeric = [
+        any(isinstance(r[c], (int, float)) and not isinstance(r[c], bool) for r in rows)
+        for c in cols
+    ]
+    header = "| " + " | ".join(c.ljust(w) for c, w in zip(cols, widths)) + " |"
+    sep = "| " + " | ".join((("-" * max(3, w - 1) + ":") if num else ("-" * max(3, w))) for w, num in zip(widths, numeric)) + " |"
+    body = [
+        "| " + " | ".join((cell.rjust(w) if num else cell.ljust(w)) for cell, w, num in zip(sr, widths, numeric)) + " |"
+        for sr in str_rows
+    ]
+    return "\n".join([header, sep, *body])
