@@ -398,6 +398,23 @@ def test_compare_cli_identical_diff_and_kind_mismatch(capsys, tmp_path):
     _fails(capsys, ["compare", str(tmp_path / "missing.json"), str(p2)], "not found", code=2)
 
 
+def test_info_cli_tiny_families_and_list_families(capsys):
+    d = _json(capsys, ["info", "--tiny", "--json"])
+    assert d["kind"] == "info" and d["family"] == "qwen3" and d["n_layers"] == 4 and d["gated"] is True
+
+    dg = _json(capsys, ["info", "--tiny", "--family", "gpt2", "--json"])
+    assert dg["family"] == "gpt2" and dg["conv1d"] is True and dg["gated"] is False
+
+    lf = _json(capsys, ["info", "--list-families", "--json"])
+    names = {f["name"] for f in lf["families"]}
+    assert {"qwen3", "llama", "gpt2", "gemma2", "olmo"} <= names
+
+    assert cli.main(["info", "--tiny"]) == 0
+    assert "Model info:" in capsys.readouterr().out
+
+    _fails(capsys, ["info", "--tiny", "--family", "nonexistent_arch"], "unknown tiny family", code=2)
+
+
 def test_version_is_in_sync_everywhere():
     import tomllib
     from pathlib import Path

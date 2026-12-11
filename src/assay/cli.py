@@ -1183,7 +1183,82 @@ def _cmd_compare(args: argparse.Namespace) -> int:
     return 0
 
 
-# ============================================================================ 15. prereg
+# ============================================================================ 15. info
+def _cmd_info(args: argparse.Namespace) -> int:
+    from assay.core.registry import FAMILIES, FAMILY_ALIASES
+    from assay.core.testing import TINY_FAMILIES, tiny_model
+
+    if args.list_families:
+        rows = [
+            {
+                "name": name,
+                "gated": spec.gated,
+                "conv1d": spec.conv1d,
+                "parallel_residual": spec.parallel_residual,
+                "post_mlp_norm_attr": spec.post_mlp_norm_attr,
+                "down_attr": spec.down_attr,
+                "up_attr": spec.up_attr,
+                "gate_attr": spec.gate_attr,
+                "tiny_supported": name in TINY_FAMILIES,
+            }
+            for name, spec in sorted(FAMILIES.items())
+        ]
+        payload = {"kind": "info", "families": rows, "aliases": dict(sorted(FAMILY_ALIASES.items()))}
+        lines = [f"Registered assay model families ({len(rows)}; {len(TINY_FAMILIES)} offline tiny fixtures):"]
+        for r in rows:
+            flags = [
+                "gated" if r["gated"] else "non-gated",
+                "conv1d" if r["conv1d"] else "linear",
+                "post-mlp-norm" if r["post_mlp_norm_attr"] else "plain-mlp",
+                "tiny" if r["tiny_supported"] else "no-tiny",
+            ]
+            lines.append(f"  {r['name']:<10} down={r['down_attr']:<13} ({', '.join(flags)})")
+        _emit(args, payload, "\n".join(lines))
+        return 0
+
+    if args.tiny:
+        fam = "qwen3"
+        if args.family is not None:
+            fam = FAMILY_ALIASES.get(args.family.lower(), args.family.lower())
+            if fam not in TINY_FAMILIES:
+                raise CLIError(f"unknown tiny family {args.family!r}; available tiny families: {list(TINY_FAMILIES)}")
+        h = tiny_model(fam, n_layers=4, d_model=64, d_mlp=256)
+    else:
+        h = _load(args)
+
+    summary = h.summary()
+    sp = h.adapter.spec
+    payload = {
+        "kind": "info",
+        **summary,
+        "layers_path": h.adapter.layers_path,
+        "mlp_attr": sp.mlp_attr,
+        "down_attr": sp.down_attr,
+        "up_attr": sp.up_attr,
+        "gate_attr": sp.gate_attr,
+        "post_mlp_norm_attr": sp.post_mlp_norm_attr,
+        "conv1d": sp.conv1d,
+        "logit_softcap": h.adapter.logit_softcap,
+        "down_proj_has_bias": h.adapter.b_down(0) is not None,
+        "registered_families": sorted(FAMILIES),
+        "tiny_families": list(TINY_FAMILIES),
+    }
+    lines = [
+        f"Model info: {summary['name']} ({summary['family']}, {summary['dtype']} on {summary['device']})",
+        f"  shape:      {summary['n_layers']} layers, d_model={summary['d_model']}, d_mlp={summary['d_mlp']}, "
+        f"vocab={summary['vocab_size']}",
+        f"  parameters: {summary['n_params']:,} ({summary['ram_mb']:.2f} MiB)",
+        f"  MLP:        gated={summary['gated']}, conv1d={sp.conv1d}, down_attr={sp.down_attr}, "
+        f"has_bias={payload['down_proj_has_bias']}, post_mlp_norm={summary['has_post_mlp_norm']}",
+        f"  residual:   parallel={summary['parallel_residual']}, tied_embeddings={summary['tied_embeddings']}, "
+        f"loop_steps={summary['loop_steps']}, softcap={payload['logit_softcap']}",
+        f"  adapter:    layers={h.adapter.layers_path}",
+    ]
+    _emit(args, payload, "\n".join(lines))
+    return 0
+
+
+# ============================================================================ 16. prereg
 def _parse_threshold_item(raw: str) -> tuple[str, Any]:
     if "=" not in raw:
         raise CLIError(f"--threshold must have the form KEY=VALUE, got {raw!r}")
@@ -1634,6 +1709,12 @@ def build_parser() -> argparse.ArgumentParser:
     cm.add_argument("--json", action="store_true", help="print the comparison as strict JSON")
     cm.add_argument("--out", metavar="PATH", help="also write the comparison JSON to PATH")
     cm.set_defaults(func=_cmd_compare)
+
+    inf = sub.add_parser("info", help="inspect model architecture, adapter layout, parameter footprint, or families")
+    inf.add_argument("--list-families", action="store_true",
+                     help="list all registered model families and offline tiny fixtures without loading a model")
+    model_flags(inf)
+    inf.set_defaults(func=_cmd_info)
     return p
 
 
