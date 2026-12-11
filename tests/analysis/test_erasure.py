@@ -10,9 +10,11 @@ import torch
 
 from assay.analysis.erasure import (
     ConceptDirection,
+    ErasureEqualityResult,
     ErasureTestResult,
     causal_erasure_test,
     compile_erasure,
+    erasure_equality_check,
     extract_concept_direction,
     haar_orthogonal_directions,
 )
@@ -172,5 +174,33 @@ def test_compile_erasure_zeroes_write_leakage_and_restores_bit_for_bit(family):
             assert full_weights_sha256(h) != sha_before
             raise RuntimeError("abort")
     assert full_weights_sha256(h) == sha_before
+
+
+@pytest.mark.parametrize("family", ["qwen3", "gpt2", "gemma2"])
+def test_erasure_equality_check_compiled_vs_hook_and_post_mlp_caveat(family):
+    # Equal-length texts so Gemma2 eager float64 has no padding rows
+    texts = ["The river rose over its banks today.", "A small creek feeds the lake below.."]
+    h = tiny_model(family, dtype="float64", n_layers=3, d_model=32, d_mlp=64)
+    g = torch.Generator().manual_seed(5)
+    u = torch.randn(h.d_model, generator=g, dtype=torch.float64)
+    u = u / torch.linalg.vector_norm(u)
+
+    eq = erasure_equality_check(h, 1, u, texts, strength=1.0)
+    assert isinstance(eq, ErasureEqualityResult)
+    assert eq.equal is True, (family, eq.mlp_hook_max_abs_diff)
+    assert eq.mlp_hook_max_abs_diff < 1e-11
+    assert eq.compiled_edit_effect > 1e-6
+    assert eq.write_leakage_before > 1e-4
+    assert eq.write_leakage_after < 1e-12
+    assert eq.restored is True and eq.fingerprint_before == eq.fingerprint_after
+    if family == "gemma2":
+        assert eq.has_post_mlp_norm is True
+        assert any("post-MLP norm" in w for w in eq.warnings)
+        assert "Post-MLP-norm family" in eq.caveat
+    else:
+        assert eq.has_post_mlp_norm is False
+        assert eq.warnings == []
+    json.dumps(eq.to_dict(), allow_nan=False)
+
 
 

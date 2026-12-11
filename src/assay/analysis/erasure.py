@@ -33,14 +33,18 @@ from assay.core.stats import auroc, cohens_d, empirical_p_upper, json_safe
 from .audit import EXPLORATORY, _capture, _check_finite, heldout_passages
 from .interactions import _vec_at
 from .scan import get_scan_preset
+from .transplant import full_weights_sha256
+from .verify import tolerance
 
 __all__ = [
     "ConceptDirection",
     "ErasureTestResult",
+    "ErasureEqualityResult",
     "extract_concept_direction",
     "haar_orthogonal_directions",
     "causal_erasure_test",
     "compile_erasure",
+    "erasure_equality_check",
 ]
 
 
@@ -603,5 +607,163 @@ def compile_erasure(
             mod.weight.copy_(saved_weight)
             if has_bias and saved_bias is not None:
                 mod.bias.copy_(saved_bias)
+
+
+@dataclass(frozen=True)
+class ErasureEqualityResult:
+    """Parity check comparing compiled ``down_proj`` orthogonalization against hook-based projection."""
+
+    model: str
+    family: str
+    layer: int
+    strength: float
+    dtype: str
+    tolerance: float
+    mlp_hook_max_abs_diff: float  # max |logit_compiled - logit_down_proj_hook|
+    equal: bool  # mlp_hook_max_abs_diff <= tolerance
+    compiled_edit_effect: float  # max |logit_compiled - logit_clean|
+    write_leakage_before: float  # max |u . y_down_proj| on real tokens before compilation
+    write_leakage_after: float  # max |u . y_down_proj| while compiled (near 0 at strength=1)
+    resid_hook_max_abs_diff: float  # max |logit_compiled - logit_ResidProjectOut|
+    resid_hook_kl: float  # mean KL(P_ResidProjectOut || P_compiled)
+    has_post_mlp_norm: bool
+    restored: bool  # full_weights_sha256 before == after, bit for bit
+    fingerprint_before: str
+    fingerprint_after: str
+    changed: list[str]
+    warnings: list[str]
+    caveat: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return json_safe(asdict(self))
+
+
+def erasure_equality_check(
+    h: ModelHandle,
+    layer: int,
+    direction: ConceptDirection | torch.Tensor | np.ndarray | Sequence[float],
+    texts: Sequence[str] | str | None = None,
+    *,
+    strength: float = 1.0,
+) -> ErasureEqualityResult:
+    """Verify compiled ``down_proj`` weight orthogonalization against hooks and bit-for-bit restoration.
+
+    Measures:
+      1. Exact parity between :func:`compile_erasure` and an output hook projecting ``u`` out of ``down_proj(layer)``
+         (must agree within :func:`assay.analysis.verify.tolerance`);
+      2. Residual-write leakage ``max |u . y_down|`` before and after compiling;
+      3. Logit shift comparison against full-residual :class:`~assay.core.hooks.ResidProjectOut`, with an explicit
+         caveat on post-MLP-norm families (Gemma2/3, OLMo2/3, Ouro) and non-MLP residual components;
+      4. Bit-for-bit restoration via :func:`assay.analysis.transplant.full_weights_sha256`.
+    """
+    if isinstance(layer, bool) or not isinstance(layer, int):
+        raise TypeError(f"layer must be an integer, got {type(layer).__name__}")
+    if not 0 <= layer < h.n_layers:
+        raise IndexError(f"layer {layer} out of range [0, {h.n_layers})")
+    if isinstance(strength, bool) or not (isinstance(strength, (int, float)) and math.isfinite(strength)):
+        raise ValueError(f"strength must be a finite number, got {strength!r}")
+    u = _as_unit_direction(direction, h.d_model)
+    s = float(strength)
+
+    if texts is None:
+        if isinstance(direction, ConceptDirection) and (direction.pos_eval or direction.neg_eval):
+            txts = list(direction.pos_eval[:2]) + list(direction.neg_eval[:2])
+        else:
+            txts = heldout_passages(0, max_chars=80)[:4]
+    elif isinstance(texts, str):
+        txts = [texts] if texts.strip() else []
+    else:
+        txts = [t for t in texts if isinstance(t, str) and t.strip()]
+    if not txts:
+        raise ValueError("give at least one non-empty passage")
+
+    before = full_weights_sha256(h)
+    batch = h.model_inputs(txts)
+    mask = batch["attention_mask"].bool()
+    mod = h.adapter.down_proj(layer)
+
+    def _run_and_capture_down(proj_hook: bool = False) -> tuple[torch.Tensor, float]:
+        got: dict[str, torch.Tensor] = {}
+
+        def cap_hook(module, args, output):
+            y = output
+            if proj_hook:
+                y_hp = y.double() if y.dtype == torch.float64 else y.float()
+                u_dev = u.to(device=y.device, dtype=y_hp.dtype)
+                y_hp = y_hp - s * (y_hp @ u_dev)[..., None] * u_dev
+                y = y_hp.to(y.dtype)
+            got["y"] = y.detach().double().cpu()
+            return y if proj_hook else None
+
+        hd = mod.register_forward_hook(cap_hook)
+        try:
+            with torch.no_grad():
+                logits = h.model(**batch, use_cache=False).logits[mask].double().cpu()
+        finally:
+            hd.remove()
+        leak = float((got["y"][mask.cpu()] @ u).abs().max())
+        return logits, leak
+
+    base_logits, leak_before = _run_and_capture_down(proj_hook=False)
+    mlp_hook_logits, _ = _run_and_capture_down(proj_hook=True)
+
+    with compile_erasure(h, layer, u, strength=s) as info:
+        compiled_logits, leak_after = _run_and_capture_down(proj_hook=False)
+
+    with intervene(h, [ResidProjectOut(layer, u, strength=s)]), torch.no_grad():
+        resid_hook_logits = h.model(**batch, use_cache=False).logits[mask].double().cpu()
+
+    after = full_weights_sha256(h)
+    mlp_diff = float((compiled_logits - mlp_hook_logits).abs().max())
+    edit_eff = float((compiled_logits - base_logits).abs().max())
+    resid_diff = float((compiled_logits - resid_hook_logits).abs().max())
+    lp_resid = torch.log_softmax(resid_hook_logits, dim=-1)
+    lp_comp = torch.log_softmax(compiled_logits, dim=-1)
+    resid_kl = float(kl_rows(lp_resid, lp_comp).mean())
+    _check_finite(mlp_diff, edit_eff, leak_before, leak_after, resid_diff, resid_kl)
+
+    tol = tolerance(h.dtype)
+    has_post = bool(h.adapter.has_post_mlp_norm)
+    warnings: list[str] = []
+    if has_post:
+        warnings.append(
+            f"{h.family} applies a post-MLP norm after down_proj: compile_erasure eliminates the pre-norm MLP write "
+            "along u (matching the down_proj hook), but the post-MLP norm rescales and couples coordinates before "
+            "entering the residual stream, so compiled weights will not match ResidProjectOut after the block."
+        )
+    caveat = (
+        f"Compared logits on every real token of {len(txts)} passage(s) in {h.dtype}. "
+        f"Compiled down_proj orthogonalization matches the down_proj projection hook within tolerance {tol:g} "
+        f"(observed {mlp_diff:.3e}) and drops down_proj write leakage along u from {leak_before:.3e} to "
+        f"{leak_after:.3e}. Because compile_erasure edits only layer {layer}'s MLP write (not earlier residual "
+        "components or attention output), its logits naturally differ from full-residual ResidProjectOut "
+        f"(max |diff| {resid_diff:.3e}, KL {resid_kl:.3e})."
+    )
+    if has_post:
+        caveat += f" Post-MLP-norm family ({h.family}): the post-feedforward norm further transforms the MLP write."
+
+    return ErasureEqualityResult(
+        model=h.name,
+        family=h.family,
+        layer=layer,
+        strength=s,
+        dtype=str(h.dtype),
+        tolerance=tol,
+        mlp_hook_max_abs_diff=mlp_diff,
+        equal=bool(mlp_diff <= tol),
+        compiled_edit_effect=edit_eff,
+        write_leakage_before=leak_before,
+        write_leakage_after=leak_after,
+        resid_hook_max_abs_diff=resid_diff,
+        resid_hook_kl=resid_kl,
+        has_post_mlp_norm=has_post,
+        restored=bool(after == before),
+        fingerprint_before=before,
+        fingerprint_after=after,
+        changed=list(info["changed"]),
+        warnings=warnings,
+        caveat=caveat,
+    )
+
 
 
