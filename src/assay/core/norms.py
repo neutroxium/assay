@@ -20,6 +20,7 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -84,6 +85,33 @@ def _calib_texts(n_texts: int) -> list[str]:
     return calibration_passages(n_texts)
 
 
+def _atomic_write_text(path: Path, text: str) -> None:
+    """Write ``text`` to a temp file in ``path.parent``, fsync, and atomically swap into ``path``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as f:
+            tmp_path = f.name
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
 def residual_norms(
     h: ModelHandle,
     texts: Sequence[str] | None = None,
@@ -100,7 +128,7 @@ def residual_norms(
     use_disk = path is not None and not h.name.startswith("tiny-")
     if use_disk and not force and path.exists():
         try:
-            data = json.loads(path.read_text())
+            data = json.loads(path.read_text(encoding="utf-8"))
             arr = np.asarray(data["norms"], dtype=np.float64)
             if arr.shape == (h.n_layers,):
                 h._cache[key] = arr
@@ -144,10 +172,19 @@ def residual_norms(
         h._cache[key] = arr
     if use_disk:
         try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(json.dumps({"model": h.name, "dtype": str(h.dtype), "norms": arr.tolist(),
-                                        "n_texts": n_texts, "max_length": max_length, "version": CALIB_VERSION}))
-        except OSError:
+            payload = json.dumps(
+                {
+                    "model": h.name,
+                    "dtype": str(h.dtype),
+                    "norms": arr.tolist(),
+                    "n_texts": n_texts,
+                    "max_length": max_length,
+                    "version": CALIB_VERSION,
+                },
+                allow_nan=False,
+            )
+            _atomic_write_text(path, payload)
+        except (OSError, ValueError):
             pass
     return arr
 

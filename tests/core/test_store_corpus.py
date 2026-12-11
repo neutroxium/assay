@@ -271,3 +271,32 @@ def test_store_search_token_and_neuron_profile(make_tiny):
         st.search_token("a", pole="*")
     with pytest.raises(IndexError):
         st.neuron_profile(0, h.d_mlp)
+
+
+def test_residual_norms_atomic_disk_cache_write(tmp_path, monkeypatch, make_tiny):
+    import json
+    import os
+
+    from assay.core import norms as norms_mod
+
+    monkeypatch.setenv("ASSAY_CACHE_DIR", str(tmp_path / "cache"))
+    h = make_tiny("qwen3", dtype="float32")
+    h.name = "custom-cached-qwen3"  # non-"tiny-" enables on-disk caching
+    arr = residual_norms(h, n_texts=4, max_length=32)
+    cpath = norms_mod._cache_path(h, 4, 32)
+    assert cpath.is_file()
+    # No stray .tmp files left behind
+    assert list(cpath.parent.glob("*.tmp")) == []
+    saved = json.loads(cpath.read_text(encoding="utf-8"))
+    np.testing.assert_allclose(saved["norms"], arr, rtol=1e-12, atol=1e-12)
+
+    # Simulate an interrupted atomic replace: existing cache stays intact and temp file is cleaned up
+    def boom_replace(src, dst):
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(os, "replace", boom_replace)
+    h._cache.clear()
+    arr2 = residual_norms(h, n_texts=4, max_length=32, force=True)
+    np.testing.assert_allclose(arr2, arr, rtol=1e-6, atol=1e-6)
+    assert json.loads(cpath.read_text(encoding="utf-8")) == saved
+    assert list(cpath.parent.glob("*.tmp")) == []
