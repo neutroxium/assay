@@ -145,3 +145,38 @@ def test_fineweb_reuses_larger_cache_offline(tmp_path, monkeypatch):
     c = Corpus.fineweb(3)  # no `datasets` call: served from the 5-doc cache
     assert [x["id"] for x in c.docs] == ["fw-0", "fw-1", "fw-2"] and c.name == "fineweb"
     assert len(Corpus.fineweb(5)) == 5
+
+
+def test_corpus_sha256_and_from_directory(tmp_path):
+    c1 = Corpus.builtin()
+    c2 = Corpus.builtin()
+    assert c1.sha256() == c2.sha256() and len(c1.sha256()) == 64
+    assert Corpus.from_texts(["a", "b"]).sha256() != Corpus.from_texts(["b", "a"]).sha256()
+    assert Corpus.from_texts(["a"], category="code").sha256() != Corpus.from_texts(["a"], category="math").sha256()
+
+    root = tmp_path / "docs"
+    (root / "code").mkdir(parents=True)
+    (root / "math").mkdir(parents=True)
+    (root / "z_top.txt").write_text("Top level text", encoding="utf-8")
+    (root / "code" / "b.md").write_text("def f(): return 1", encoding="utf-8")
+    (root / "code" / "a.txt").write_text("x = 42", encoding="utf-8")
+    (root / "math" / "m.md").write_text("2 + 2 = 4", encoding="utf-8")
+    (root / "empty.txt").write_text("   \n\t ", encoding="utf-8")
+    (root / "ignored.json").write_text('{"a": 1}', encoding="utf-8")
+
+    loaded = Corpus.from_directory(root)
+    assert loaded.name == "docs"
+    assert [d["id"] for d in loaded] == ["code/a.txt", "code/b.md", "math/m.md", "z_top.txt"]
+    assert [d["category"] for d in loaded] == ["code", "code", "math", "misc"]
+    assert loaded.sha256() == Corpus.from_directory(root).sha256()
+    # Non-recursive loads only top-level file
+    top_only = Corpus.from_directory(root, recursive=False)
+    assert [d["id"] for d in top_only] == ["z_top.txt"]
+    # Size cap and invalid UTF-8 are refused
+    with pytest.raises(ValueError, match="max_file_bytes"):
+        Corpus.from_directory(root, max_file_bytes=4)
+    (root / "bad.txt").write_bytes(b"\xff\xfe\x80")
+    with pytest.raises(ValueError, match="UTF-8"):
+        Corpus.from_directory(root)
+    with pytest.raises(FileNotFoundError):
+        Corpus.from_directory(tmp_path / "missing")

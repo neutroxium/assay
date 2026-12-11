@@ -13,8 +13,10 @@ token, every window starts with BOS (so window length <= ctx including BOS).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import random
+import stat
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -122,6 +124,73 @@ class Corpus:
         return cls(docs, name=p.stem)
 
     @classmethod
+    def from_directory(
+        cls,
+        path: str | Path,
+        *,
+        extensions: Sequence[str] = (".txt", ".md"),
+        recursive: bool = True,
+        max_file_bytes: int = 2 * 1024 * 1024,
+        max_files: int = 10_000,
+        category: str | None = None,
+        name: str | None = None,
+    ) -> Corpus:
+        """Load ``.txt`` / ``.md`` UTF-8 files from ``path`` in sorted relative-path order.
+
+        Enforces per-file size (``max_file_bytes``) and file-count (``max_files``) caps, rejects invalid UTF-8, and
+        skips empty/whitespace-only files. When ``category`` is None, files inside a subdirectory take that
+        subdirectory's name as their category (root files use ``"misc"``).
+        """
+        if isinstance(max_file_bytes, bool) or not isinstance(max_file_bytes, int) or max_file_bytes < 1:
+            raise ValueError(f"max_file_bytes must be a positive integer, got {max_file_bytes!r}")
+        if isinstance(max_files, bool) or not isinstance(max_files, int) or max_files < 1:
+            raise ValueError(f"max_files must be a positive integer, got {max_files!r}")
+        exts = frozenset((e if e.startswith(".") else f".{e}").lower() for e in extensions if e)
+        if not exts:
+            raise ValueError("extensions must contain at least one file extension")
+        root = Path(path)
+        if not root.exists():
+            raise FileNotFoundError(f"directory {root} does not exist")
+        if not root.is_dir():
+            raise ValueError(f"{root} is not a directory")
+
+        it = root.rglob("*") if recursive else root.iterdir()
+        matched: list[tuple[str, Path]] = []
+        for fp in it:
+            if fp.suffix.lower() not in exts:
+                continue
+            try:
+                st = fp.stat()
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            matched.append((fp.relative_to(root).as_posix(), fp))
+        matched.sort(key=lambda pair: pair[0])
+        if len(matched) > max_files:
+            raise ValueError(f"{root} holds {len(matched)} matching files, over max_files={max_files}")
+
+        docs: list[dict] = []
+        for rel, fp in matched:
+            st = fp.stat()
+            if st.st_size > max_file_bytes:
+                raise ValueError(f"{rel} is {st.st_size} bytes, over max_file_bytes={max_file_bytes}")
+            with open(fp, "rb") as f:
+                raw = f.read(max_file_bytes + 1)
+            if len(raw) > max_file_bytes:
+                raise ValueError(f"{rel} exceeds max_file_bytes={max_file_bytes}")
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError as e:
+                raise ValueError(f"{rel} is not valid UTF-8 text: {e}") from None
+            if not text.strip():
+                continue
+            parts = rel.split("/")
+            cat = category if category is not None else (parts[0] if len(parts) > 1 else "misc")
+            docs.append({"id": rel, "text": text, "source": str(root), "category": cat})
+        return cls(docs, name=name or root.name)
+
+    @classmethod
     def fineweb(
         cls,
         n_docs: int = 1000,
@@ -214,6 +283,19 @@ class Corpus:
             for d in self.docs:
                 f.write(json.dumps(d, ensure_ascii=False) + "\n")
         return p
+
+    def sha256(self) -> str:
+        """Deterministic SHA-256 hex digest over document ids, categories, sources and texts in order."""
+        h = hashlib.sha256()
+        for d in self.docs:
+            rec = {
+                "id": str(d.get("id", "")),
+                "category": str(d.get("category", "misc")),
+                "source": str(d.get("source", "")),
+                "text": str(d.get("text", "")),
+            }
+            h.update((json.dumps(rec, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"))
+        return h.hexdigest()
 
     # -------------------------------------------------------------- windows
     def windows(
