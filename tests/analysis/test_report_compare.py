@@ -98,6 +98,8 @@ def test_render_html_report_is_standalone_and_escapes_xss_payloads():
     }
     doc = render_html_report(payload, title=f"Report {xss_script}")
     assert doc.startswith("<!DOCTYPE html>")
+    assert 'http-equiv="Content-Security-Policy"' in doc
+    assert "default-src 'none'" in doc
     assert "<script" not in doc.lower()
     assert "<img" not in doc.lower()
     assert "http://" not in doc.lower() and "https://" not in doc.lower()
@@ -105,6 +107,15 @@ def test_render_html_report_is_standalone_and_escapes_xss_payloads():
     assert "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in doc
     assert "&lt;/style&gt;&lt;script&gt;document.cookie&lt;/script&gt;" in doc
     assert "<table>" in doc and "</table>" in doc
+
+    # Markdown output must also escape raw HTML tags across title, bullets, tables, warnings, and caveat
+    md = render_markdown_report(payload, title=f"Report {xss_script}\n## injected")
+    assert "<script" not in md.lower()
+    assert "<img" not in md.lower()
+    assert "</style" not in md.lower()
+    assert "&lt;script&gt;alert('xss')&lt;/script&gt;" in md
+    assert "&lt;img src=x onerror=\"alert(1)\"&gt;" in md
+    assert "\n## injected" not in md
 
 
 def test_compare_runs_reproducibility_diffs_sign_flips_and_rendering(tmp_path: Path):

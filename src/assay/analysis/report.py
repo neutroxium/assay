@@ -1,7 +1,7 @@
-"""Technical report renderer for every ``assay --json`` output (Markdown).
+"""Technical report renderer for every ``assay --json`` output (Markdown and standalone HTML).
 
 Renders calm, understated technical summaries with GitHub-flavoured Markdown tables, exact p-values (including
-Holm-Bonferroni adjusted p-values when present), cryptographic hashes/fingerprints, warnings, and caveats for all
+Holm-Bonferroni adjusted p-values when present), SHA-256 digests and weight fingerprints, warnings, and caveats for all
 assay result payloads: ``audit``, ``transplant``, ``phase_curve``, ``phase_landscape``, ``ablate``, ``steer``,
 ``verify``, ``oscilloscope``, ``decompose``, ``interactions_coupled``, ``interactions_synergy``, ``scan``,
 ``erasure``, ``trajectory``, and ``compare``.
@@ -85,45 +85,68 @@ def detect_report_kind(data: Mapping[str, Any]) -> str:
     return inferred if inferred is not None else "unknown"
 
 
-def _fmt(v: Any, digits: int = 4) -> str:
-    if v is None:
-        return "n/a"
-    if isinstance(v, bool):
-        return "yes" if v else "no"
-    if isinstance(v, int):
-        return str(v)
-    if isinstance(v, float):
-        if v == 0.0:
-            return "0"
-        if abs(v) < 1e-3 or abs(v) >= 1e4:
-            return f"{v:.{digits}g}"
-        return f"{v:.{digits}f}"
-    return str(v).replace("|", r"\|").replace("\n", " ")
+class _RenderCtx:
+    """Format values safely for Markdown output (optionally escaping raw HTML angle brackets)."""
+
+    def __init__(self, *, escape_html: bool) -> None:
+        self.escape_html = escape_html
+
+    def _clean(self, s: str, *, multiline: bool = False) -> str:
+        if not multiline:
+            s = s.replace("\r", " ").replace("\n", " ")
+        if self.escape_html:
+            s = s.replace("<", "&lt;").replace(">", "&gt;")
+        return s
+
+    def text(self, v: Any) -> str:
+        return self._clean(str(v), multiline=False)
+
+    def block(self, v: Any) -> str:
+        return self._clean(str(v), multiline=True)
+
+    def code(self, v: Any) -> str:
+        s = self._clean(str(v), multiline=False).replace("`", "'")
+        return f"`{s}`"
+
+    def fmt(self, v: Any, digits: int = 4) -> str:
+        if v is None:
+            return "n/a"
+        if isinstance(v, bool):
+            return "yes" if v else "no"
+        if isinstance(v, int):
+            return str(v)
+        if isinstance(v, float):
+            if v == 0.0:
+                return "0"
+            if abs(v) < 1e-3 or abs(v) >= 1e4:
+                return f"{v:.{digits}g}"
+            return f"{v:.{digits}f}"
+        return self._clean(str(v), multiline=False).replace("|", r"\|")
+
+    def table(self, headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> str:
+        if not rows:
+            return "_No rows._"
+        str_headers = [str(h).replace("|", r"\|").replace("\r", " ").replace("\n", " ") for h in headers]
+        str_rows = [[self.fmt(cell) for cell in row] for row in rows]
+        widths = [max(len(h), *(len(r[i]) for r in str_rows)) for i, h in enumerate(str_headers)]
+        hdr = "| " + " | ".join(h.ljust(w) for h, w in zip(str_headers, widths)) + " |"
+        sep = "| " + " | ".join("-" * max(3, w) for w in widths) + " |"
+        body = ["| " + " | ".join(cell.ljust(w) for cell, w in zip(r, widths)) + " |" for r in str_rows]
+        return "\n".join([hdr, sep, *body])
 
 
-def _md_table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> str:
-    if not rows:
-        return "_No rows._"
-    str_rows = [[_fmt(cell) for cell in row] for row in rows]
-    widths = [max(len(h), *(len(r[i]) for r in str_rows)) for i, h in enumerate(headers)]
-    hdr = "| " + " | ".join(h.ljust(w) for h, w in zip(headers, widths)) + " |"
-    sep = "| " + " | ".join("-" * max(3, w) for w in widths) + " |"
-    body = ["| " + " | ".join(cell.ljust(w) for cell, w in zip(r, widths)) + " |" for r in str_rows]
-    return "\n".join([hdr, sep, *body])
-
-
-def _append_warnings_caveat(lines: list[str], data: Mapping[str, Any]) -> None:
+def _append_warnings_caveat(ctx: _RenderCtx, lines: list[str], data: Mapping[str, Any]) -> None:
     warns = data.get("warnings")
     if isinstance(warns, list) and warns:
         lines += ["", "## Warnings", ""]
         for w in warns:
-            lines.append(f"- {w}")
+            lines.append(f"- {ctx.text(w)}")
     cav = data.get("caveat")
     if isinstance(cav, str) and cav.strip():
-        lines += ["", "## Caveat", "", cav.strip()]
+        lines += ["", "## Caveat", "", ctx.block(cav.strip())]
 
 
-def _render_audit_md(d: Mapping[str, Any], lines: list[str]) -> None:
+def _render_audit_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     rec = d.get("recipe") or {}
     da = d.get("dose_audit") or {}
     rn = d.get("random_neuron_controls") or {}
@@ -131,21 +154,21 @@ def _render_audit_md(d: Mapping[str, Any], lines: list[str]) -> None:
     ps = d.get("position_split")
     flags = d.get("verdict_flags") or {}
     lines += [
-        f"- **Model:** `{d.get('model', 'unknown')}`",
-        f"- **Recipe:** `{rec.get('canonical', 'n/a')}` (`sha256`: `{str(rec.get('sha256', ''))[:16]}`)",
-        f"- **Verdict flags:** ood_free={_fmt(flags.get('ood_free'))}, "
-        f"beats_random_neurons_prompt={_fmt(flags.get('beats_random_neurons_prompt'))}, "
-        f"beats_rotated_mixtures_prompt={_fmt(flags.get('beats_rotated_mixtures_prompt'))}, "
-        f"prefix_sufficient={_fmt(flags.get('prefix_sufficient'))}",
+        f"- **Model:** {ctx.code(d.get('model', 'unknown'))}",
+        f"- **Recipe:** {ctx.code(rec.get('canonical', 'n/a'))} (`sha256`: {ctx.code(str(rec.get('sha256', ''))[:16])})",
+        f"- **Verdict flags:** ood_free={ctx.fmt(flags.get('ood_free'))}, "
+        f"beats_random_neurons_prompt={ctx.fmt(flags.get('beats_random_neurons_prompt'))}, "
+        f"beats_rotated_mixtures_prompt={ctx.fmt(flags.get('beats_rotated_mixtures_prompt'))}, "
+        f"prefix_sufficient={ctx.fmt(flags.get('prefix_sufficient'))}",
     ]
     ci = d.get("prompt_kl_ci_95") or rn.get("prompt_kl_ci_95")
     if isinstance(ci, list) and len(ci) == 2:
-        lines.append(f"- **Prompt KL 95% bootstrap CI:** [{_fmt(ci[0])}, {_fmt(ci[1])}]")
+        lines.append(f"- **Prompt KL 95% bootstrap CI:** [{ctx.fmt(ci[0])}, {ctx.fmt(ci[1])}]")
 
     lines += ["", "## Axis (a) Natural Range", ""]
     terms = da.get("terms") or []
     lines.append(
-        _md_table(
+        ctx.table(
             ["Term", "Dose (resid)", "Delta Act", "Natural |a| Peak", "|da|/Peak", "Regime"],
             [
                 [
@@ -162,7 +185,7 @@ def _render_audit_md(d: Mapping[str, Any], lines: list[str]) -> None:
     )
     lines += ["", "## Axes (b) & (c) Null-Calibrated Controls", ""]
     lines.append(
-        _md_table(
+        ctx.table(
             ["Axis", "Metric", "Recipe", "Rank", "p-value", "Holm p"],
             [
                 ["Random neurons", "Eval KL", rn.get("kl_recipe"), rn.get("rank_eval_kl"), rn.get("p_eval_kl"), rn.get("p_eval_kl_holm")],
@@ -176,7 +199,7 @@ def _render_audit_md(d: Mapping[str, Any], lines: list[str]) -> None:
     if isinstance(ps, Mapping):
         lines += ["", "## Axis (d) Position Split", ""]
         lines.append(
-            _md_table(
+            ctx.table(
                 ["KL all", "KL prefix", "KL gen", "Prefix share", "Boundary max diff"],
                 [[
                     ps.get("kl_all_from_clean"),
@@ -189,16 +212,18 @@ def _render_audit_md(d: Mapping[str, Any], lines: list[str]) -> None:
         )
 
 
-def _render_transplant_md(d: Mapping[str, Any], lines: list[str]) -> None:
+def _render_transplant_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     wd = (d.get("weight_diff") or {}).get("total") or {}
     ig = d.get("integrity") or {}
+    base_name = d.get("model_base") or d.get("base_model") or "base"
+    target_name = d.get("model_target") or d.get("target_model") or "target"
     lines += [
-        f"- **Base -> Target:** `{d.get('base_model', 'base')}` -> `{d.get('target_model', 'target')}` "
-        f"(`{d.get('family', 'unknown')}`, {d.get('n_layers', '?')} layers)",
-        f"- **Total weight diff:** ||dW||_F = {_fmt(wd.get('diff_frob'))}, rel_frob = {_fmt(wd.get('rel_frob'))}",
-        f"- **Weights restored:** base={_fmt(ig.get('base_restored_bit_for_bit'))}, "
-        f"target={_fmt(ig.get('target_restored_bit_for_bit'))} "
-        f"(`{str(ig.get('base_sha256_after', ''))[:16]}` / `{str(ig.get('target_sha256_after', ''))[:16]}`)",
+        f"- **Base -> Target:** {ctx.code(base_name)} -> {ctx.code(target_name)} "
+        f"({ctx.code(d.get('family', 'unknown'))}, {ctx.fmt(d.get('n_layers', '?'))} layers)",
+        f"- **Total weight diff:** ||dW||_F = {ctx.fmt(wd.get('diff_frob'))}, rel_frob = {ctx.fmt(wd.get('rel_frob'))}",
+        f"- **Weights restored:** base={ctx.fmt(ig.get('base_restored_bit_for_bit'))}, "
+        f"target={ctx.fmt(ig.get('target_restored_bit_for_bit'))} "
+        f"({ctx.code(str(ig.get('base_sha256_after', ''))[:16])} / {ctx.code(str(ig.get('target_sha256_after', ''))[:16])})",
         "",
         "## Components",
         "",
@@ -217,12 +242,12 @@ def _render_transplant_md(d: Mapping[str, Any], lines: list[str]) -> None:
             suff.get("collateral_kl_base"),
             nec.get("kl_knockout") if nec else None,
         ])
-    lines.append(_md_table(["Component", "rel_frob", "Suff KL rec", "Suff JS rec", "Top-1 match", "Collateral KL", "Nec knockout"], rows))
+    lines.append(ctx.table(["Component", "rel_frob", "Suff KL rec", "Suff JS rec", "Top-1 match", "Collateral KL", "Nec knockout"], rows))
     nts = d.get("neuron_transplants") or []
     if nts:
         lines += ["", "## Top-k% Neuron Transplants", ""]
         lines.append(
-            _md_table(
+            ctx.table(
                 ["Frac", "k", "KL rec", "p_rand", "p_rand (Holm)", "p_perm", "p_perm (Holm)"],
                 [
                     [t.get("frac"), t.get("k"), t.get("kl_recovery"), t.get("p_random_subset"),
@@ -233,16 +258,16 @@ def _render_transplant_md(d: Mapping[str, Any], lines: list[str]) -> None:
         )
 
 
-def _render_phase_curve_md(d: Mapping[str, Any], lines: list[str]) -> None:
+def _render_phase_curve_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     rec = d.get("recipe") or {}
     lines += [
-        f"- **Model:** `{d.get('model', 'unknown')}` | **Recipe:** `{rec.get('canonical', 'n/a')}`",
-        f"- **Phase regime (alpha={_fmt(d.get('regime_scale'))}):** `{d.get('phase_regime')}` | "
-        f"**Best scale:** {_fmt(d.get('best_scale'))} | **p_sweep:** {_fmt(d.get('p_sweep'))}",
+        f"- **Model:** {ctx.code(d.get('model', 'unknown'))} | **Recipe:** {ctx.code(rec.get('canonical', 'n/a'))}",
+        f"- **Phase regime (alpha={ctx.fmt(d.get('regime_scale'))}):** {ctx.code(d.get('phase_regime'))} | "
+        f"**Best scale:** {ctx.fmt(d.get('best_scale'))} | **p_sweep:** {ctx.fmt(d.get('p_sweep'))}",
         "",
         "## Dose Points",
         "",
-        _md_table(
+        ctx.table(
             ["Scale", "Prompt KL", "Prompt JS", "Null median", "p_rot", "p_rot (Holm)", "PPL ratio", "OOD"],
             [
                 [p.get("scale"), p.get("prompt_kl"), p.get("prompt_js"), p.get("null_median"),
@@ -253,13 +278,13 @@ def _render_phase_curve_md(d: Mapping[str, Any], lines: list[str]) -> None:
     ]
 
 
-def _render_phase_landscape_md(d: Mapping[str, Any], lines: list[str]) -> None:
+def _render_phase_landscape_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     lines += [
-        f"- **Model:** `{d.get('model', 'unknown')}` | **Pair:** L{d.get('layer_a')} N{d.get('neuron_a')} x "
-        f"L{d.get('layer_b')} N{d.get('neuron_b')}",
-        f"- **Grid max-stat:** p_grid={_fmt(d.get('p_grid'))} (rank {d.get('rank_grid')}) | "
-        f"coherent_synergy={_fmt(d.get('has_coherent_synergy'))}, "
-        f"coherent_antagonism={_fmt(d.get('has_coherent_antagonism'))}",
+        f"- **Model:** {ctx.code(d.get('model', 'unknown'))} | **Pair:** L{ctx.fmt(d.get('layer_a'))} N{ctx.fmt(d.get('neuron_a'))} x "
+        f"L{ctx.fmt(d.get('layer_b'))} N{ctx.fmt(d.get('neuron_b'))}",
+        f"- **Grid max-stat:** p_grid={ctx.fmt(d.get('p_grid'))} (rank {ctx.fmt(d.get('rank_grid'))}) | "
+        f"coherent_synergy={ctx.fmt(d.get('has_coherent_synergy'))}, "
+        f"coherent_antagonism={ctx.fmt(d.get('has_coherent_antagonism'))}",
         "",
         "## Off-Axis Grid Cells",
         "",
@@ -273,26 +298,26 @@ def _render_phase_landscape_md(d: Mapping[str, Any], lines: list[str]) -> None:
                     c.get("p_interaction"), c.get("p_interaction_holm"), c.get("p_normalized_interaction_holm"),
                     c.get("ppl_ratio"), c.get("interaction_class"),
                 ])
-    lines.append(_md_table(["dose_a", "dose_b", "KL_int", "Norm KL_int", "p_int", "p_int (Holm)", "p_norm (Holm)", "PPL", "Class"], rows))
+    lines.append(ctx.table(["dose_a", "dose_b", "KL_int", "Norm KL_int", "p_int", "p_int (Holm)", "p_norm (Holm)", "PPL", "Class"], rows))
 
 
-def _render_ablate_md(d: Mapping[str, Any], lines: list[str]) -> None:
+def _render_ablate_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     ref = d.get("ref") or f"L{d.get('layer')} N{d.get('neuron')}"
     lines += [
-        f"- **Neuron:** `{ref}` | **Mode:** `{d.get('mode')}` | **Focus:** `{d.get('focus_mode')}`",
+        f"- **Neuron:** {ctx.code(ref)} | **Mode:** {ctx.code(d.get('mode'))} | **Focus:** {ctx.code(d.get('focus_mode'))}",
         "",
-        _md_table(
+        ctx.table(
             ["Delta", "Rank", "p-value", "Controls", "Passages"],
             [[d.get("delta"), d.get("rank"), d.get("p"), d.get("n_controls"), d.get("n_passages")]],
         ),
     ]
 
 
-def _render_steer_md(d: Mapping[str, Any], lines: list[str]) -> None:
+def _render_steer_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     lines += [
-        f"- **Neuron:** `{d.get('ref')}` | **Dose:** {_fmt(d.get('dose'))} | **Prompt:** `{d.get('prompt')}`",
+        f"- **Neuron:** {ctx.code(d.get('ref'))} | **Dose:** {ctx.fmt(d.get('dose'))} | **Prompt:** {ctx.code(d.get('prompt'))}",
         "",
-        _md_table(
+        ctx.table(
             ["Dose", "Top-1 Token", "Generated Continuation"],
             [
                 [r.get("dose"), (r.get("top") or [["n/a", 0.0]])[0][0], str(r.get("text", ""))[:120]]
@@ -302,14 +327,14 @@ def _render_steer_md(d: Mapping[str, Any], lines: list[str]) -> None:
     ]
 
 
-def _render_verify_md(d: Mapping[str, Any], lines: list[str]) -> None:
+def _render_verify_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     eq = d.get("equality") or {}
     ctl = d.get("controls")
     lines += [
-        f"- **Procedure:** `{d.get('procedure')}` | **Verified:** `{_fmt(d.get('verified'))}`",
-        f"- **Fingerprints:** `{str(eq.get('fingerprint_before', ''))[:16]}` -> `{str(eq.get('fingerprint_after', ''))[:16]}`",
+        f"- **Procedure:** {ctx.code(d.get('procedure'))} | **Verified:** {ctx.code(ctx.fmt(d.get('verified')))}",
+        f"- **Fingerprints:** {ctx.code(str(eq.get('fingerprint_before', ''))[:16])} -> {ctx.code(str(eq.get('fingerprint_after', ''))[:16])}",
         "",
-        _md_table(
+        ctx.table(
             ["Equal", "Max |logit diff|", "Tolerance", "Edit effect", "Restored", "Dtype"],
             [[eq.get("equal"), eq.get("max_abs_diff"), eq.get("tolerance"), eq.get("edit_effect"), eq.get("restored"), eq.get("dtype")]],
         ),
@@ -319,47 +344,49 @@ def _render_verify_md(d: Mapping[str, Any], lines: list[str]) -> None:
             "",
             "## Matched Random Controls",
             "",
-            _md_table(
+            ctx.table(
                 ["KL", "Delta loss", "Rank", "p-value"],
                 [[ctl.get("kl"), ctl.get("delta_loss"), ctl.get("rank"), ctl.get("p")]],
             ),
         ]
 
 
-def _render_oscilloscope_md(d: Mapping[str, Any], lines: list[str]) -> None:
+def _render_oscilloscope_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     m = d.get("unembed_meter") or {}
+    neuron_tag = f"L{d.get('layer')} N{d.get('neuron')} {d.get('pole', '+')}"
     lines += [
-        f"- **Model:** `{d.get('model')}` ({d.get('family')}) | **Neuron:** `L{d.get('layer')} N{d.get('neuron')} {d.get('pole', '+')}`",
-        f"- **Channel selectivity:** `{d.get('channel_selectivity')}` | **Reconstruction max |err|:** {_fmt(d.get('reconstruction_max_abs_err'))}",
-        f"- **Pos-0 sink:** {_fmt(d.get('is_pos0_sink'))} ({_fmt(d.get('pos0_to_body_peak_ratio'))}x body peak)",
+        f"- **Model:** {ctx.code(d.get('model'))} ({ctx.text(d.get('family'))}) | **Neuron:** {ctx.code(neuron_tag)}",
+        f"- **Channel selectivity:** {ctx.code(d.get('channel_selectivity'))} | **Reconstruction max |err|:** {ctx.fmt(d.get('reconstruction_max_abs_err'))}",
+        f"- **Pos-0 sink:** {ctx.fmt(d.get('is_pos0_sink'))} ({ctx.fmt(d.get('pos0_to_body_peak_ratio'))}x body peak)",
         "",
         "## Unembedding Meter",
         "",
-        _md_table(
+        ctx.table(
             ["Output role", "Write norm", "eta_u", "Layer pct", "Vocab kurtosis", "Radial share"],
             [[m.get("output_role"), m.get("write_norm"), m.get("eta_u"), m.get("eta_u_layer_pct"), m.get("vocab_kurtosis"), m.get("radial_share")]],
         ),
     ]
 
 
-def _render_decompose_md(d: Mapping[str, Any], lines: list[str]) -> None:
+def _render_decompose_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     if "roles" in d and isinstance(d["roles"], Mapping):
         lines += [f"- **Multi-role decomposition:** {len(d['roles'])} roles", ""]
         rows = []
         for name, rd in d["roles"].items():
             rows.append([name, rd.get("target_layer"), rd.get("heldout_auroc"), rd.get("mlp_proj_fraction"),
                          rd.get("privileged_basis_gap"), rd.get("passes_privilege_gate")])
-        lines.append(_md_table(["Role", "Layer", "Held-out AUROC", "MLP share", "Priv-basis gap", "Gate PASS"], rows))
+        lines.append(ctx.table(["Role", "Layer", "Held-out AUROC", "MLP share", "Priv-basis gap", "Gate PASS"], rows))
         return
     conds = d.get("conditions") or {}
     lines += [
-        f"- **Model:** `{d.get('model')}` | **Layer:** {d.get('target_layer')} ({d.get('scope')}, {d.get('position')})",
-        f"- **Held-out AUROC:** {_fmt(d.get('heldout_auroc'))} | **MLP share:** {_fmt(d.get('mlp_proj_fraction'))} | "
-        f"**Privilege gate:** {_fmt(d.get('passes_privilege_gate'))}",
+        f"- **Model:** {ctx.code(d.get('model'))} | **Layer:** {ctx.fmt(d.get('target_layer'))} "
+        f"({ctx.text(d.get('scope'))}, {ctx.text(d.get('position'))})",
+        f"- **Held-out AUROC:** {ctx.fmt(d.get('heldout_auroc'))} | **MLP share:** {ctx.fmt(d.get('mlp_proj_fraction'))} | "
+        f"**Privilege gate:** {ctx.fmt(d.get('passes_privilege_gate'))}",
         "",
         "## Steering Conditions",
         "",
-        _md_table(
+        ctx.table(
             ["Condition", "Logit cosine", "Logit recovery", "KL recovery", "Unrelated dLoss"],
             [
                 [k, m.get("logit_cosine"), m.get("logit_recovery"), m.get("kl_recovery"), m.get("unrelated_loss_delta")]
@@ -369,12 +396,13 @@ def _render_decompose_md(d: Mapping[str, Any], lines: list[str]) -> None:
     ]
 
 
-def _render_interactions_md(d: Mapping[str, Any], kind: str, lines: list[str]) -> None:
+def _render_interactions_md(ctx: _RenderCtx, d: Mapping[str, Any], kind: str, lines: list[str]) -> None:
     if kind == "interactions_coupled":
         lines += [
-            f"- **Layers:** L{d.get('src_layer')} ({d.get('pole', '+')}) -> L{d.get('dst_layer')} | **Metric:** `{d.get('metric')}`",
+            f"- **Layers:** L{ctx.fmt(d.get('src_layer'))} ({ctx.text(d.get('pole', '+'))}) -> "
+            f"L{ctx.fmt(d.get('dst_layer'))} | **Metric:** {ctx.code(d.get('metric'))}",
             "",
-            _md_table(
+            ctx.table(
                 ["Source", "Target", "Cos score", "z-score", "Effect"],
                 [[p.get("source"), p.get("target"), p.get("cos_score"), p.get("z_score"), p.get("effect_type")]
                  for p in (d.get("pairs") or [])[:20]],
@@ -382,9 +410,9 @@ def _render_interactions_md(d: Mapping[str, Any], kind: str, lines: list[str]) -
         ]
         return
     lines += [
-        f"- **Pair:** `{d.get('neuron_a')}` x `{d.get('neuron_b')}` | **Classification:** `{d.get('classification')}`",
+        f"- **Pair:** {ctx.code(d.get('neuron_a'))} x {ctx.code(d.get('neuron_b'))} | **Classification:** {ctx.code(d.get('classification'))}",
         "",
-        _md_table(
+        ctx.table(
             ["KL_A", "KL_B", "KL_AB", "KL_int", "p_int", "Norm KL_int", "p_norm"],
             [[d.get("kl_a"), d.get("kl_b"), d.get("kl_ab"), d.get("kl_interaction"), d.get("p_interaction"),
               d.get("normalized_kl_interaction"), d.get("p_normalized_interaction")]],
@@ -392,14 +420,17 @@ def _render_interactions_md(d: Mapping[str, Any], kind: str, lines: list[str]) -
     ]
 
 
-def _render_scan_md(d: Mapping[str, Any], lines: list[str]) -> None:
+def _render_scan_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     mode = d.get("scan_mode", "weight")
-    lines += [f"- **Model:** `{d.get('model')}` | **Mode:** `{mode}` | **Layers:** `{d.get('layers')}`", ""]
+    lines += [
+        f"- **Model:** {ctx.code(d.get('model'))} | **Mode:** {ctx.code(mode)} | **Layers:** {ctx.code(d.get('layers'))}",
+        "",
+    ]
     if mode == "weight":
         lines.append("## Entropy-Null Candidates")
         lines.append("")
         lines.append(
-            _md_table(
+            ctx.table(
                 ["Layer", "Neuron", "eta_u", "eta_u pct", "Write norm", "Write z", "Kurtosis"],
                 [
                     [c.get("layer"), c.get("neuron"), c.get("eta_u"), c.get("eta_u_layer_pct"),
@@ -410,12 +441,12 @@ def _render_scan_md(d: Mapping[str, Any], lines: list[str]) -> None:
         )
     elif mode == "contrastive":
         lines += [
-            f"- **Split:** train {d.get('n_pos_train')}+{d.get('n_neg_train')} / "
-            f"eval {d.get('n_pos_eval')}+{d.get('n_neg_eval')} | **Permutations:** {d.get('n_perm')}",
-            f"- **Split hashes:** train `{str(d.get('train_split_sha256', ''))[:16]}` / "
-            f"eval `{str(d.get('eval_split_sha256', ''))[:16]}`",
+            f"- **Split:** train {ctx.fmt(d.get('n_pos_train'))}+{ctx.fmt(d.get('n_neg_train'))} / "
+            f"eval {ctx.fmt(d.get('n_pos_eval'))}+{ctx.fmt(d.get('n_neg_eval'))} | **Permutations:** {ctx.fmt(d.get('n_perm'))}",
+            f"- **Split hashes:** train {ctx.code(str(d.get('train_split_sha256', ''))[:16])} / "
+            f"eval {ctx.code(str(d.get('eval_split_sha256', ''))[:16])}",
             "",
-            _md_table(
+            ctx.table(
                 ["Layer", "Neuron", "Pole", "Train d", "Eval d", "Eval AUROC", "p_perm", "p_perm (Holm)"],
                 [
                     [c.get("layer"), c.get("neuron"), c.get("pole"), c.get("train_cohens_d"),
@@ -426,10 +457,10 @@ def _render_scan_md(d: Mapping[str, Any], lines: list[str]) -> None:
         ]
     else:
         lines += [
-            f"- **Passages:** {d.get('n_texts')} ({d.get('n_body_tokens')} body tokens) | "
+            f"- **Passages:** {ctx.fmt(d.get('n_texts'))} ({ctx.fmt(d.get('n_body_tokens'))} body tokens) | "
             f"**Pos-0 sinks:** {len(d.get('pos0_sinks') or [])} | **Dead neurons:** {len(d.get('dead_neurons') or [])}",
             "",
-            _md_table(
+            ctx.table(
                 ["Layer", "Neuron", "Body kurtosis", "Body crest", "Pos0/body ratio", "Pos0 sink"],
                 [
                     [c.get("layer"), c.get("neuron"), c.get("body_kurtosis"), c.get("body_crest"),
@@ -440,12 +471,12 @@ def _render_scan_md(d: Mapping[str, Any], lines: list[str]) -> None:
         ]
 
 
-def _render_erasure_md(d: Mapping[str, Any], lines: list[str]) -> None:
+def _render_erasure_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     lines += [
-        f"- **Model:** `{d.get('model')}` | **Layer:** {d.get('layer')} | **Strength:** {_fmt(d.get('strength'))} | "
-        f"**Controls:** {d.get('n_controls')}",
+        f"- **Model:** {ctx.code(d.get('model'))} | **Layer:** {ctx.fmt(d.get('layer'))} | "
+        f"**Strength:** {ctx.fmt(d.get('strength'))} | **Controls:** {ctx.fmt(d.get('n_controls'))}",
         "",
-        _md_table(
+        ctx.table(
             ["Held-out AUROC", "Proj RMS drop", "Target KL", "p_target", "Collateral KL", "Selectivity", "p_selectivity"],
             [[d.get("heldout_auroc", d.get("heldout_auroc_before")), d.get("projection_drop_fraction"),
               d.get("target_kl"), d.get("p_target_kl"), d.get("collateral_kl"), d.get("selectivity_ratio"),
@@ -458,7 +489,7 @@ def _render_erasure_md(d: Mapping[str, Any], lines: list[str]) -> None:
             "",
             "## Compiled Weight Check",
             "",
-            _md_table(
+            ctx.table(
                 ["Equal", "MLP hook max diff", "Leakage before", "Leakage after", "Restored"],
                 [[cc.get("equal"), cc.get("mlp_hook_max_abs_diff"), cc.get("write_leakage_before"),
                   cc.get("write_leakage_after"), cc.get("restored")]],
@@ -466,16 +497,17 @@ def _render_erasure_md(d: Mapping[str, Any], lines: list[str]) -> None:
         ]
 
 
-def _render_trajectory_md(d: Mapping[str, Any], lines: list[str]) -> None:
+def _render_trajectory_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     mode = d.get("trajectory_mode", "clean")
-    lines += [f"- **Model:** `{d.get('model')}` | **Mode:** `{mode}` | **Layers:** {d.get('n_layers')}", ""]
+    lines += [f"- **Model:** {ctx.code(d.get('model'))} | **Mode:** {ctx.code(mode)} | **Layers:** {ctx.fmt(d.get('n_layers'))}", ""]
     if mode == "steered":
         rec = d.get("recipe") or {}
         lines += [
-            f"- **Recipe:** `{rec.get('canonical', 'n/a')}` | **Causality barrier (< L{d.get('min_edited_layer')}):** "
-            f"`{_fmt(d.get('causality_barrier_ok'))}` (max pre-edit KL {_fmt(d.get('max_pre_edit_kl'))})",
+            f"- **Recipe:** {ctx.code(rec.get('canonical', 'n/a'))} | "
+            f"**Causality barrier (< L{ctx.fmt(d.get('min_edited_layer'))}):** "
+            f"{ctx.code(ctx.fmt(d.get('causality_barrier_ok')))} (max pre-edit KL {ctx.fmt(d.get('max_pre_edit_kl'))})",
             "",
-            _md_table(
+            ctx.table(
                 ["Layer", "KL(clean||steered)", "JS", "dH", "dNLL", "Top-1 flip", "||dr||"],
                 [
                     [p.get("layer"), p.get("kl_clean_to_steered"), p.get("js_clean_to_steered"),
@@ -487,14 +519,14 @@ def _render_trajectory_md(d: Mapping[str, Any], lines: list[str]) -> None:
     elif mode == "token_grid":
         tokens = d.get("tokens") or []
         grid = d.get("grid") or []
-        lines += [f"- **Tokens ({len(tokens)}):** `{' '.join(str(t) for t in tokens[:24])}`", ""]
+        lines += [f"- **Tokens ({len(tokens)}):** {ctx.code(' '.join(str(t) for t in tokens[:24]))}", ""]
         cols = ["Layer"] + [f"t{i}" for i in range(min(8, len(tokens)))]
-        rows = [[f"L{row[0].get('layer')}"] + [f"{c.get('top1_token')} ({_fmt(c.get('top1_prob'), 2)})" for c in row[:8]]
+        rows = [[f"L{row[0].get('layer')}"] + [f"{c.get('top1_token')} ({ctx.fmt(c.get('top1_prob'), 2)})" for c in row[:8]]
                 for row in grid if row]
-        lines.append(_md_table(cols, rows))
+        lines.append(ctx.table(cols, rows))
     else:
         lines.append(
-            _md_table(
+            ctx.table(
                 ["Layer", "NLL", "Entropy", "KL->final", "JS->final", "Top-1 agree", "Median ||r||"],
                 [
                     [p.get("layer"), p.get("nll"), p.get("entropy"), p.get("kl_to_final"),
@@ -505,33 +537,80 @@ def _render_trajectory_md(d: Mapping[str, Any], lines: list[str]) -> None:
         )
 
 
-def _render_compare_md(d: Mapping[str, Any], lines: list[str]) -> None:
+def _render_compare_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
+    la = ctx.text(d.get("label_a", "A"))
+    lb = ctx.text(d.get("label_b", "B"))
     lines += [
-        f"- **Kind:** `{d.get('compared_kind')}` | **Runs:** `{d.get('label_a')}` vs `{d.get('label_b')}`",
-        f"- **Exact match:** {_fmt(d.get('exact_match'))} | **Numeric match:** {_fmt(d.get('numeric_match'))} | "
-        f"**Max |delta|:** {_fmt(d.get('max_abs_delta'))} | **Sign changes:** {d.get('n_sign_changes', 0)} | "
-        f"**Verdict changes:** {d.get('n_verdict_changes', 0)}",
+        f"- **Kind:** {ctx.code(d.get('compared_kind'))} | **Runs:** {ctx.code(d.get('label_a'))} vs {ctx.code(d.get('label_b'))}",
+        f"- **Exact match:** {ctx.fmt(d.get('exact_match'))} | **Numeric match:** {ctx.fmt(d.get('numeric_match'))} | "
+        f"**Max |delta|:** {ctx.fmt(d.get('max_abs_delta'))} | **Sign changes:** {ctx.fmt(d.get('n_sign_changes', 0))} | "
+        f"**Verdict changes:** {ctx.fmt(d.get('n_verdict_changes', 0))}",
     ]
     sdiffs = d.get("setting_diffs") or []
     if sdiffs:
         lines += ["", "## Setting & Provenance Differences", ""]
-        lines.append(_md_table(["Field", str(d.get("label_a", "A")), str(d.get("label_b", "B"))],
-                               [[s.get("field"), s.get("a"), s.get("b")] for s in sdiffs]))
+        lines.append(ctx.table(["Field", la, lb], [[s.get("field"), s.get("a"), s.get("b")] for s in sdiffs]))
     vdiffs = d.get("verdict_changes") or []
     if vdiffs:
         lines += ["", "## Verdict Changes", ""]
-        lines.append(_md_table(["Field", str(d.get("label_a", "A")), str(d.get("label_b", "B"))],
-                               [[v.get("field"), v.get("a"), v.get("b")] for v in vdiffs]))
+        lines.append(ctx.table(["Field", la, lb], [[v.get("field"), v.get("a"), v.get("b")] for v in vdiffs]))
     mdiffs = d.get("metric_diffs") or []
     if mdiffs:
         lines += ["", "## Numeric Metric Diffs", ""]
         lines.append(
-            _md_table(
-                ["Metric", str(d.get("label_a", "A")), str(d.get("label_b", "B")), "Delta", "Rel delta", "Sign flip"],
+            ctx.table(
+                ["Metric", la, lb, "Delta", "Rel delta", "Sign flip"],
                 [[m.get("name"), m.get("a"), m.get("b"), m.get("delta"), m.get("rel_delta"), m.get("sign_changed")]
                  for m in mdiffs[:40]],
             )
         )
+
+
+def _render_markdown_impl(
+    data: Mapping[str, Any],
+    kind: str,
+    *,
+    title: str | None = None,
+    escape_html: bool = True,
+) -> str:
+    ctx = _RenderCtx(escape_html=escape_html)
+    heading = title or f"Assay Report: {kind.replace('_', ' ')}"
+    lines: list[str] = [f"# {ctx.text(heading)}", ""]
+
+    if kind == "audit":
+        _render_audit_md(ctx, data, lines)
+    elif kind == "transplant":
+        _render_transplant_md(ctx, data, lines)
+    elif kind == "phase_curve":
+        _render_phase_curve_md(ctx, data, lines)
+    elif kind == "phase_landscape":
+        _render_phase_landscape_md(ctx, data, lines)
+    elif kind == "ablate":
+        _render_ablate_md(ctx, data, lines)
+    elif kind == "steer":
+        _render_steer_md(ctx, data, lines)
+    elif kind == "verify":
+        _render_verify_md(ctx, data, lines)
+    elif kind == "oscilloscope":
+        _render_oscilloscope_md(ctx, data, lines)
+    elif kind == "decompose":
+        _render_decompose_md(ctx, data, lines)
+    elif kind in ("interactions_coupled", "interactions_synergy"):
+        _render_interactions_md(ctx, data, kind, lines)
+    elif kind == "scan":
+        _render_scan_md(ctx, data, lines)
+    elif kind == "erasure":
+        _render_erasure_md(ctx, data, lines)
+    elif kind == "trajectory":
+        _render_trajectory_md(ctx, data, lines)
+    elif kind == "compare":
+        _render_compare_md(ctx, data, lines)
+    else:
+        rows = [[k, v] for k, v in data.items() if not isinstance(v, (dict, list))]
+        lines.append(ctx.table(["Field", "Value"], rows))
+
+    _append_warnings_caveat(ctx, lines, data)
+    return "\n".join(lines).rstrip() + "\n"
 
 
 def render_markdown_report(
@@ -539,46 +618,14 @@ def render_markdown_report(
     *,
     title: str | None = None,
 ) -> str:
-    """Render any saved ``assay --json`` payload (or result object) as understated technical Markdown."""
+    """Render any saved ``assay --json`` payload (or result object) as understated technical Markdown.
+
+    Escapes raw HTML angle brackets in interpolated payload fields, titles, warnings, and caveats so rendered Markdown
+    does not pass through active HTML tags when viewed in permissive renderers.
+    """
     data = load_result_json(result)
     kind = detect_report_kind(data)
-    heading = title or f"Assay Report: {kind.replace('_', ' ')}"
-    lines: list[str] = [f"# {heading}", ""]
-
-    if kind == "audit":
-        _render_audit_md(data, lines)
-    elif kind == "transplant":
-        _render_transplant_md(data, lines)
-    elif kind == "phase_curve":
-        _render_phase_curve_md(data, lines)
-    elif kind == "phase_landscape":
-        _render_phase_landscape_md(data, lines)
-    elif kind == "ablate":
-        _render_ablate_md(data, lines)
-    elif kind == "steer":
-        _render_steer_md(data, lines)
-    elif kind == "verify":
-        _render_verify_md(data, lines)
-    elif kind == "oscilloscope":
-        _render_oscilloscope_md(data, lines)
-    elif kind == "decompose":
-        _render_decompose_md(data, lines)
-    elif kind in ("interactions_coupled", "interactions_synergy"):
-        _render_interactions_md(data, kind, lines)
-    elif kind == "scan":
-        _render_scan_md(data, lines)
-    elif kind == "erasure":
-        _render_erasure_md(data, lines)
-    elif kind == "trajectory":
-        _render_trajectory_md(data, lines)
-    elif kind == "compare":
-        _render_compare_md(data, lines)
-    else:
-        rows = [[k, v] for k, v in data.items() if not isinstance(v, (dict, list))]
-        lines.append(_md_table(["Field", "Value"], rows))
-
-    _append_warnings_caveat(lines, data)
-    return "\n".join(lines).rstrip() + "\n"
+    return _render_markdown_impl(data, kind, title=title, escape_html=True)
 
 
 # ============================================================================ standalone HTML renderer
@@ -654,7 +701,7 @@ def render_html_report(
     data = load_result_json(result)
     kind = detect_report_kind(data)
     page_title = title or f"Assay Report: {kind.replace('_', ' ')}"
-    md = render_markdown_report(data, title=page_title)
+    md = _render_markdown_impl(data, kind, title=page_title, escape_html=False)
     md_lines = md.splitlines()
 
     body: list[str] = []
@@ -708,6 +755,8 @@ def render_html_report(
         "<head>\n"
         '<meta charset="utf-8">\n'
         '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        '<meta http-equiv="Content-Security-Policy" '
+        "content=\"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none';\">\n"
         f"<title>{_esc(page_title)}</title>\n"
         f"<style>\n{_HTML_STYLE}\n</style>\n"
         "</head>\n"
