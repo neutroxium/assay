@@ -1,0 +1,113 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Assay system architecture pipeline: Checkpoint and LoRA to Family Adapter to Batched Engine and Reversible Hooks to Matched Null Controls to Strict JSON, Workbench, and Reports">
+  <defs>
+    <linearGradient id="arch-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#111822"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#4f8fd0"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1200" height="320" rx="10" fill="url(#arch-bg)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="318.5" rx="9.5" fill="none" stroke="#253244" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="36" y="34" fill="#7fadde" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" letter-spacing="1.8">SYSTEM PIPELINE  ·  ONE-WAY ARCHITECTURE</text>
+  <text x="1164" y="34" text-anchor="end" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">web -&gt; cli -&gt; analysis -&gt; core</text>
+  <line x1="36" y1="46" x2="1164" y2="46" stroke="#1e293b" stroke-width="1"/>
+
+  <!-- 5 Pipeline Stages (width 196 each, gap 36; 36 + 5*196 + 4*36 = 1160) -->
+  <!-- Stage 1 -->
+  <g transform="translate(36, 70)">
+    <rect x="0" y="0" width="196" height="148" rx="6" fill="#131c28" stroke="#2d4057" stroke-width="1.2"/>
+    <rect x="0" y="0" width="196" height="4" rx="2" fill="#4f8fd0"/>
+    <text x="14" y="25" fill="#7fadde" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="1">01 · INPUT</text>
+    <text x="14" y="48" fill="#f1f5f9" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="14.5" font-weight="600">Checkpoint / LoRA</text>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#94a3b8">
+      <text x="14" y="76">• Safetensors default</text>
+      <text x="14" y="96">• Header preflight</text>
+      <text x="14" y="116">• Pure LoRA merge</text>
+      <text x="14" y="136">• HF / local / wrap</text>
+    </g>
+  </g>
+  <line x1="234" y1="144" x2="266" y2="144" stroke="#4f8fd0" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- Stage 2 -->
+  <g transform="translate(268, 70)">
+    <rect x="0" y="0" width="196" height="148" rx="6" fill="#131c28" stroke="#2d4057" stroke-width="1.2"/>
+    <rect x="0" y="0" width="196" height="4" rx="2" fill="#4f8fd0"/>
+    <text x="14" y="25" fill="#7fadde" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="1">02 · ADAPTER</text>
+    <text x="14" y="48" fill="#f1f5f9" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="14.5" font-weight="600">Family Adapter</text>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#94a3b8">
+      <text x="14" y="76">• 12 model families</text>
+      <text x="14" y="96">• Gated &amp; Conv1D MLP</text>
+      <text x="14" y="116">• Post-MLP norms</text>
+      <text x="14" y="136">• Looped pass steps</text>
+    </g>
+  </g>
+  <line x1="466" y1="144" x2="498" y2="144" stroke="#4f8fd0" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- Stage 3 -->
+  <g transform="translate(500, 70)">
+    <rect x="0" y="0" width="196" height="148" rx="6" fill="#131c28" stroke="#3b5a7d" stroke-width="1.4"/>
+    <rect x="0" y="0" width="196" height="4" rx="2" fill="#e05a47"/>
+    <text x="14" y="25" fill="#e88374" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="1">03 · ENGINE</text>
+    <text x="14" y="48" fill="#f1f5f9" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="14.5" font-weight="600">Batched &amp; Reversible</text>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#94a3b8">
+      <text x="14" y="76">• Prefix layer cache</text>
+      <text x="14" y="96">• Chunked unembed</text>
+      <text x="14" y="116">• Reversible hooks</text>
+      <text x="14" y="136">• Compiled weights</text>
+    </g>
+  </g>
+  <line x1="698" y1="144" x2="730" y2="144" stroke="#4f8fd0" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- Stage 4 -->
+  <g transform="translate(732, 70)">
+    <rect x="0" y="0" width="196" height="148" rx="6" fill="#131c28" stroke="#2d4057" stroke-width="1.2"/>
+    <rect x="0" y="0" width="196" height="4" rx="2" fill="#2f9e6e"/>
+    <text x="14" y="25" fill="#6fbb94" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="1">04 · FALSIFICATION</text>
+    <text x="14" y="48" fill="#f1f5f9" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="14.5" font-weight="600">Matched Nulls</text>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#94a3b8">
+      <text x="14" y="76">• Random neurons</text>
+      <text x="14" y="96">• Haar rotations</text>
+      <text x="14" y="116">• Ortho / Permuted</text>
+      <text x="14" y="136">• Holm &amp; 95% CIs</text>
+    </g>
+  </g>
+  <line x1="930" y1="144" x2="962" y2="144" stroke="#4f8fd0" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+  <!-- Stage 5 -->
+  <g transform="translate(964, 70)">
+    <rect x="0" y="0" width="200" height="148" rx="6" fill="#131c28" stroke="#2d4057" stroke-width="1.2"/>
+    <rect x="0" y="0" width="200" height="4" rx="2" fill="#4f8fd0"/>
+    <text x="14" y="25" fill="#7fadde" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="1">05 · ARTIFACTS</text>
+    <text x="14" y="48" fill="#f1f5f9" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="14.5" font-weight="600">JSON / UI / Reports</text>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#94a3b8">
+      <text x="14" y="76">• Strict RFC 8259 JSON</text>
+      <text x="14" y="96">• Local 127.0.0.1 UI</text>
+      <text x="14" y="116">• Markdown &amp; HTML</text>
+      <text x="14" y="136">• Prereg SHA-256</text>
+    </g>
+  </g>
+
+  <!-- Bottom verified invariants bar -->
+  <g transform="translate(36, 240)">
+    <rect x="0" y="0" width="1128" height="54" rx="6" fill="#0b1017" stroke="#223042" stroke-width="1"/>
+    <text x="18" y="21" fill="#7fadde" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="1.2">TESTED INVARIANTS (OFFLINE, ZERO NETWORK)</text>
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#cbd5e1">
+      <text x="18" y="41">Batch/chunk parity &lt; 1e-11 (float64)</text>
+      <text x="292" y="41" fill="#475569">|</text>
+      <text x="310" y="41">Hook == compiled down_proj</text>
+      <text x="514" y="41" fill="#475569">|</text>
+      <text x="532" y="41">SHA-256 bit-for-bit restore</text>
+      <text x="744" y="41" fill="#475569">|</text>
+      <text x="762" y="41">Disjoint calib / eval split</text>
+      <text x="974" y="41" fill="#475569">|</text>
+      <text x="992" y="41">Strict CSP UI</text>
+    </g>
+  </g>
+</svg>
