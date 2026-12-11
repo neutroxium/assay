@@ -837,3 +837,26 @@ def test_per_layer_transplant_profile():
     assert r_on.restored
     d = _strict_json(r_on)
     assert len(d["layer_profile"]) == 3 and d["settings"]["run_layer_profile"] is True
+
+
+def test_component_synergy_joint_attn_plus_mlp():
+    b, t = _pair(n_layers=3)
+    r = T.audit_transplant(
+        b,
+        t,
+        **{**FAST, "run_neuron_transplant": False, "run_depth_quartiles": False, "run_component_synergy": True},
+    )
+    syn = r.component_synergy
+    assert syn is not None and syn.joint_components == ["attn_all", "mlp_all"]
+    # tiny_transplant_pair edits ONLY mlp + attn_o -> joint attn_all + mlp_all recovers 1.0 exactly
+    assert syn.joint_sufficiency.kl_recovery == pytest.approx(1.0, abs=EXACT)
+    assert syn.joint_necessity.kl_knockout == pytest.approx(1.0, abs=EXACT)
+    assert syn.attn_kl_recovery == pytest.approx(r.components["attn_all"].sufficiency.kl_recovery, abs=1e-15)
+    assert syn.mlp_kl_recovery == pytest.approx(r.components["mlp_all"].sufficiency.kl_recovery, abs=1e-15)
+    assert syn.additive_sum_kl_recovery == pytest.approx(syn.attn_kl_recovery + syn.mlp_kl_recovery, abs=1e-15)
+    assert syn.synergy_gap == pytest.approx(syn.joint_sufficiency.kl_recovery - syn.additive_sum_kl_recovery, abs=1e-15)
+    assert syn.synergy_ratio == pytest.approx(syn.joint_sufficiency.kl_recovery / syn.additive_sum_kl_recovery, rel=1e-12)
+    assert r.restored
+    d = _strict_json(r)
+    assert d["component_synergy"]["joint_components"] == ["attn_all", "mlp_all"]
+    assert d["settings"]["run_component_synergy"] is True

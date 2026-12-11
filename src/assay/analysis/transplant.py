@@ -75,6 +75,7 @@ __all__ = [
     "Sufficiency",
     "Necessity",
     "ComponentAudit",
+    "ComponentSynergy",
     "QuartileAudit",
     "LayerTransplantAudit",
     "NeuronTransplant",
@@ -943,6 +944,20 @@ class ComponentAudit:
 
 
 @dataclass
+class ComponentSynergy:
+    """Joint ``attn_all + mlp_all`` transplant compared against the additive sum of individual recoveries."""
+
+    joint_components: list[str]
+    attn_kl_recovery: float
+    mlp_kl_recovery: float
+    additive_sum_kl_recovery: float
+    joint_sufficiency: Sufficiency
+    joint_necessity: Necessity | None
+    synergy_gap: float  # joint_kl_recovery - (attn_kl_recovery + mlp_kl_recovery)
+    synergy_ratio: float | None  # joint_kl_recovery / (attn_kl_recovery + mlp_kl_recovery)
+
+
+@dataclass
 class QuartileAudit:
     quartile: str
     layers: list[int]
@@ -1028,6 +1043,7 @@ class TransplantAuditResult:
     caveat: str
     n_forward_passes: int
     layer_profile: list[LayerTransplantAudit] | None = None
+    component_synergy: ComponentSynergy | None = None
 
     @property
     def restored(self) -> bool:
@@ -1163,6 +1179,7 @@ def audit_transplant(
     run_norm_matched_channels: bool = True,
     run_depth_quartiles: bool = True,
     run_layer_profile: bool = False,
+    run_component_synergy: bool = False,
     run_neuron_transplant: bool = True,
     run_recruitment: bool = True,
     compute_spectral: bool = True,
@@ -1292,6 +1309,27 @@ def audit_transplant(
                 nmc = {"f_min": f_min, "diff_frob": fro, "realised_diff_frob": realised_map,
                        "channels": {c: asdict(r) for c, r in rows.items()}}
 
+    # 1c. component synergy (attn_all + mlp_all joint transplant)
+    comp_syn: ComponentSynergy | None = None
+    if run_component_synergy and "attn_all" in components and "mlp_all" in components:
+        joint_names = list(dict.fromkeys(wd.names("attn_all") + wd.names("mlp_all")))
+        j_suff = suff(joint_names)
+        j_nec = nec(joint_names) if run_necessity else None
+        r_attn = components["attn_all"].sufficiency.kl_recovery
+        r_mlp = components["mlp_all"].sufficiency.kl_recovery
+        add_sum = r_attn + r_mlp
+        ratio = None if abs(add_sum) <= DEN_FLOOR else float(j_suff.kl_recovery / add_sum)
+        comp_syn = ComponentSynergy(
+            joint_components=["attn_all", "mlp_all"],
+            attn_kl_recovery=r_attn,
+            mlp_kl_recovery=r_mlp,
+            additive_sum_kl_recovery=add_sum,
+            joint_sufficiency=j_suff,
+            joint_necessity=j_nec,
+            synergy_gap=float(j_suff.kl_recovery - add_sum),
+            synergy_ratio=ratio,
+        )
+
     # 2. depth quartiles
     quartiles = depth_quartiles(wd.n_layers)
     qa: list[QuartileAudit] = []
@@ -1346,7 +1384,7 @@ def audit_transplant(
         warnings.append("weights were NOT restored bit for bit; discard this run")
     settings = {"k_fracs": fracs, "n_controls": n_controls, "run_necessity": run_necessity,
                 "run_norm_matched_channels": run_norm_matched_channels, "run_depth_quartiles": run_depth_quartiles,
-                "run_layer_profile": run_layer_profile,
+                "run_layer_profile": run_layer_profile, "run_component_synergy": run_component_synergy,
                 "run_neuron_transplant": run_neuron_transplant, "run_recruitment": run_recruitment,
                 "compute_spectral": compute_spectral, "recruitment_passages": recruitment_passages,
                 "chunk_rows": chunk_rows, "loop_steps": sc.loop_steps,
@@ -1360,7 +1398,8 @@ def audit_transplant(
         caveat=_caveat(sc.n_target_prompts, sc.n_target_positions, sc.n_base_texts, n_controls,
                        run_neuron_transplant),
         n_forward_passes=sc.n_passes,
-        layer_profile=layer_prof)
+        layer_profile=layer_prof,
+        component_synergy=comp_syn)
 
 
 # ============================================================================ neuron transplants
