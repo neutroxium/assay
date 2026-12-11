@@ -31,13 +31,19 @@ from assay.core.stats import json_safe
 from .audit import EXPLORATORY, RecipeSpec, _check_finite, heldout_passages, parse_recipe
 
 __all__ = [
+    "MAX_GRID_TOKENS",
     "LayerTrajectoryPoint",
     "LogitTrajectoryResult",
     "SteeredLayerPoint",
     "SteeredTrajectoryResult",
+    "TokenLensCell",
+    "TokenLogitLensGridResult",
     "trace_logit_trajectory",
     "compare_steered_trajectory",
+    "token_logit_lens_grid",
 ]
+
+MAX_GRID_TOKENS = 256
 
 
 class _StopAtLastLayer(Exception):
@@ -400,4 +406,133 @@ def compare_steered_trajectory(
         caveat=caveat,
         dtype=str(h.dtype).replace("torch.", ""),
     )
+
+
+# ============================================================================ per-token logit-lens grid
+@dataclass(frozen=True)
+class TokenLensCell:
+    layer: int
+    token_idx: int
+    input_token: str
+    top1_token: str
+    top1_id: int
+    top1_prob: float
+    entropy: float
+    actual_next_token: str | None = None
+    actual_next_prob: float | None = None
+
+
+@dataclass(frozen=True)
+class TokenLogitLensGridResult:
+    model: str
+    family: str
+    trajectory_mode: str  # "token_grid"
+    text: str
+    recipe: RecipeSpec | None
+    max_tokens: int
+    n_layers: int
+    n_tokens: int
+    tokens: list[str]
+    layers: list[int]
+    grid: list[list[TokenLensCell]]  # [n_layers][n_tokens]
+    caveat: str
+    dtype: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        d = {k: v for k, v in asdict(self).items() if k != "recipe"}
+        out = json_safe(d)
+        out["kind"] = "trajectory"
+        out["recipe"] = None if self.recipe is None else self.recipe.to_dict()
+        return out
+
+
+def token_logit_lens_grid(
+    h: ModelHandle,
+    text: str,
+    *,
+    max_tokens: int = 32,
+    recipe: RecipeSpec | str | None = None,
+    chunk_rows: int = UNEMBED_ROW_CHUNK,
+) -> TokenLogitLensGridResult:
+    """Per-token layerwise logit-lens grid (top-1 token, probability, and entropy at every ``(layer, token)``).
+
+    Bounded by ``max_tokens`` (``1..MAX_GRID_TOKENS``). Optionally applies ``recipe`` to inspect a steered prompt.
+    """
+    cr = _check_chunk_rows(chunk_rows)
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("give a non-empty text")
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or not 1 <= max_tokens <= MAX_GRID_TOKENS:
+        raise ValueError(f"max_tokens must be an integer in [1, {MAX_GRID_TOKENS}], got {max_tokens!r}")
+    spec = _resolve_recipe(h, recipe) if recipe is not None else None
+
+    enc = h.tokenize([text], max_length=max_tokens)
+    inputs = h.model_inputs({"input_ids": enc["input_ids"], "attention_mask": enc["attention_mask"]})
+    sel = inputs["attention_mask"].bool().cpu()
+    real_idx = sel[0].nonzero().flatten()
+    ids = inputs["input_ids"][0, real_idx].cpu().tolist()
+    n_tok = len(ids)
+    if n_tok == 0:
+        raise ValueError("tokenized text is empty")
+    dec = h.tokenizer.decode
+    tokens = [dec([int(i)]) for i in ids]
+
+    ivs = None if spec is None else spec.to_interventions()
+    resids = _capture_layer_residuals(h, inputs, sel, ivs=ivs)
+    n_layers = h.n_layers
+    grid: list[list[TokenLensCell]] = [[] for _ in range(n_layers)]
+
+    for r0 in range(0, n_tok, cr):
+        r1 = min(r0 + cr, n_tok)
+        for L in range(n_layers):
+            lp = torch.log_softmax(unembed_rows(h, resids[L][r0:r1]), dim=-1)
+            probs = lp.exp()
+            top1_vals, top1_ids = probs.max(dim=-1)
+            ent = entropy_rows(lp)
+            for j in range(r1 - r0):
+                t_idx = r0 + j
+                t1_id = int(top1_ids[j])
+                t1_p = float(top1_vals[j])
+                e_val = float(ent[j])
+                if t_idx + 1 < n_tok:
+                    nxt_tok = tokens[t_idx + 1]
+                    nxt_p = float(probs[j, ids[t_idx + 1]])
+                else:
+                    nxt_tok = None
+                    nxt_p = None
+                _check_finite(t1_p, e_val, 0.0 if nxt_p is None else nxt_p)
+                grid[L].append(
+                    TokenLensCell(
+                        layer=L,
+                        token_idx=t_idx,
+                        input_token=tokens[t_idx],
+                        top1_token=dec([t1_id]),
+                        top1_id=t1_id,
+                        top1_prob=t1_p,
+                        entropy=e_val,
+                        actual_next_token=nxt_tok,
+                        actual_next_prob=nxt_p,
+                    )
+                )
+
+    caveat = (
+        f"Per-token logit-lens grid on one prompt ({n_tok} token(s), capped at {max_tokens}) across {n_layers} "
+        f"layer(s){f' under {spec.canonical_str}' if spec is not None else ''}. Descriptive single-prompt "
+        "inspection through the final unembedding. " + EXPLORATORY
+    )
+    return TokenLogitLensGridResult(
+        model=h.name,
+        family=h.family,
+        trajectory_mode="token_grid",
+        text=text,
+        recipe=spec,
+        max_tokens=max_tokens,
+        n_layers=n_layers,
+        n_tokens=n_tok,
+        tokens=tokens,
+        layers=list(range(n_layers)),
+        grid=grid,
+        caveat=caveat,
+        dtype=str(h.dtype).replace("torch.", ""),
+    )
+
 

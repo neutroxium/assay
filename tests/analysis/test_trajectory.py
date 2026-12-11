@@ -10,7 +10,9 @@ import torch
 from assay.analysis.trajectory import (
     LogitTrajectoryResult,
     SteeredTrajectoryResult,
+    TokenLogitLensGridResult,
     compare_steered_trajectory,
+    token_logit_lens_grid,
     trace_logit_trajectory,
 )
 from assay.core.engine import entropy_rows, next_ids, next_token_sel
@@ -104,4 +106,36 @@ def test_compare_steered_trajectory_causality_barrier_and_final_layer_parity(fam
     payload = r.to_dict()
     assert payload["kind"] == "trajectory" and payload["causality_barrier_ok"] is True
     json.dumps(payload, allow_nan=False)
+
+
+def test_token_logit_lens_grid_bounds_and_final_layer_parity():
+    h = tiny_model("qwen3", dtype="float64", n_layers=3, d_model=32, d_mlp=64)
+    text = "The quick brown fox jumps over the lazy dog in the quiet meadow."
+    g = token_logit_lens_grid(h, text, max_tokens=12, chunk_rows=4)
+    assert isinstance(g, TokenLogitLensGridResult)
+    assert g.n_layers == 3 and g.n_tokens == 12
+    assert len(g.grid) == 3 and all(len(row) == 12 for row in g.grid)
+    assert g.grid[-1][-1].actual_next_prob is None
+    assert g.grid[-1][0].actual_next_prob is not None
+
+    # Final layer matches full model softmax probabilities
+    enc = h.tokenize([text], max_length=12)
+    with torch.no_grad():
+        probs = torch.softmax(h.model(**enc, use_cache=False).logits[0].double().cpu(), dim=-1)
+    for t_idx in range(12):
+        cell = g.grid[-1][t_idx]
+        ref_id = int(probs[t_idx].argmax())
+        ref_p = float(probs[t_idx, ref_id])
+        assert cell.top1_id == ref_id
+        assert cell.top1_prob == pytest.approx(ref_p, abs=1e-11)
+
+    # Steered grid works and rejects out-of-range max_tokens
+    gs = token_logit_lens_grid(h, text, max_tokens=8, recipe="L1 N3 +1.0")
+    assert gs.recipe is not None and gs.n_tokens == 8
+    json.dumps(gs.to_dict(), allow_nan=False)
+    with pytest.raises(ValueError, match="max_tokens"):
+        token_logit_lens_grid(h, text, max_tokens=0)
+    with pytest.raises(ValueError, match="max_tokens"):
+        token_logit_lens_grid(h, text, max_tokens=999)
+
 
