@@ -66,6 +66,7 @@ _CONTENT_TYPES = {".html": "text/html; charset=utf-8", ".css": "text/css; charse
 _STATIC_FILES = frozenset({"index.html", "app.css", "app.js", "charts.js"})
 _JOB_PATH = re.compile(r"/api/jobs/([0-9a-f]{16})")
 _CANCEL_PATH = re.compile(r"/api/jobs/([0-9a-f]{16})/cancel")
+_JOB_ID_RE = re.compile(r"^[0-9a-f]{16}$")
 
 
 def _reject_constant(name: str) -> None:
@@ -265,7 +266,7 @@ class _Handler(BaseHTTPRequestHandler):
             return
         path = self._path()
         cancel = _CANCEL_PATH.fullmatch(path)
-        limits = {"/api/run": MAX_RUN_BODY, "/api/inspect-json": MAX_INSPECT_BODY}
+        limits = {"/api/run": MAX_RUN_BODY, "/api/inspect-json": MAX_INSPECT_BODY, "/api/compare": MAX_INSPECT_BODY}
         limit = 1024 if cancel else limits.get(path)
         if limit is None:
             self._error(404, "no such endpoint")
@@ -288,15 +289,18 @@ class _Handler(BaseHTTPRequestHandler):
         if len(raw) != length:
             self._error(400, "the request body ended early")
             return
+        strict_json = path != "/api/inspect-json"
         try:
             body = json.loads(raw.decode("utf-8"),
-                              parse_constant=_reject_constant if path == "/api/run" else None,
-                              parse_float=_parse_finite_float if path == "/api/run" else None)
+                              parse_constant=_reject_constant if strict_json else None,
+                              parse_float=_parse_finite_float if strict_json else None)
         except (UnicodeDecodeError, ValueError, RecursionError):
             self._error(400, "the request body is not valid JSON")
             return
         if path == "/api/run":
             self._run(body)
+        elif path == "/api/compare":
+            self._compare(body)
         else:
             self._inspect(body)
 
@@ -332,6 +336,61 @@ class _Handler(BaseHTTPRequestHandler):
             self._json(200, {"ok": True, "data": json_safe(body)})
         except RecursionError:
             self._error(400, "the JSON is nested too deeply")
+
+    def _resolve_result(self, value: Any, what: str) -> tuple[dict[str, Any], str] | None:
+        """Resolve a 16-hex job id or inline JSON object; file paths are never accepted."""
+        if isinstance(value, str):
+            if not _JOB_ID_RE.fullmatch(value):
+                self._error(400, f"{what} must be a 16-hex job id or a JSON object; file paths are not read over HTTP")
+                return None
+            try:
+                job = self.server.runner.job(value)
+            except KeyError:
+                self._error(404, f"no such job for {what}")
+                return None
+            res = job.get("result")
+            if not isinstance(res, dict):
+                self._error(400, f"job for {what} has no JSON object result yet")
+                return None
+            return res, str(job.get("name") or value)
+        if isinstance(value, dict):
+            return value, what
+        self._error(400, f"{what} must be a 16-hex job id or a JSON object")
+        return None
+
+    def _compare(self, body: Any) -> None:
+        from assay.analysis.compare import compare_runs
+
+        allowed = {"a", "b", "label_a", "label_b", "rtol", "atol"}
+        if not isinstance(body, dict) or set(body) - allowed or "a" not in body or "b" not in body:
+            self._error(400, 'send {"a": <job_id|object>, "b": <job_id|object>}')
+            return
+        ra = self._resolve_result(body["a"], "a")
+        if ra is None:
+            return
+        rb = self._resolve_result(body["b"], "b")
+        if rb is None:
+            return
+        data_a, default_la = ra
+        data_b, default_lb = rb
+        labels: list[str] = []
+        for key, default in (("label_a", default_la), ("label_b", default_lb)):
+            v = body.get(key)
+            if v is None:
+                labels.append(default)
+            elif isinstance(v, str) and len(v) <= 200 and "\x00" not in v:
+                labels.append(sanitize_message(v) or default)
+            else:
+                self._error(400, f"{key} must be a short string")
+                return
+        rtol = body.get("rtol", 1e-9)
+        atol = body.get("atol", 1e-12)
+        try:
+            comp = compare_runs(data_a, data_b, label_a=labels[0], label_b=labels[1], rtol=rtol, atol=atol)
+        except (ValueError, TypeError, RecursionError) as e:
+            self._error(400, str(e))
+            return
+        self._json(200, {"ok": True, "comparison": comp.to_dict()})
 
 
 class WorkbenchServer(ThreadingHTTPServer):

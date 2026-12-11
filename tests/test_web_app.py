@@ -300,7 +300,8 @@ def test_own_origin_is_accepted(server):
 @pytest.mark.parametrize("token", [None, "", "wrong", "é"])
 def test_post_without_the_token_is_403(server, token):
     payload = {"verb": "oscilloscope", "params": {"tiny": True, "ref": "L1 N5 +"}}
-    for path in ["/api/run", "/api/inspect-json", "/api/jobs/0123456789abcdef/cancel", "/api/anything"]:
+    for path in ["/api/run", "/api/inspect-json", "/api/compare", "/api/jobs/0123456789abcdef/cancel",
+                 "/api/anything"]:
         status, body = post(server, path, payload, token=token)
         assert status == 403 and "Token" in body["error"]
     assert not server.runner.jobs()
@@ -312,6 +313,7 @@ def test_token_prefix_is_not_enough(server):
 
 # ---------------------------------------------------------------- bodies, paths, sources
 @pytest.mark.parametrize("path,limit", [("/api/run", MAX_RUN_BODY), ("/api/inspect-json", MAX_INSPECT_BODY),
+                                        ("/api/compare", MAX_INSPECT_BODY),
                                         ("/api/jobs/0123456789abcdef/cancel", 1024)])
 def test_oversized_bodies_are_413(server, path, limit):
     status, body = post(server, path, b"x" * (limit + 1))
@@ -352,7 +354,7 @@ def test_static_path_traversal_is_refused(server, path):
 
 
 def test_get_on_post_endpoints_is_404(server):
-    for path in ["/api/run", "/api/inspect-json", "/api/jobs/0123456789abcdef"]:
+    for path in ["/api/run", "/api/inspect-json", "/api/compare", "/api/jobs/0123456789abcdef"]:
         assert get(server, path)[0] == 404
 
 
@@ -590,6 +592,39 @@ def test_info_verb_families_and_validation(shared):
     assert {"qwen3", "llama", "gpt2", "gemma2", "olmo"} <= names
     gpt2 = finished(shared, "info", {"tiny": True, "family": "gpt2"})
     assert gpt2["status"] == "done" and gpt2["result"]["conv1d"] is True and gpt2["result"]["gated"] is False
+
+
+def test_compare_endpoint_jobs_raw_and_security(shared, tmp_path):
+    j1 = finished(shared, "trajectory", {"tiny": True, "texts": ["The river rose over its banks today."]})
+    j2 = finished(shared, "trajectory", {"tiny": True, "texts": ["The river rose over its banks today."]})
+    j_scan = finished(shared, "scan", {"tiny": True, "mode": "weight", "layers": [0], "k": 3})
+
+    # Identical job IDs -> exact match
+    st, payload = post(shared, "/api/compare", {"a": j1["id"], "b": j2["id"]})
+    assert st == 200 and payload["ok"] is True
+    cmp = payload["comparison"]
+    assert cmp["kind"] == "compare" and cmp["exact_match"] is True and cmp["max_abs_delta"] == 0.0
+
+    # Mixed job id + modified raw JSON payload -> detects exact numeric delta
+    mod = json.loads(json.dumps(j1["result"]))
+    mod["layer_stats"][0]["nll"] = mod["layer_stats"][0]["nll"] + 0.25
+    st, payload = post(shared, "/api/compare", {"a": j1["id"], "b": mod, "label_a": "orig", "label_b": "shifted"})
+    assert st == 200 and payload["comparison"]["exact_match"] is False
+    assert payload["comparison"]["label_a"] == "orig" and payload["comparison"]["label_b"] == "shifted"
+    assert abs(payload["comparison"]["max_abs_delta"] - 0.25) < 1e-9
+
+    # File path strings are never read from disk
+    f = tmp_path / "run.json"
+    f.write_text(json.dumps(j1["result"]), encoding="utf-8")
+    st, err = post(shared, "/api/compare", {"a": str(f), "b": j2["id"]})
+    assert st == 400 and "file paths are not read" in err["error"]
+
+    # Kind mismatch, unknown job id, non-finite JSON, invalid options
+    assert post(shared, "/api/compare", {"a": j1["id"], "b": j_scan["id"]})[0] == 400
+    assert post(shared, "/api/compare", {"a": "0123456789abcdef", "b": j1["id"]})[0] == 404
+    assert post(shared, "/api/compare", b'{"a": {"x": NaN}, "b": {"x": 1}}')[0] == 400
+    assert post(shared, "/api/compare", {"a": j1["id"]})[0] == 400
+    assert post(shared, "/api/compare", {"a": j1["id"], "b": j2["id"], "rtol": -1})[0] == 400
 
 
 def test_the_model_is_loaded_once_and_reused(shared):
