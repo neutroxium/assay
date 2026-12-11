@@ -9,7 +9,9 @@ assay result payloads: ``audit``, ``transplant``, ``phase_curve``, ``phase_lands
 
 from __future__ import annotations
 
+import html
 import json
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ __all__ = [
     "load_result_json",
     "detect_report_kind",
     "render_markdown_report",
+    "render_html_report",
 ]
 
 REPORT_KINDS: tuple[str, ...] = (
@@ -576,3 +579,143 @@ def render_markdown_report(
 
     _append_warnings_caveat(lines, data)
     return "\n".join(lines).rstrip() + "\n"
+
+
+# ============================================================================ standalone HTML renderer
+_HTML_STYLE = """
+:root { color-scheme: light dark; }
+body { font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; line-height: 1.5;
+       margin: 0; padding: 24px; max-width: 980px; color: #1b1f23; background: #ffffff; }
+@media (prefers-color-scheme: dark) {
+  body { color: #e6edf3; background: #0d1117; }
+  table, th, td { border-color: #30363d; }
+  th { background: #161b22; }
+  code { background: #161b22; }
+  .caveat { background: #161b22; border-left-color: #6e7681; }
+}
+h1 { font-size: 1.45rem; margin: 0 0 12px 0; border-bottom: 1px solid #d0d7de; padding-bottom: 8px; }
+h2 { font-size: 1.1rem; margin: 22px 0 8px 0; }
+ul { padding-left: 20px; margin: 6px 0 12px 0; }
+li { margin: 3px 0; }
+code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.9em;
+       background: #f6f8fa; padding: 1px 4px; border-radius: 3px; }
+table { border-collapse: collapse; width: 100%; margin: 10px 0 16px 0; font-size: 0.9rem; }
+th, td { border: 1px solid #d0d7de; padding: 6px 8px; text-align: left; vertical-align: top; }
+th { background: #f6f8fa; font-weight: 600; }
+p { margin: 8px 0; }
+.caveat { background: #f6f8fa; border-left: 3px solid #8c959f; padding: 10px 12px; font-size: 0.92rem; }
+""".strip()
+
+_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_INLINE_BOLD_RE = re.compile(r"\*\*([^*]+)\*\*")
+
+
+def _esc(text: str) -> str:
+    return html.escape(text, quote=True)
+
+
+def _inline_html(raw: str) -> str:
+    """Escape raw text FIRST, then render only minimal safe inline ``code`` and **bold** spans."""
+    escaped = _esc(raw)
+    escaped = _INLINE_CODE_RE.sub(lambda m: f"<code>{m.group(1)}</code>", escaped)
+    escaped = _INLINE_BOLD_RE.sub(lambda m: f"<strong>{m.group(1)}</strong>", escaped)
+    return escaped
+
+
+def _split_md_row(line: str) -> list[str]:
+    inner = line.strip()
+    if inner.startswith("|"):
+        inner = inner[1:]
+    if inner.endswith("|"):
+        inner = inner[:-1]
+    # Split on unescaped pipe characters
+    parts = re.split(r"(?<!\\)\|", inner)
+    return [p.strip().replace(r"\|", "|") for p in parts]
+
+
+def _is_table_sep(line: str) -> bool:
+    s = line.strip()
+    if not (s.startswith("|") and s.endswith("|")):
+        return False
+    cells = _split_md_row(s)
+    return bool(cells) and all(re.fullmatch(r":?-{3,}:?", c) is not None for c in cells)
+
+
+def render_html_report(
+    result: Mapping[str, Any] | str | Path | Any,
+    *,
+    title: str | None = None,
+) -> str:
+    """Render any saved ``assay --json`` payload as a standalone, zero-external-asset HTML5 document.
+
+    Strictly escapes every data string with :func:`html.escape` (``quote=True``), uses inline minimal CSS only, and
+    emits zero ``<script>`` tags and zero external URLs.
+    """
+    data = load_result_json(result)
+    kind = detect_report_kind(data)
+    page_title = title or f"Assay Report: {kind.replace('_', ' ')}"
+    md = render_markdown_report(data, title=page_title)
+    md_lines = md.splitlines()
+
+    body: list[str] = []
+    i = 0
+    in_caveat = False
+    while i < len(md_lines):
+        ln = md_lines[i]
+        stripped = ln.strip()
+        if not stripped:
+            i += 1
+            continue
+        if stripped.startswith("# "):
+            in_caveat = False
+            body.append(f"<h1>{_inline_html(stripped[2:].strip())}</h1>")
+            i += 1
+            continue
+        if stripped.startswith("## "):
+            heading = stripped[3:].strip()
+            in_caveat = heading.lower() == "caveat"
+            body.append(f"<h2>{_inline_html(heading)}</h2>")
+            i += 1
+            continue
+        if stripped.startswith("- "):
+            items: list[str] = []
+            while i < len(md_lines) and md_lines[i].strip().startswith("- "):
+                items.append(f"<li>{_inline_html(md_lines[i].strip()[2:].strip())}</li>")
+                i += 1
+            body.append("<ul>" + "".join(items) + "</ul>")
+            continue
+        if stripped.startswith("|") and i + 1 < len(md_lines) and _is_table_sep(md_lines[i + 1]):
+            headers = _split_md_row(stripped)
+            i += 2
+            rows: list[list[str]] = []
+            while i < len(md_lines) and md_lines[i].strip().startswith("|"):
+                rows.append(_split_md_row(md_lines[i]))
+                i += 1
+            thead = "<thead><tr>" + "".join(f"<th>{_esc(h)}</th>" for h in headers) + "</tr></thead>"
+            tbody_rows = [
+                "<tr>" + "".join(f"<td>{_esc(c)}</td>" for c in r) + "</tr>"
+                for r in rows
+            ]
+            body.append(f"<table>{thead}<tbody>{''.join(tbody_rows)}</tbody></table>")
+            continue
+        para_cls = ' class="caveat"' if in_caveat else ""
+        body.append(f"<p{para_cls}>{_inline_html(stripped)}</p>")
+        i += 1
+
+    return (
+        "<!DOCTYPE html>\n"
+        '<html lang="en">\n'
+        "<head>\n"
+        '<meta charset="utf-8">\n'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">\n'
+        f"<title>{_esc(page_title)}</title>\n"
+        f"<style>\n{_HTML_STYLE}\n</style>\n"
+        "</head>\n"
+        "<body>\n"
+        "<main>\n"
+        + "\n".join(body)
+        + "\n</main>\n"
+        "</body>\n"
+        "</html>\n"
+    )
+

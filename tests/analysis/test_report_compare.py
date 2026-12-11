@@ -12,7 +12,7 @@ from assay.analysis.erasure import causal_erasure_test, extract_concept_directio
 from assay.analysis.interactions import decompose_persona_vector, find_coupled_pairs, measure_pair_synergy
 from assay.analysis.oscilloscope import inspect_neuron_oscilloscope
 from assay.analysis.phase import sweep_dose_phase, sweep_pair_landscape
-from assay.analysis.report import detect_report_kind, render_markdown_report
+from assay.analysis.report import detect_report_kind, render_html_report, render_markdown_report
 from assay.analysis.scan import scan_activation_outliers, scan_contrastive_neurons, scan_weight_neurons
 from assay.analysis.trajectory import compare_steered_trajectory, token_logit_lens_grid, trace_logit_trajectory
 from assay.analysis.transplant import audit_transplant
@@ -81,3 +81,27 @@ def test_render_markdown_report_covers_all_assay_kinds(tmp_path: Path):
     p = tmp_path / "audit.json"
     p.write_text(json.dumps(aud.to_dict(), allow_nan=False), encoding="utf-8")
     assert render_markdown_report(p) == render_markdown_report(aud)
+
+
+def test_render_html_report_is_standalone_and_escapes_xss_payloads():
+    xss_script = "<script>alert('xss')</script>"
+    xss_img = '<img src=x onerror="alert(1)">'
+    xss_style = "</style><script>document.cookie</script>"
+    payload = {
+        "ref": f"L0 N1 + {xss_script}",
+        "prompt": xss_img,
+        "dose": 1.0,
+        "rows": [{"dose": 1.0, "top": [[xss_style, 0.9]], "text": f"{xss_script} {xss_img}"}],
+        "warnings": [f"Warn: {xss_img}"],
+        "caveat": f"Caveat: {xss_style}",
+    }
+    doc = render_html_report(payload, title=f"Report {xss_script}")
+    assert doc.startswith("<!DOCTYPE html>")
+    assert "<script" not in doc.lower()
+    assert "<img" not in doc.lower()
+    assert "http://" not in doc.lower() and "https://" not in doc.lower()
+    assert "&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;" in doc
+    assert "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in doc
+    assert "&lt;/style&gt;&lt;script&gt;document.cookie&lt;/script&gt;" in doc
+    assert "<table>" in doc and "</table>" in doc
+
