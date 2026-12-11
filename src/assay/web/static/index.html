@@ -304,6 +304,7 @@
       <button type="button" role="tab" data-sub="decompose">Decompose</button>
       <button type="button" role="tab" data-sub="interactions_coupled">Coupled pairs</button>
       <button type="button" role="tab" data-sub="interactions_synergy">Pair synergy</button>
+      <button type="button" role="tab" data-sub="info">Model info</button>
     </div>
 
     <form class="panel" data-verb="oscilloscope" data-panel="oscilloscope" autocomplete="off">
@@ -422,6 +423,33 @@
       </div>
       <div class="model-row"></div>
       <div class="actions"><button type="submit">Test synergy</button></div>
+    </form>
+
+    <form class="panel" data-verb="info" data-panel="info" autocomplete="off" hidden>
+      <div class="fields">
+        <label>Family (optional; tiny supports 9+ fixtures)
+          <select data-param="family">
+            <option value="">auto / qwen3</option>
+            <option>qwen3</option>
+            <option>qwen3_5</option>
+            <option>qwen2</option>
+            <option>llama</option>
+            <option>mistral</option>
+            <option>olmo</option>
+            <option>gemma</option>
+            <option>gemma2</option>
+            <option>gemma3</option>
+            <option>gpt2</option>
+            <option>gpt_neox</option>
+            <option>ouro</option>
+          </select>
+        </label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" data-param="list_families" data-kind="flag"> List all registered families (no model load)</label>
+      </div>
+      <div class="model-row"></div>
+      <div class="actions"><button type="submit">Inspect architecture</button></div>
     </form>
     <div class="results" data-results="probe" aria-live="polite"></div>
   </section>

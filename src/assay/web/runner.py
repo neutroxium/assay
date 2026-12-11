@@ -94,6 +94,7 @@ VERBS: dict[str, tuple[tuple[str, ...], tuple[str, ...], dict[str, str], tuple[s
         "strength": "strength", "n_controls": "n_controls", "compile_check": "compile_check"}, ("layer",)),
     "trajectory": (("trajectory",), (), {
         **_COMMON, "recipe": "recipe", "texts": "text", "token_grid": "token_grid", "max_tokens": "max_tokens"}, ()),
+    "info": (("info",), (), {**_COMMON, "family": "family", "list_families": "list_families"}, ()),
 }
 _DECOMPOSE_TEXT_FIELDS = ("pos_texts", "neg_texts", "roles")  # inline replacements for --pos-file / --roles-json
 _CONTRAST_TEXT_FIELDS = ("pos_texts", "neg_texts")  # inline replacements for --pos-file / --neg-file
@@ -294,6 +295,18 @@ def _validate(ns: argparse.Namespace, verb: str) -> None:
             raise cli.CLIError(f"train_frac must lie strictly in (0, 1), got {ns.train_frac!r}")
     elif verb == "trajectory" and ns.recipe:
         ns.recipe = _parse_recipe_text(ns.recipe)
+    elif verb == "info" and ns.family is not None:
+        from assay.core.registry import FAMILIES, FAMILY_ALIASES
+        from assay.core.testing import TINY_FAMILIES
+
+        fam = FAMILY_ALIASES.get(ns.family.lower(), ns.family.lower())
+        if ns.tiny and not ns.list_families:
+            if fam not in TINY_FAMILIES:
+                raise cli.CLIError(
+                    f"unknown tiny family {ns.family!r}; available tiny families: {list(TINY_FAMILIES)}"
+                )
+        elif fam not in FAMILIES:
+            raise cli.CLIError(f"unknown family {ns.family!r}; known: {sorted(FAMILIES)}")
     if verb.startswith("phase"):
         if ns.fluency_wall <= 1.0:
             raise cli.CLIError("fluency_wall must be > 1")

@@ -422,6 +422,7 @@ JOBS = {
               {"kind", "projection_drop_fraction", "target_kl", "compile_check"}),
     "trajectory": ({"tiny": True, "recipe": "L2 N5 +1.0", "texts": ["The river rose over its banks today."]},
                    {"kind", "trajectory_mode", "causality_barrier_ok", "layer_stats"}),
+    "info": ({"tiny": True, "family": "gpt2"}, {"kind", "family", "n_layers", "conv1d"}),
 }
 
 
@@ -436,7 +437,7 @@ def test_job_runs_end_to_end(shared, verb):
     assert job["status"] == "done" and job["exit_code"] == 0, job["error"]
     assert keys <= set(job["result"])
     assert job["name"].startswith(verb.replace("_", " ")) and job["name"].endswith("tiny")
-    assert job["forwards"] > 0 or verb in ("interactions_coupled", "scan")
+    assert job["forwards"] > 0 or verb in ("interactions_coupled", "scan", "info")
     json.dumps(job["result"], allow_nan=False)
     if verb == "transplant":
         integrity = job["result"]["integrity"]
@@ -544,6 +545,16 @@ def test_trajectory_modes_and_recipe_path_security(shared):
                                            "texts": ["The quick brown fox jumps over the lazy dog."]})
     assert grid["status"] == "done" and grid["result"]["trajectory_mode"] == "token_grid"
     assert grid["result"]["n_tokens"] == 10 and len(grid["result"]["grid"]) == 4
+
+
+def test_info_verb_families_and_validation(shared):
+    assert run(shared, "info", {"tiny": True, "family": "nonexistent_arch"})[0] == 400
+    lf = finished(shared, "info", {"list_families": True})
+    assert lf["status"] == "done" and lf["result"]["kind"] == "info"
+    names = {f["name"] for f in lf["result"]["families"]}
+    assert {"qwen3", "llama", "gpt2", "gemma2", "olmo"} <= names
+    gpt2 = finished(shared, "info", {"tiny": True, "family": "gpt2"})
+    assert gpt2["status"] == "done" and gpt2["result"]["conv1d"] is True and gpt2["result"]["gated"] is False
 
 
 def test_the_model_is_loaded_once_and_reused(shared):
