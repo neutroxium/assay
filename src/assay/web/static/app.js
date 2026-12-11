@@ -44,28 +44,95 @@
   const resultsOf = (view) => $(`[data-results="${view}"]`);
   const notice = (message) => h("p", { class: "notice", role: "alert", text: message });
 
-  function exportButton(data, name) {
+  function downloadBlob(content, filename, mimeType) {
+    const url = URL.createObjectURL(new Blob([content], { type: mimeType }));
+    const link = h("a", { href: url, download: filename });
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function fileStem(name) {
+    return String(name || "assay").replace(/\.json$/i, "").replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 80) || "assay";
+  }
+
+  function exportJsonButton(data, name) {
     const button = h("button", { type: "button", class: "button-quiet", text: "Export JSON" });
     button.addEventListener("click", () => {
-      const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2) + "\n"], { type: "application/json" }));
-      const stem = name.replace(/\.json$/i, "").replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 80) || "assay";
-      const link = h("a", { href: url, download: stem + ".json" });
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      downloadBlob(JSON.stringify(data, null, 2) + "\n", fileStem(name) + ".json", "application/json");
     });
+    return button;
+  }
+
+  function exportReportButton(data, name, fmt, label) {
+    const button = h("button", { type: "button", class: "button-quiet", text: label });
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      button.disabled = true;
+      return button;
+    }
+    button.addEventListener("click", async () => {
+      button.disabled = true;
+      const orig = button.textContent;
+      button.textContent = "Exporting…";
+      try {
+        const res = await api("/api/report", JSON.stringify({ format: fmt, data, title: name }));
+        downloadBlob(res.content, res.filename || (fileStem(name) + "." + fmt), res.content_type || "text/plain");
+      } catch (error) {
+        button.title = error.message;
+      } finally {
+        button.textContent = orig;
+        button.disabled = false;
+      }
+    });
+    return button;
+  }
+
+  function serializeChartSvg(svg) {
+    const clone = svg.cloneNode(true);
+    clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    const srcNodes = [svg, ...svg.querySelectorAll("*")];
+    const dstNodes = [clone, ...clone.querySelectorAll("*")];
+    const props = ["fill", "fill-opacity", "stroke", "stroke-width", "stroke-dasharray", "stroke-linejoin",
+      "stroke-linecap", "font-family", "font-size", "font-weight"];
+    for (let i = 0; i < srcNodes.length && i < dstNodes.length; i += 1) {
+      const dst = dstNodes[i];
+      if (dst.classList && dst.classList.contains("hit")) continue;
+      const cs = window.getComputedStyle(srcNodes[i]);
+      for (const prop of props) {
+        const val = cs.getPropertyValue(prop);
+        if (val && val !== "none" && val !== "normal" && val !== "0px") dst.setAttribute(prop, val);
+      }
+      if (cs.getPropertyValue("fill") === "none") dst.setAttribute("fill", "none");
+    }
+    for (const hit of [...clone.querySelectorAll(".hit")]) hit.remove();
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(clone) + "\n";
+  }
+
+  function exportSvgButton(rendered, name) {
+    const button = h("button", { type: "button", class: "button-quiet", text: "Export SVG" });
+    button.addEventListener("click", () => {
+      const svg = $('svg[role="img"]', rendered);
+      if (!svg) return;
+      downloadBlob(serializeChartSvg(svg), fileStem(name) + ".svg", "image/svg+xml");
+    });
+    queueMicrotask(() => { button.hidden = !$('svg[role="img"]', rendered); });
     return button;
   }
 
   function resultBlock(data, name) {
     const kind = detectKind(data);
+    const rendered = renderResult(data);
     return h("div", null,
       h("div", { class: "result-head" },
         h("div", null, h("h2", { text: name }),
           h("p", { class: "subtitle", text: kind === "unknown" ? "unrecognised JSON" : kind.replace(/_/g, " ") })),
-        exportButton(data, name)),
-      renderResult(data));
+        h("div", { class: "actions export-bar" },
+          exportJsonButton(data, name),
+          exportReportButton(data, name, "md", "Export Markdown"),
+          exportReportButton(data, name, "html", "Export HTML"),
+          exportSvgButton(rendered, name))),
+      rendered);
   }
 
   // ------------------------------------------------------------------ jobs
