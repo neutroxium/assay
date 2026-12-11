@@ -72,7 +72,8 @@ def make_control(h: ModelHandle, mode: str = "reinit", seed: int = 0, keep_embed
     if not keep_embeddings:
         emb = ctl.adapter.embed()
         emb.weight.data.copy_(torch.randn(emb.weight.shape, generator=gen).to(emb.weight.dtype) * std)
-        ctl.adapter.ensure_tied() if ctl.adapter.tied else None
+        if ctl.adapter.tied or ctl.meta.get("tie_word_embeddings"):
+            ctl.adapter.ensure_tied(True)
     return ctl
 
 

@@ -56,3 +56,28 @@ def test_control_runs_the_whole_pipeline(h):
 def test_bad_mode():
     with pytest.raises(ValueError):
         make_control(tiny_model("qwen3", n_layers=1), "shuffle")
+
+
+def test_keep_embeddings_false_preserves_tied_weights_and_original(h):
+    orig_emb = h.adapter.embed().weight.detach().clone()
+    was_tied = h.adapter.tied
+    assert was_tied  # qwen3, gemma2, gpt2 are all tied by default
+    ctl1 = make_control(h, "reinit", seed=7, keep_embeddings=False)
+    ctl2 = make_control(h, "reinit", seed=7, keep_embeddings=False)
+    assert ctl1.adapter.tied == was_tied
+    assert ctl1.adapter.lm_head().weight.data_ptr() == ctl1.adapter.embed().weight.data_ptr()
+    assert not torch.equal(ctl1.adapter.embed().weight, orig_emb)
+    assert torch.equal(ctl1.adapter.embed().weight, ctl2.adapter.embed().weight)
+    assert torch.equal(h.adapter.embed().weight, orig_emb)
+    assert ctl1.meta["control"]["keep_embeddings"] is False
+    assert torch.isfinite(ctl1.forward(["the river rose"])).all()
+
+
+def test_keep_embeddings_false_untied_model():
+    h = tiny_model("llama", seed=0, n_layers=2)
+    assert not h.adapter.tied
+    orig_emb = h.adapter.embed().weight.detach().clone()
+    ctl = make_control(h, "reinit", seed=2, keep_embeddings=False)
+    assert not ctl.adapter.tied
+    assert not torch.equal(ctl.adapter.embed().weight, orig_emb)
+    assert torch.equal(h.adapter.embed().weight, orig_emb)
