@@ -8,6 +8,7 @@ from pathlib import Path
 
 from assay.analysis.audit import audit_recipe
 from assay.analysis.causal import ablation_test, steer
+from assay.analysis.compare import RunComparison, compare_runs
 from assay.analysis.erasure import causal_erasure_test, extract_concept_direction
 from assay.analysis.interactions import decompose_persona_vector, find_coupled_pairs, measure_pair_synergy
 from assay.analysis.oscilloscope import inspect_neuron_oscilloscope
@@ -104,4 +105,51 @@ def test_render_html_report_is_standalone_and_escapes_xss_payloads():
     assert "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in doc
     assert "&lt;/style&gt;&lt;script&gt;document.cookie&lt;/script&gt;" in doc
     assert "<table>" in doc and "</table>" in doc
+
+
+def test_compare_runs_reproducibility_diffs_sign_flips_and_rendering(tmp_path: Path):
+    import pytest
+
+    h = tiny_model("qwen3", dtype="float64", n_layers=3, d_model=32, d_mlp=64)
+    a1 = audit_recipe(h, "L0 N2 +1.0", prompts=["Who are you?"], n_controls=3, n_mixtures=3,
+                      run_position_split=False, seed=0)
+    a2 = audit_recipe(h, "L0 N2 +1.0", prompts=["Who are you?"], n_controls=3, n_mixtures=3,
+                      run_position_split=False, seed=0)
+    a3 = audit_recipe(h, "L0 N2 +2.0", prompts=["Who are you?"], n_controls=3, n_mixtures=3,
+                      run_position_split=False, seed=1)
+
+    # Identical runs -> exact_match=True
+    same = compare_runs(a1, a2, label_a="run1", label_b="run2")
+    assert isinstance(same, RunComparison)
+    assert same.exact_match is True and same.numeric_match is True
+    assert same.max_abs_delta == 0.0 and same.setting_diffs == [] and same.verdict_changes == []
+    assert same.n_metrics_compared > 5
+
+    # Different recipe & seed -> detects setting diffs and numeric deltas
+    diff = compare_runs(a1, a3, label_a="dose1", label_b="dose2")
+    assert diff.exact_match is False and diff.numeric_match is False
+    assert diff.max_abs_delta > 0.0
+    diff_fields = {s.field for s in diff.setting_diffs}
+    assert "recipe.canonical" in diff_fields and "settings.seed" in diff_fields
+
+    # Synthetic sign flip and verdict change detection
+    d1 = a1.to_dict()
+    d2 = json.loads(json.dumps(d1))
+    d1["random_neuron_controls"]["delta_loss_recipe"] = 0.25
+    d2["random_neuron_controls"]["delta_loss_recipe"] = -0.25
+    d2["verdict_flags"]["ood_free"] = not d1["verdict_flags"]["ood_free"]
+    sv = compare_runs(d1, d2)
+    assert sv.n_sign_changes >= 1 and sv.n_verdict_changes >= 1 and sv.exact_match is False
+
+    # Compare payload renders cleanly in both Markdown and standalone HTML
+    md = render_markdown_report(diff)
+    html_doc = render_html_report(diff)
+    assert "Assay Report: compare" in md and "Numeric Metric Diffs" in md
+    assert "<!DOCTYPE html>" in html_doc and "<script" not in html_doc.lower()
+
+    # Mismatched kinds are rejected
+    tr = trace_logit_trajectory(h, ["The river rose over its banks today."])
+    with pytest.raises(ValueError, match="different assay kinds"):
+        compare_runs(a1, tr)
+
 

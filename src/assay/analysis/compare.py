@@ -1,0 +1,365 @@
+"""Side-by-side run comparator and reproducibility auditor for saved ``assay --json`` outputs.
+
+Compares two saved runs of the same assay kind: verifies exact numerical reproducibility within ``(rtol, atol)``,
+surfaces setting and provenance differences (model, dtype, seed, control counts, recipe SHA-256), detects boolean or
+categorical verdict changes and scalar sign flips, and produces a strict JSON payload renderable by
+:mod:`assay.analysis.report`.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from assay.core.stats import json_safe
+
+from .report import detect_report_kind, load_result_json
+
+__all__ = [
+    "MetricDiff",
+    "FieldDiff",
+    "RunComparison",
+    "compare_runs",
+]
+
+_SETTING_KEYS: frozenset[str] = frozenset(
+    {
+        "model",
+        "base_model",
+        "target_model",
+        "family",
+        "dtype",
+        "seed",
+        "n_controls",
+        "n_mixtures",
+        "n_perm",
+        "n_rotations",
+        "n_random",
+        "n_passages",
+        "n_prompts",
+        "n_texts",
+        "n_eval_passages",
+        "n_eval_pred_tokens",
+        "n_calib_tokens",
+        "layer",
+        "target_layer",
+        "src_layer",
+        "dst_layer",
+        "neuron",
+        "pole",
+        "scope",
+        "position",
+        "focus",
+        "focus_mode",
+        "mode",
+        "metric",
+        "strength",
+        "scale",
+        "k",
+        "k_requested",
+        "k_used",
+        "train_frac",
+        "scan_mode",
+        "trajectory_mode",
+        "preset",
+        "prompt_set",
+        "procedure",
+        "ref",
+        "neuron_a",
+        "neuron_b",
+        "recipe.canonical",
+        "recipe.sha256",
+        "recipe.units",
+        "train_split_sha256",
+        "eval_split_sha256",
+        "equality.fingerprint_before",
+        "equality.fingerprint_after",
+        "integrity.base_sha256_before",
+        "integrity.base_sha256_after",
+        "integrity.target_sha256_before",
+        "integrity.target_sha256_after",
+    }
+)
+
+_VERDICT_KEYS: frozenset[str] = frozenset(
+    {
+        "verified",
+        "equal",
+        "restored",
+        "causality_barrier_ok",
+        "passes_privilege_gate",
+        "overall_ood_regime",
+        "all_in_natural_range",
+        "dose_audit.overall_ood_regime",
+        "dose_audit.all_in_natural_range",
+        "phase_regime",
+        "best_scale_regime",
+        "classification",
+        "has_coherent_synergy",
+        "has_coherent_antagonism",
+        "has_sign_flip",
+        "regime_varies_with_dose",
+        "saturated_regime",
+        "channel_selectivity",
+        "unembed_meter.output_role",
+        "is_pos0_sink",
+        "equality.equal",
+        "equality.restored",
+        "compile_check.equal",
+        "compile_check.restored",
+        "integrity.base_restored_bit_for_bit",
+        "integrity.target_restored_bit_for_bit",
+    }
+)
+
+_SKIP_METRIC_PREFIXES: tuple[str, ...] = (
+    "settings.",
+    "recipe.",
+    "integrity.",
+    "warnings",
+    "caveat",
+    "prompts",
+    "tokens",
+    "direction.direction",
+)
+
+_SKIP_METRIC_LEAF_NAMES: frozenset[str] = frozenset(
+    {
+        "seed",
+        "n_controls",
+        "n_mixtures",
+        "n_perm",
+        "n_rotations",
+        "n_random",
+        "n_layers",
+        "n_passages",
+        "n_prompts",
+        "n_texts",
+        "n_tokens",
+        "n_positions",
+        "n_eval_passages",
+        "n_eval_pred_tokens",
+        "n_eval_tokens",
+        "n_calib_tokens",
+        "n_body_tokens",
+        "n_pos_train",
+        "n_neg_train",
+        "n_pos_eval",
+        "n_neg_eval",
+        "n_target_texts",
+        "n_collateral_texts",
+        "layer",
+        "target_layer",
+        "src_layer",
+        "dst_layer",
+        "layer_a",
+        "layer_b",
+        "neuron",
+        "neuron_a",
+        "neuron_b",
+        "min_edited_layer",
+        "chunk_rows",
+        "max_tokens",
+        "gen_tokens",
+        "k",
+        "k_requested",
+        "k_used",
+        "d_mlp",
+        "d_model",
+        "span",
+        "schema_version",
+    }
+)
+
+
+@dataclass(frozen=True)
+class MetricDiff:
+    name: str
+    a: float
+    b: float
+    delta: float  # b - a
+    rel_delta: float  # |b - a| / max(|a|, |b|, 1e-12)
+    sign_changed: bool
+    within_tol: bool
+
+
+@dataclass(frozen=True)
+class FieldDiff:
+    field: str
+    a: Any
+    b: Any
+
+
+@dataclass(frozen=True)
+class RunComparison:
+    compared_kind: str
+    label_a: str
+    label_b: str
+    rtol: float
+    atol: float
+    exact_match: bool
+    numeric_match: bool
+    n_metrics_compared: int
+    max_abs_delta: float
+    max_rel_delta: float
+    n_sign_changes: int
+    n_verdict_changes: int
+    setting_diffs: list[FieldDiff]
+    verdict_changes: list[FieldDiff]
+    metric_diffs: list[MetricDiff]
+    caveat: str
+
+    def to_dict(self) -> dict[str, Any]:
+        d = json_safe(asdict(self))
+        d["kind"] = "compare"
+        return d
+
+
+def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
+    """Flatten nested dicts (and keyed lists of dicts) into dotted paths."""
+    out: dict[str, Any] = {}
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            path = f"{prefix}.{k}" if prefix else str(k)
+            if isinstance(v, Mapping):
+                out.update(_flatten(v, path))
+            elif isinstance(v, list) and v and all(isinstance(it, Mapping) for it in v):
+                for idx, it in enumerate(v):
+                    if "layer" in it and "neuron" not in it:
+                        key = f"L{it['layer']}"
+                    elif "scale" in it:
+                        key = f"alpha={it['scale']}"
+                    elif "term" in it:
+                        key = str(it["term"])
+                    elif "quartile" in it:
+                        key = str(it["quartile"])
+                    elif "frac" in it:
+                        key = f"frac={it['frac']}"
+                    else:
+                        key = str(idx)
+                    out.update(_flatten(it, f"{path}[{key}]"))
+            else:
+                out[path] = v
+    return out
+
+
+def _is_finite_number(v: Any) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+
+
+def compare_runs(
+    run_a: Mapping[str, Any] | str | Path | Any,
+    run_b: Mapping[str, Any] | str | Path | Any,
+    *,
+    label_a: str = "run_a",
+    label_b: str = "run_b",
+    rtol: float = 1e-9,
+    atol: float = 1e-12,
+) -> RunComparison:
+    """Compare two saved ``assay --json`` runs of the same kind for reproducibility and behavioral drift.
+
+    Raises ``ValueError`` if the two runs do not share a recognized assay kind or if ``rtol`` / ``atol`` are invalid.
+    """
+    if isinstance(rtol, bool) or not (isinstance(rtol, (int, float)) and math.isfinite(rtol) and rtol >= 0.0):
+        raise ValueError(f"rtol must be a finite number >= 0, got {rtol!r}")
+    if isinstance(atol, bool) or not (isinstance(atol, (int, float)) and math.isfinite(atol) and atol >= 0.0):
+        raise ValueError(f"atol must be a finite number >= 0, got {atol!r}")
+    rtol_f, atol_f = float(rtol), float(atol)
+
+    da = load_result_json(run_a)
+    db = load_result_json(run_b)
+    ka = detect_report_kind(da)
+    kb = detect_report_kind(db)
+    if ka == "unknown" or kb == "unknown":
+        raise ValueError(f"cannot compare unrecognized assay payload kind(s): {ka!r} vs {kb!r}")
+    if ka != kb:
+        raise ValueError(f"cannot compare different assay kinds: {ka!r} ({label_a}) vs {kb!r} ({label_b})")
+
+    fa = _flatten(da)
+    fb = _flatten(db)
+    all_keys = sorted(set(fa) | set(fb))
+    shared_keys = sorted(set(fa) & set(fb))
+
+    setting_diffs: list[FieldDiff] = []
+    verdict_changes: list[FieldDiff] = []
+    metric_diffs: list[MetricDiff] = []
+
+    for k in all_keys:
+        va = fa.get(k)
+        vb = fb.get(k)
+        if k in _SETTING_KEYS or k.startswith("settings."):
+            if va != vb:
+                setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
+            continue
+        if (
+            k in _VERDICT_KEYS
+            or k.startswith(("verdict_flags.", "privilege_gate_checks."))
+            or (k in fa and k in fb and isinstance(va, bool) and isinstance(vb, bool))
+        ):
+            if va != vb:
+                verdict_changes.append(FieldDiff(field=k, a=va, b=vb))
+            continue
+
+    for k in shared_keys:
+        if k in _SETTING_KEYS or k in _VERDICT_KEYS:
+            continue
+        if any(k == p or k.startswith(p) for p in _SKIP_METRIC_PREFIXES):
+            continue
+        leaf = k.rsplit(".", 1)[-1]
+        if leaf in _SKIP_METRIC_LEAF_NAMES:
+            continue
+        va, vb = fa[k], fb[k]
+        if not (_is_finite_number(va) and _is_finite_number(vb)):
+            continue
+        a_f, b_f = float(va), float(vb)
+        delta = b_f - a_f
+        abs_d = abs(delta)
+        denom = max(abs(a_f), abs(b_f), 1e-12)
+        rel_d = 0.0 if abs_d == 0.0 else abs_d / denom
+        within = abs_d <= atol_f + rtol_f * max(abs(a_f), abs(b_f))
+        sign_flip = bool((a_f > atol_f and b_f < -atol_f) or (a_f < -atol_f and b_f > atol_f))
+        metric_diffs.append(
+            MetricDiff(
+                name=k,
+                a=a_f,
+                b=b_f,
+                delta=delta,
+                rel_delta=rel_d,
+                sign_changed=sign_flip,
+                within_tol=within,
+            )
+        )
+
+    metric_diffs.sort(key=lambda m: (m.within_tol, -abs(m.delta), m.name))
+    max_abs = max((abs(m.delta) for m in metric_diffs), default=0.0)
+    max_rel = max((m.rel_delta for m in metric_diffs), default=0.0)
+    n_sign = sum(1 for m in metric_diffs if m.sign_changed)
+    numeric_match = all(m.within_tol for m in metric_diffs)
+    exact_match = bool(numeric_match and not setting_diffs and not verdict_changes and n_sign == 0)
+
+    caveat = (
+        f"Compared {len(metric_diffs)} scalar metric(s) for assay kind {ka!r} with tolerances "
+        f"rtol={rtol_f:g}, atol={atol_f:g}. Exact match requires identical settings, verdicts, signs, and all "
+        "comparable numeric metrics within tolerance."
+    )
+    return RunComparison(
+        compared_kind=ka,
+        label_a=str(label_a),
+        label_b=str(label_b),
+        rtol=rtol_f,
+        atol=atol_f,
+        exact_match=exact_match,
+        numeric_match=numeric_match,
+        n_metrics_compared=len(metric_diffs),
+        max_abs_delta=max_abs,
+        max_rel_delta=max_rel,
+        n_sign_changes=n_sign,
+        n_verdict_changes=len(verdict_changes),
+        setting_diffs=setting_diffs,
+        verdict_changes=verdict_changes,
+        metric_diffs=metric_diffs,
+        caveat=caveat,
+    )
