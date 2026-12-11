@@ -1258,7 +1258,205 @@ def _cmd_info(args: argparse.Namespace) -> int:
     return 0
 
 
-# ============================================================================ 16. prereg
+# ============================================================================ 16. doctor & cache
+def _pkg_version(name: str) -> str | None:
+    import importlib.metadata
+
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return None
+
+
+def _cmd_doctor(args: argparse.Namespace) -> int:
+    import platform
+
+    import torch
+
+    from assay import __version__
+    from assay.core.model import default_hf_home, default_hub_cache
+    from assay.core.norms import cache_dir
+    from assay.core.ram import available_gb, cgroup_limit_gb, host_total_gb, ram_gb
+    from assay.core.registry import FAMILIES
+    from assay.core.testing import TINY_FAMILIES
+
+    required = ("torch", "transformers", "numpy", "safetensors", "huggingface_hub")
+    deps = {pkg: _pkg_version(pkg) for pkg in required}
+    cdir = cache_dir()
+    hcache = Path(default_hub_cache())
+    ram = {
+        "budget_gb": ram_gb(),
+        "host_total_gb": host_total_gb(),
+        "available_gb": available_gb(),
+        "cgroup_limit_gb": cgroup_limit_gb(),
+    }
+    env_vars = {
+        k: os.environ.get(k)
+        for k in (
+            "ASSAY_CACHE_DIR",
+            "ASSAY_HF_HOME",
+            "ASSAY_RAM_GB",
+            "HF_HUB_OFFLINE",
+            "TRANSFORMERS_OFFLINE",
+            "OMP_NUM_THREADS",
+            "MKL_NUM_THREADS",
+        )
+    }
+    ok = all(deps[k] is not None for k in required)
+    payload = {
+        "kind": "doctor",
+        "ok": ok,
+        "assay_version": __version__,
+        "python_version": platform.python_version(),
+        "platform": platform.platform(),
+        "dependencies": deps,
+        "torch_cuda_available": bool(torch.cuda.is_available()),
+        "ram": ram,
+        "cache": {
+            "assay_cache_dir": str(cdir),
+            "assay_cache_exists": cdir.is_dir(),
+            "hf_home": default_hf_home(),
+            "hf_hub_cache": str(hcache),
+            "hf_hub_cache_exists": hcache.is_dir(),
+        },
+        "families": {
+            "count": len(FAMILIES),
+            "registered": sorted(FAMILIES),
+            "tiny_count": len(TINY_FAMILIES),
+            "tiny": list(TINY_FAMILIES),
+        },
+        "env": env_vars,
+    }
+    dep_s = ", ".join(f"{k}={v or 'MISSING'}" for k, v in deps.items())
+    lines = [
+        f"Assay doctor: {'OK' if ok else 'ISSUES FOUND'} (assay {__version__}, Python {platform.python_version()})",
+        f"  platform:     {platform.platform()}",
+        f"  dependencies: {dep_s}",
+        f"  cuda:         {'available' if payload['torch_cuda_available'] else 'unavailable (CPU mode)'}",
+        f"  RAM:          budget {ram['budget_gb']:.2f} GB "
+        f"(total {_f(ram['host_total_gb'], '.2f')} GB, available {_f(ram['available_gb'], '.2f')} GB)",
+        f"  cache dir:    {cdir} ({'exists' if cdir.is_dir() else 'not created yet'})",
+        f"  HF hub cache: {hcache} ({'exists' if hcache.is_dir() else 'not created yet'})",
+        f"  families:     {len(FAMILIES)} registered ({len(TINY_FAMILIES)} offline tiny fixtures)",
+    ]
+    _emit(args, payload, "\n".join(lines))
+    return 0 if ok else 1
+
+
+def _cache_inventory(root: Path) -> dict[str, Any]:
+    if not root.exists() or not root.is_dir() or root.is_symlink():
+        return {
+            "cache_dir": str(root),
+            "exists": root.is_dir() and not root.is_symlink(),
+            "n_files": 0,
+            "total_bytes": 0,
+            "total_mb": 0.0,
+            "subdirs": {},
+        }
+    resolved = root.resolve()
+    n_files = 0
+    total_bytes = 0
+    subdirs: dict[str, dict[str, int]] = {}
+    for dirpath, _dirnames, filenames in os.walk(resolved, topdown=True, followlinks=False):
+        dp = Path(dirpath)
+        rel = dp.relative_to(resolved)
+        bucket = rel.parts[0] if rel.parts else "."
+        for fn in filenames:
+            fp = dp / fn
+            if fp.is_symlink():
+                continue
+            try:
+                sz = fp.stat().st_size
+            except OSError:
+                continue
+            n_files += 1
+            total_bytes += sz
+            b = subdirs.setdefault(bucket, {"n_files": 0, "bytes": 0})
+            b["n_files"] += 1
+            b["bytes"] += sz
+    return {
+        "cache_dir": str(resolved),
+        "exists": True,
+        "n_files": n_files,
+        "total_bytes": total_bytes,
+        "total_mb": total_bytes / (1024.0 * 1024.0),
+        "subdirs": dict(sorted(subdirs.items())),
+    }
+
+
+def _cmd_cache(args: argparse.Namespace) -> int:
+    from assay.core.norms import cache_dir
+
+    raw_root = cache_dir()
+    if args.subaction == "status":
+        inv = _cache_inventory(raw_root)
+        payload = {"kind": "cache_status", **inv}
+        lines = [
+            f"Assay cache: {inv['cache_dir']} ({'exists' if inv['exists'] else 'empty / not created'})",
+            f"  files: {inv['n_files']}  size: {inv['total_mb']:.3f} MiB ({inv['total_bytes']:,} bytes)",
+        ]
+        for sub_name, stats in inv["subdirs"].items():
+            lines.append(f"  {sub_name:<16} {stats['n_files']} file(s), {stats['bytes']:,} bytes")
+        _emit(args, payload, "\n".join(lines))
+        return 0
+
+    # clear
+    if not args.yes:
+        raise CLIError("refusing to clear assay cache without --yes")
+    if raw_root.is_symlink():
+        raise CLIError(f"refusing to clear symlink cache_dir: {raw_root}")
+    resolved = raw_root.resolve()
+    home = Path.home().resolve()
+    if resolved == resolved.parent or resolved == home:
+        raise CLIError(f"refusing to clear unsafe cache_dir path: {resolved}")
+
+    removed_files = 0
+    removed_dirs = 0
+    removed_bytes = 0
+    if resolved.exists() and resolved.is_dir():
+        for dirpath, dirnames, filenames in os.walk(resolved, topdown=False, followlinks=False):
+            dp = Path(dirpath)
+            if not dp.resolve().is_relative_to(resolved):
+                continue
+            for fn in filenames:
+                fp = dp / fn
+                if fp.is_symlink():
+                    fp.unlink()
+                    removed_files += 1
+                else:
+                    if not fp.resolve().is_relative_to(resolved):
+                        continue
+                    try:
+                        removed_bytes += fp.stat().st_size
+                    except OSError:
+                        pass
+                    fp.unlink()
+                    removed_files += 1
+            for dn in dirnames:
+                sub_p = dp / dn
+                if sub_p.is_symlink():
+                    sub_p.unlink()
+                    removed_dirs += 1
+                elif sub_p.resolve().is_relative_to(resolved):
+                    sub_p.rmdir()
+                    removed_dirs += 1
+    payload = {
+        "kind": "cache_clear",
+        "cache_dir": str(resolved),
+        "cleared": True,
+        "removed_files": removed_files,
+        "removed_dirs": removed_dirs,
+        "removed_bytes": removed_bytes,
+    }
+    text = (
+        f"Cleared assay cache {resolved}: removed {removed_files} file(s), {removed_dirs} subdir(s) "
+        f"({removed_bytes:,} bytes)."
+    )
+    _emit(args, payload, text)
+    return 0
+
+
+# ============================================================================ 17. prereg
 def _parse_threshold_item(raw: str) -> tuple[str, Any]:
     if "=" not in raw:
         raise CLIError(f"--threshold must have the form KEY=VALUE, got {raw!r}")
@@ -1715,6 +1913,23 @@ def build_parser() -> argparse.ArgumentParser:
                      help="list all registered model families and offline tiny fixtures without loading a model")
     model_flags(inf)
     inf.set_defaults(func=_cmd_info)
+
+    doc = sub.add_parser("doctor", help="offline environment, RAM, dependency, family, and cache diagnostic")
+    doc.add_argument("--json", action="store_true", help="print the diagnostic report as strict JSON")
+    doc.add_argument("--out", metavar="PATH", help="also write the diagnostic JSON to PATH")
+    doc.set_defaults(func=_cmd_doctor)
+
+    ca = sub.add_parser("cache", help="inspect or clear assay's local disk cache (strictly bounded to cache_dir())")
+    cas = ca.add_subparsers(dest="subaction", required=True, metavar="<status|clear>")
+    cast = cas.add_parser("status", help="report files and bytes stored in cache_dir()")
+    cast.add_argument("--json", action="store_true", help="print cache status as strict JSON")
+    cast.add_argument("--out", metavar="PATH", help="also write cache status JSON to PATH")
+    cast.set_defaults(func=_cmd_cache)
+    cacl = cas.add_parser("clear", help="delete cached files strictly inside cache_dir() (requires --yes)")
+    cacl.add_argument("--yes", action="store_true", help="confirm deletion of cached files inside cache_dir()")
+    cacl.add_argument("--json", action="store_true", help="print clear summary as strict JSON")
+    cacl.add_argument("--out", metavar="PATH", help="also write clear summary JSON to PATH")
+    cacl.set_defaults(func=_cmd_cache)
     return p
 
 

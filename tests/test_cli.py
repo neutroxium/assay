@@ -415,6 +415,45 @@ def test_info_cli_tiny_families_and_list_families(capsys):
     _fails(capsys, ["info", "--tiny", "--family", "nonexistent_arch"], "unknown tiny family", code=2)
 
 
+def test_doctor_and_cache_status_clear_cli(capsys, tmp_path, monkeypatch):
+    cache_root = tmp_path / "isolated_cache"
+    outside = tmp_path / "outside_keep.txt"
+    outside.write_text("do not touch", encoding="utf-8")
+    monkeypatch.setenv("ASSAY_CACHE_DIR", str(cache_root))
+
+    doc = _json(capsys, ["doctor", "--json"])
+    assert doc["kind"] == "doctor" and doc["ok"] is True
+    assert doc["ram"]["budget_gb"] > 0 and doc["families"]["count"] >= 10
+    assert doc["cache"]["assay_cache_dir"] == str(cache_root)
+    assert cli.main(["doctor"]) == 0
+    assert "Assay doctor:" in capsys.readouterr().out
+
+    # Empty cache status
+    st0 = _json(capsys, ["cache", "status", "--json"])
+    assert st0["n_files"] == 0 and st0["total_bytes"] == 0
+
+    # Populate cache subdirectories
+    (cache_root / "resid_norms").mkdir(parents=True)
+    (cache_root / "resid_norms" / "a.json").write_text('{"norms": [1.0]}', encoding="utf-8")
+    (cache_root / "corpus").mkdir(parents=True)
+    (cache_root / "corpus" / "sample.txt").write_text("hello world", encoding="utf-8")
+
+    st1 = _json(capsys, ["cache", "status", "--json"])
+    assert st1["exists"] is True and st1["n_files"] == 2 and st1["total_bytes"] > 0
+    assert set(st1["subdirs"]) == {"resid_norms", "corpus"}
+
+    # Refuse clear without --yes -> exit 2, files intact
+    _fails(capsys, ["cache", "clear"], "--yes", code=2)
+    assert (cache_root / "resid_norms" / "a.json").is_file()
+
+    # Clear with --yes removes only inside cache_root, leaving outside files untouched
+    cl = _json(capsys, ["cache", "clear", "--yes", "--json"])
+    assert cl["cleared"] is True and cl["removed_files"] == 2 and cl["removed_dirs"] == 2
+    assert outside.read_text(encoding="utf-8") == "do not touch"
+    st2 = _json(capsys, ["cache", "status", "--json"])
+    assert st2["n_files"] == 0 and st2["total_bytes"] == 0
+
+
 def test_version_is_in_sync_everywhere():
     import tomllib
     from pathlib import Path
