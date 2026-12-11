@@ -15,6 +15,8 @@ here is pre-registered.
 from __future__ import annotations
 
 import argparse
+import copy
+import gc
 import json
 import os
 import platform
@@ -67,6 +69,7 @@ def _mb(b: int | None) -> float | None:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Run every assay instrument once on real weights and time it.")
     p.add_argument("--model", default="Qwen/Qwen3-0.6B", help="Hugging Face id or local path")
+    p.add_argument("--target", default=None, help="optional fine-tuned Target checkpoint for transplant benchmark")
     p.add_argument("--dtype", default="float32", choices=["float32", "bfloat16", "float16", "float64"])
     p.add_argument("--revision", default=None, help="model revision (branch, tag or commit)")
     p.add_argument("--layer", type=int, default=None, help="layer under test (default: 4/7 of the depth)")
@@ -93,6 +96,7 @@ def main(argv: list[str] | None = None) -> int:
     from assay import __version__
     from assay.analysis.audit import audit_recipe, heldout_passages
     from assay.analysis.causal import ablation_test, steer
+    from assay.analysis.erasure import causal_erasure_test, erasure_equality_check, extract_concept_direction
     from assay.analysis.interactions import (
         INJECTION_A,
         INJECTION_B,
@@ -102,8 +106,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     from assay.analysis.oscilloscope import DEFAULT_OSC_TEXT, inspect_neuron_oscilloscope
     from assay.analysis.phase import sweep_dose_phase
+    from assay.analysis.scan import scan_contrastive_neurons, scan_weight_neurons
+    from assay.analysis.trajectory import compare_steered_trajectory, trace_logit_trajectory
+    from assay.analysis.transplant import audit_transplant
     from assay.analysis.verify import Procedure, equality_check, run_procedure
     from assay.core.hooks import NeuronRef
+    from assay.core.model import wrap_model
     from assay.core.stats import json_safe
 
     t0 = time.perf_counter()
@@ -207,11 +215,71 @@ def main(argv: list[str] | None = None) -> int:
         pr = run_procedure(h, proc, texts, n_controls=nc, seed=args.seed)
         return {"equal": eq.equal, "restored": eq.restored, "kl": pr.kl, "rank": pr.rank, "p": pr.p}
 
+    def do_scan():
+        rw = scan_weight_neurons(h, layers=[L], k=10)
+        rc = scan_contrastive_neurons(h, layers=[L], k=5, n_perm=nc, seed=args.seed, preset="factual_vs_math")
+        return {"weight_lowest_eta_u": rw.entropy_null_candidates[0].eta_u if rw.entropy_null_candidates else None,
+                "contrastive_top_auroc": rc.candidates[0].eval_auroc if rc.candidates else None,
+                "n_significant_holm": rc.n_significant_holm}
+
+    def do_erase():
+        cd = extract_concept_direction(h, layer=L, seed=args.seed, preset="factual_vs_math")
+        er = causal_erasure_test(h, cd, n_controls=nc, seed=args.seed, chunk_rows=args.chunk_rows)
+        eq = erasure_equality_check(h, L, cd)
+        return {"heldout_auroc": cd.heldout_auroc, "projection_drop_fraction": er.projection_drop_fraction,
+                "target_kl": er.target_kl, "p_target_kl": er.p_target_kl, "p_selectivity": er.p_selectivity,
+                "compile_equal": eq.equal, "compile_restored": eq.restored}
+
+    def do_trajectory():
+        tc = trace_logit_trajectory(h, texts[:3], chunk_rows=args.chunk_rows)
+        ts = compare_steered_trajectory(h, texts[:3], recipe, chunk_rows=args.chunk_rows)
+        return {"final_nll": tc.layer_stats[-1].nll, "causality_barrier_ok": ts.causality_barrier_ok,
+                "max_pre_edit_kl": ts.max_pre_edit_kl,
+                "final_steered_kl": ts.layer_stats[-1].kl_clean_to_steered}
+
+    def do_transplant():
+        synthetic = False
+        if args.tiny:
+            from assay.core.testing import tiny_transplant_pair
+
+            hb, ht = tiny_transplant_pair("qwen3", n_layers=4, d_model=64, d_mlp=256, dtype="float32", seed=args.seed)
+            synthetic = True
+        elif args.target:
+            from assay.core.model import load_model
+
+            hb = h
+            ht = load_model(args.target, dtype=str(h.dtype).replace("torch.", ""), use_safetensors=True)
+        else:
+            hb = h
+            m_copy = copy.deepcopy(h.model)
+            g = torch.Generator().manual_seed(args.seed + 77)
+            with torch.no_grad():
+                w = m_copy.get_parameter(next(n for n, _ in m_copy.named_parameters() if "down_proj" in n))
+                w.add_(torch.randn(w.shape, generator=g, dtype=w.dtype) * 0.01)
+            ht = wrap_model(m_copy, h.tokenizer, name=f"{h.name}-synthetic-target")
+            synthetic = True
+        try:
+            n_c = min(nc, 5) if small else nc
+            tr = audit_transplant(hb, ht, k_fracs=(0.05, 0.25), n_controls=n_c, run_layer_profile=small,
+                                  run_component_synergy=True, run_procrustes=True, procrustes_permutations=n_c,
+                                  chunk_rows=args.chunk_rows, seed=args.seed)
+            return {"synthetic_target": synthetic, "restored": tr.restored,
+                    "kl_base_to_target": tr.reference["kl_base_to_target"],
+                    "mlp_all_kl_recovery": tr.components["mlp_all"].sufficiency.kl_recovery,
+                    "synergy_gap": tr.component_synergy.synergy_gap if tr.component_synergy else None,
+                    "procrustes_layers": len(tr.procrustes.layers) if tr.procrustes else 0}
+        finally:
+            if ht is not h:
+                del ht
+                gc.collect()
+
     print(f"assay {__version__} benchmark on {model_label} ({str(h.dtype).replace('torch.', '')}, "
           f"{torch.get_num_threads()} threads); model loaded in {load_s:.1f} s", file=sys.stderr)
     for name, fn in (("audit", do_audit), ("ablate", do_ablate), ("steer", do_steer), ("phase_curve", do_phase),
                      ("interactions_coupled", do_coupled), ("interactions_synergy", do_synergy),
-                     ("decompose", do_decompose), ("oscilloscope", do_oscilloscope), ("verify", do_verify)):
+                     ("decompose", do_decompose), ("oscilloscope", do_oscilloscope), ("verify", do_verify),
+                     ("scan", do_scan), ("erase", do_erase), ("trajectory", do_trajectory),
+                     ("transplant", do_transplant)):
         run(name, fn)
 
     ok = all(r["ok"] for r in instruments) and bool(parity.get("equal")) and bool(parity.get("restored"))

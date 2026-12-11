@@ -504,7 +504,7 @@ def test_benchmark_script_runs_offline_on_tiny(tmp_path):
     assert d["model"].startswith("tiny") and d["ok"] is True
     names = {r["name"] for r in d["instruments"]}
     assert names == {"audit", "ablate", "steer", "phase_curve", "interactions_coupled", "interactions_synergy",
-                     "decompose", "oscilloscope", "verify"}
+                     "decompose", "oscilloscope", "verify", "scan", "erase", "trajectory", "transplant"}
     assert all(r["seconds"] >= 0 and r["ok"] for r in d["instruments"])
     assert d["hook_vs_weight_parity"]["equal"] is True and d["hook_vs_weight_parity"]["restored"] is True
 
