@@ -7,7 +7,12 @@ import json
 import pytest
 import torch
 
-from assay.analysis.trajectory import LogitTrajectoryResult, trace_logit_trajectory
+from assay.analysis.trajectory import (
+    LogitTrajectoryResult,
+    SteeredTrajectoryResult,
+    compare_steered_trajectory,
+    trace_logit_trajectory,
+)
 from assay.core.engine import entropy_rows, next_ids, next_token_sel
 from assay.core.hooks import count_hooks
 from assay.core.testing import tiny_model
@@ -58,3 +63,45 @@ def test_trace_logit_trajectory_float64_parity_and_chunk_invariance(family):
     payload = r64.to_dict()
     assert payload["kind"] == "trajectory"
     json.dumps(payload, allow_nan=False)
+
+
+@pytest.mark.parametrize("family", ["qwen3", "gpt2", "gemma2"])
+def test_compare_steered_trajectory_causality_barrier_and_final_layer_parity(family):
+    h = tiny_model(family, dtype="float64", n_layers=4, d_model=32, d_mlp=64)
+    rec = "L2 N5 +1.5 L3 N9 -0.8"
+    hooks_before = count_hooks(h)
+    r = compare_steered_trajectory(h, TEXTS, rec, chunk_rows=7)
+    assert count_hooks(h) == hooks_before
+    assert isinstance(r, SteeredTrajectoryResult)
+    assert r.min_edited_layer == 2
+    assert r.causality_barrier_ok is True
+    assert r.max_pre_edit_kl == 0.0 and r.max_pre_edit_resid_diff == 0.0
+
+    # Strict causality barrier: layers 0 and 1 are untouched; layers 2 and 3 move
+    for pt in r.layer_stats[:2]:
+        assert pt.kl_clean_to_steered == 0.0
+        assert pt.js_clean_to_steered == 0.0
+        assert pt.delta_entropy == 0.0
+        assert pt.top1_flip_rate == 0.0
+        assert pt.resid_l2_diff == 0.0
+    for pt in r.layer_stats[2:]:
+        assert pt.kl_clean_to_steered > 1e-6 and pt.resid_l2_diff > 1e-6
+
+    # Final layer KL matches naive intervene() full-model KL to float64 precision
+    from assay.analysis.audit import parse_recipe
+    from assay.core.engine import kl_rows
+    from assay.core.hooks import intervene
+
+    batch = h.model_inputs(TEXTS)
+    sel = next_token_sel(batch["attention_mask"])
+    with torch.no_grad():
+        lp0 = torch.log_softmax(h.model(**batch, use_cache=False).logits[sel].double().cpu(), dim=-1)
+    with intervene(h, parse_recipe(rec).to_interventions()), torch.no_grad():
+        lp1 = torch.log_softmax(h.model(**batch, use_cache=False).logits[sel].double().cpu(), dim=-1)
+    ref_kl = float(kl_rows(lp0, lp1).mean())
+    assert abs(r.layer_stats[-1].kl_clean_to_steered - ref_kl) < 1e-11, (family, r.layer_stats[-1].kl_clean_to_steered, ref_kl)
+
+    payload = r.to_dict()
+    assert payload["kind"] == "trajectory" and payload["causality_barrier_ok"] is True
+    json.dumps(payload, allow_nan=False)
+
