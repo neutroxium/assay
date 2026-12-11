@@ -741,3 +741,27 @@ def test_clone_rounded_bf16_and_bf16_grid_diff_diagnostic():
     assert diag_real["diff_surviving_bf16_ratio"] > 0.95
     assert diag_real["mostly_bf16_rounding"] is False
     assert "mlp_down" in diag_real["per_component"]
+
+
+def test_per_prompt_kl_vectors_and_bootstrap_ci95():
+    b, t = _pair()
+    r = T.audit_transplant(b, t, **{**FAST, "run_neuron_transplant": False, "run_depth_quartiles": False})
+    ref = r.reference
+    assert len(ref["prompt_kl_base_to_target"]) == len(PROMPTS)
+    # Zero-diff component gets exact degenerate (0, 0) recovery CI and (0, 0) knockout CI
+    norms = r.components["norms"]
+    assert norms.sufficiency.kl_recovery_ci95 == (0.0, 0.0)
+    assert norms.necessity.kl_knockout_ci95 == (0.0, 0.0)
+    # Active component has valid ordered CI containing point estimate
+    mlp = r.components["mlp_all"]
+    assert len(mlp.sufficiency.prompt_kl_to_target) == len(PROMPTS)
+    assert len(mlp.sufficiency.prompt_kl_recovery) == len(PROMPTS)
+    lo, hi = mlp.sufficiency.kl_recovery_ci95
+    assert lo <= mlp.sufficiency.kl_recovery <= hi
+    n_lo, n_hi = mlp.necessity.kl_knockout_ci95
+    assert n_lo <= mlp.necessity.kl_knockout <= n_hi
+    # Identical models -> undefined recovery -> CI is None
+    b0, t0 = _same("qwen3")
+    r0 = T.audit_transplant(b0, t0, **{**FAST, "run_neuron_transplant": False, "run_depth_quartiles": False})
+    assert r0.components["mlp_all"].sufficiency.kl_recovery_ci95 is None
+    assert json.loads(json.dumps(r.to_dict(), allow_nan=False)) == r.to_dict()

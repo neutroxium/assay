@@ -677,6 +677,9 @@ class Sufficiency:
     top1_match_target: float  # share of positions whose greedy top-1 equals Target's
     target_nll_recovery: float | None  # (NLL_B - NLL_patch) / (NLL_B - NLL_T) of Target's greedy tokens
     collateral_kl_base: float | None  # mean KL(P_B || P_patch) on base_texts
+    prompt_kl_to_target: list[float] | None = None
+    prompt_kl_recovery: list[float | None] | None = None
+    kl_recovery_ci95: tuple[float, float] | None = None
 
 
 @dataclass
@@ -687,6 +690,8 @@ class Necessity:
     kl_from_target: float  # mean KL(P_T || P_knock)
     top1_match_target: float
     target_nll_retained: float | None  # (NLL_B - NLL_knock) / (NLL_B - NLL_T): share of Target's NLL advantage kept
+    prompt_kl_from_target: list[float] | None = None
+    kl_knockout_ci95: tuple[float, float] | None = None
 
 
 class TransplantScorer:
@@ -701,7 +706,8 @@ class TransplantScorer:
     """
 
     def __init__(self, h_base, h_target, target_prompts: Sequence[str], base_texts: Sequence[str], *,
-                 chunk_rows: int = UNEMBED_ROW_CHUNK, ut_step: int | None = None):
+                 chunk_rows: int = UNEMBED_ROW_CHUNK, ut_step: int | None = None,
+                 bootstrap_resamples: int = 1000, bootstrap_seed: int = 0):
         tp = [t for t in target_prompts if isinstance(t, str) and t.strip()]
         bt = [t for t in base_texts if isinstance(t, str) and t.strip()]
         if not tp:
@@ -715,6 +721,8 @@ class TransplantScorer:
             if isinstance(ut_step, bool) or not isinstance(ut_step, int) or not 1 <= ut_step <= self.loop_steps:
                 raise ValueError(f"ut_step must be an integer in 1..{self.loop_steps} (or None), got {ut_step!r}")
         self.ut_step = ut_step
+        self.bootstrap_resamples = int(bootstrap_resamples)
+        self.bootstrap_seed = int(bootstrap_seed)
         self.n_passes = 0
         self.inp_t = h_base.model_inputs(tp)
         self.sel_t = self.inp_t["attention_mask"].bool().cpu()
@@ -722,6 +730,12 @@ class TransplantScorer:
         self.sel_b = self.inp_b["attention_mask"].bool().cpu()
         self.n_target_prompts, self.n_base_texts = len(tp), len(bt)
         self.n_target_positions, self.n_base_positions = int(self.sel_t.sum()), int(self.sel_b.sum())
+        self.prompt_lengths = [int(self.sel_t[i].sum()) for i in range(self.n_target_prompts)]
+        self.prompt_slices: list[tuple[int, int]] = []
+        off = 0
+        for ln in self.prompt_lengths:
+            self.prompt_slices.append((off, off + ln))
+            off += ln
         self._ref_t = _frozen_logprobs(h_target)
         self._ref_b = _frozen_logprobs(h_base)
         self.hs_target = self._hidden(h_target, self.inp_t, self.sel_t)
@@ -736,6 +750,7 @@ class TransplantScorer:
         self.nll_target = float(nll.mean())
         base = self._compare(self._hidden(h_base, self.inp_t, self.sel_t), self._ref_b)
         self.kl_base_to_target = base["kl"]
+        self.prompt_kl_base_to_target: list[float] = list(base["prompt_kl"])
         self.top1_match_base = base["top1"]
         self.nll_base = base["nll"]
         self.collateral_reference_kl = self._collateral(self._hidden(h_target, self.inp_b, self.sel_b), self._ref_t)
@@ -749,7 +764,7 @@ class TransplantScorer:
     def _chunks(self, n: int) -> list[tuple[int, int]]:
         return [(r0, min(r0 + self.chunk_rows, n)) for r0 in range(0, n, self.chunk_rows)]
 
-    def _compare(self, hs: torch.Tensor, lp_fn) -> dict[str, float]:
+    def _compare(self, hs: torch.Tensor, lp_fn) -> dict[str, Any]:
         n = self.n_target_positions
         kl = torch.empty(n, dtype=torch.float64)
         hit = torch.empty(n, dtype=torch.bool)
@@ -761,7 +776,41 @@ class TransplantScorer:
             hit[r0:r1] = lp.argmax(-1) == self.top1_target[r0:r1]
             nll[r0:r1] = -lp.gather(-1, self.top1_target[r0:r1, None])[:, 0].double()
             del lp_t, lp
-        return {"kl": float(kl.mean()), "top1": float(hit.double().mean()), "nll": float(nll.mean())}
+        prompt_kl = [float(kl[s:e].mean()) for s, e in self.prompt_slices]
+        return {"kl": float(kl.mean()), "top1": float(hit.double().mean()), "nll": float(nll.mean()),
+                "prompt_kl": prompt_kl}
+
+    def _prompt_ratio_ci95(self, prompt_kl: Sequence[float] | None, *, invert: bool) -> tuple[float, float] | None:
+        """Deterministic prompt-cluster percentile bootstrap 95% CI for ``1 - KL/KL_base`` (or ``KL/KL_base``)."""
+        if prompt_kl is None or self.kl_base_to_target <= DEN_FLOOR:
+            return None
+        w = np.asarray(self.prompt_lengths, dtype=np.float64)
+        num = np.asarray(prompt_kl, dtype=np.float64) * w
+        den = np.asarray(self.prompt_kl_base_to_target, dtype=np.float64) * w
+        if w.size == 1:
+            ratio = float(num[0]) / max(float(den[0]), DEN_FLOOR)
+            v = (1.0 - ratio) if invert else ratio
+            return (v, v)
+        if bool((num == 0.0).all()):
+            v = 1.0 if invert else 0.0
+            return (v, v)
+        if bool(np.allclose(num, den, rtol=0.0, atol=1e-15)):
+            v = 0.0 if invert else 1.0
+            return (v, v)
+        rng = np.random.default_rng(self.bootstrap_seed)
+        idx = rng.integers(0, w.size, size=(self.bootstrap_resamples, w.size))
+        ratios = num[idx].sum(axis=1) / np.maximum(den[idx].sum(axis=1), DEN_FLOOR)
+        vals = (1.0 - ratios) if invert else ratios
+        lo, hi = np.quantile(vals, [0.025, 0.975])
+        return (float(lo), float(hi))
+
+    def _prompt_recoveries(self, prompt_kl: Sequence[float] | None) -> list[float | None] | None:
+        if prompt_kl is None:
+            return None
+        return [
+            None if bkl <= DEN_FLOOR else float(1.0 - pkl / bkl)
+            for pkl, bkl in zip(prompt_kl, self.prompt_kl_base_to_target)
+        ]
 
     def _collateral(self, hs: torch.Tensor, lp_fn) -> float:
         n = self.n_base_positions
@@ -779,10 +828,10 @@ class TransplantScorer:
     def den(self) -> float:
         return max(self.kl_base_to_target, DEN_FLOOR)
 
-    def raw(self, h_patched, *, collateral: bool = True) -> dict[str, float | None]:
-        """``kl`` (to Target), ``top1``, ``nll`` and ``collateral`` (None unless asked) of ``h_patched`` as it is now."""
+    def raw(self, h_patched, *, collateral: bool = True) -> dict[str, Any]:
+        """``kl`` (to Target), ``top1``, ``nll``, ``prompt_kl`` and ``collateral`` (None unless asked)."""
         live = _live_logprobs(h_patched)
-        r: dict[str, float | None] = dict(self._compare(self._hidden(h_patched, self.inp_t, self.sel_t), live))
+        r: dict[str, Any] = dict(self._compare(self._hidden(h_patched, self.inp_t, self.sel_t), live))
         r["collateral"] = (self._collateral(self._hidden(h_patched, self.inp_b, self.sel_b), live)
                            if collateral else None)
         return r
@@ -793,8 +842,17 @@ class TransplantScorer:
         return self.make_sufficiency(r)
 
     def make_sufficiency(self, r: Mapping[str, Any]) -> Sufficiency:
-        return Sufficiency(kl_recovery=1.0 - r["kl"] / self.den, kl_to_target=r["kl"], top1_match_target=r["top1"],
-                           target_nll_recovery=self._nll_share(r["nll"]), collateral_kl_base=r["collateral"])
+        pkl = list(r["prompt_kl"]) if r.get("prompt_kl") is not None else None
+        return Sufficiency(
+            kl_recovery=1.0 - r["kl"] / self.den,
+            kl_to_target=r["kl"],
+            top1_match_target=r["top1"],
+            target_nll_recovery=self._nll_share(r["nll"]),
+            collateral_kl_base=r["collateral"],
+            prompt_kl_to_target=pkl,
+            prompt_kl_recovery=self._prompt_recoveries(pkl),
+            kl_recovery_ci95=self._prompt_ratio_ci95(pkl, invert=True),
+        )
 
     def necessity(self, h_patched) -> Necessity:
         """Score a patched Target (a subset reverted to Base)."""
@@ -802,21 +860,32 @@ class TransplantScorer:
         return self.make_necessity(r)
 
     def make_necessity(self, r: Mapping[str, Any]) -> Necessity:
-        return Necessity(kl_knockout=r["kl"] / self.den, kl_from_target=r["kl"], top1_match_target=r["top1"],
-                         target_nll_retained=self._nll_share(r["nll"]))
+        pkl = list(r["prompt_kl"]) if r.get("prompt_kl") is not None else None
+        return Necessity(
+            kl_knockout=r["kl"] / self.den,
+            kl_from_target=r["kl"],
+            top1_match_target=r["top1"],
+            target_nll_retained=self._nll_share(r["nll"]),
+            prompt_kl_from_target=pkl,
+            kl_knockout_ci95=self._prompt_ratio_ci95(pkl, invert=False),
+        )
 
     @property
-    def base_raw(self) -> dict[str, float]:
+    def base_raw(self) -> dict[str, Any]:
         """The unpatched Base's scores (a zero-diff transplant reproduces them exactly)."""
-        return {"kl": self.kl_base_to_target, "top1": self.top1_match_base, "nll": self.nll_base, "collateral": 0.0}
+        return {"kl": self.kl_base_to_target, "top1": self.top1_match_base, "nll": self.nll_base, "collateral": 0.0,
+                "prompt_kl": list(self.prompt_kl_base_to_target)}
 
     @property
-    def target_raw(self) -> dict[str, float | None]:
+    def target_raw(self) -> dict[str, Any]:
         """The unpatched Target's scores (a zero-diff knockout reproduces them exactly)."""
-        return {"kl": 0.0, "top1": 1.0, "nll": self.nll_target, "collateral": self.collateral_reference_kl}
+        return {"kl": 0.0, "top1": 1.0, "nll": self.nll_target, "collateral": self.collateral_reference_kl,
+                "prompt_kl": [0.0] * self.n_target_prompts}
 
     def reference(self) -> dict[str, Any]:
-        return {"kl_base_to_target": self.kl_base_to_target, "top1_match_base": self.top1_match_base,
+        return {"kl_base_to_target": self.kl_base_to_target,
+                "prompt_kl_base_to_target": list(self.prompt_kl_base_to_target),
+                "top1_match_base": self.top1_match_base,
                 "target_nll_base": self.nll_base, "target_nll_target": self.nll_target,
                 "collateral_reference_kl": self.collateral_reference_kl,
                 "n_target_prompts": self.n_target_prompts, "n_target_positions": self.n_target_positions,
@@ -1083,7 +1152,7 @@ def audit_transplant(
     if wd.dtype_base != wd.dtype_target:
         warnings.append(f"base is {wd.dtype_base} and target {wd.dtype_target}: transplanted values are cast to the "
                         "patched model's dtype, so a full transplant is not bit-exact")
-    sc = TransplantScorer(h_base, h_target, tp, bt, chunk_rows=chunk_rows, ut_step=ut_step)
+    sc = TransplantScorer(h_base, h_target, tp, bt, chunk_rows=chunk_rows, ut_step=ut_step, bootstrap_seed=seed)
     if wd.identical:
         warnings.append("base and target weights are identical: every diff is zero and recoveries are trivial")
     elif sc.kl_base_to_target <= DEN_FLOOR:
