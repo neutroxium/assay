@@ -21,6 +21,7 @@ __all__ = [
     "empirical_p_upper",
     "empirical_p_lower",
     "empirical_p_two_sided",
+    "holm_bonferroni",
     "loo_zscores",
     "robust_zscore",
     "wilson_ci",
@@ -102,6 +103,32 @@ def empirical_p_two_sided(
     r_hi, p_hi = empirical_p_upper(target, controls, tie_tol=tie_tol, allow_inf=allow_inf)
     r_lo, p_lo = empirical_p_lower(target, controls, tie_tol=tie_tol, allow_inf=allow_inf)
     return min(r_hi, r_lo), min(1.0, 2.0 * min(p_hi, p_lo))
+
+
+def _p_values_array(p_values: Sequence[float] | np.ndarray) -> np.ndarray:
+    arr = _finite_floats(list(p_values) if not isinstance(p_values, np.ndarray) else p_values, "p_values")
+    if arr.size and ((arr < 0.0).any() or (arr > 1.0).any()):
+        bad = arr[(arr < 0.0) | (arr > 1.0)][:3].tolist()
+        raise ValueError(f"p_values must lie in [0, 1], got {bad}")
+    return arr
+
+
+def holm_bonferroni(p_values: Sequence[float] | np.ndarray) -> list[float]:
+    """Step-down Holm-Bonferroni FWER-adjusted p-values, preserving input order.
+
+    For sorted ``p_(1) <= ... <= p_(m)``, ``q_(k) = min(1, max_{j <= k} (m - j + 1) * p_(j))``. Ties receive the same
+    adjusted value regardless of order. Rejects non-finite values and values outside ``[0, 1]``.
+    """
+    p = _p_values_array(p_values)
+    m = p.size
+    if m == 0:
+        return []
+    order = np.argsort(p, kind="mergesort")
+    scaled = (m - np.arange(m, dtype=np.float64)) * p[order]
+    adj_sorted = np.minimum(1.0, np.maximum.accumulate(scaled))
+    out = np.empty(m, dtype=np.float64)
+    out[order] = adj_sorted
+    return [float(x) for x in out]
 
 
 def loo_zscores(values: np.ndarray | Sequence[float]) -> np.ndarray:

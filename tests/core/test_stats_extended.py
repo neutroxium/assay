@@ -9,6 +9,7 @@ from assay.core.stats import (
     empirical_p_lower,
     empirical_p_two_sided,
     empirical_p_upper,
+    holm_bonferroni,
 )
 
 
@@ -63,3 +64,22 @@ def test_empirical_p_two_sided_equal_tailed_and_symmetric():
     with pytest.raises(FloatingPointError):
         empirical_p_two_sided(float("nan"), [1.0, 2.0])
     assert empirical_p_two_sided(float("-inf"), [0.0] * 9, allow_inf=True) == (1, 0.2)
+
+
+def test_holm_bonferroni_order_monotonicity_ties_and_validation():
+    assert holm_bonferroni([]) == []
+    assert holm_bonferroni([0.04]) == [pytest.approx(0.04)]
+    # Classic Holm example in unsorted input order: sorted [0.01, 0.04, 0.03, 0.005] -> [0.005, 0.01, 0.03, 0.04]
+    # multipliers 4, 3, 2, 1 -> [0.02, 0.03, 0.06, 0.04] -> cummax -> [0.02, 0.03, 0.06, 0.06]
+    got = holm_bonferroni([0.01, 0.04, 0.03, 0.005])
+    assert got == pytest.approx([0.03, 0.06, 0.06, 0.02], rel=0, abs=1e-15)
+    # Ties get identical adjusted values and clamping caps at 1.0
+    assert holm_bonferroni([0.6, 0.01, 0.01, 0.05]) == pytest.approx([0.6, 0.04, 0.04, 0.10], rel=0, abs=1e-15)
+    assert holm_bonferroni([0.7, 0.6]) == [1.0, 1.0]
+    assert holm_bonferroni([0.0, 1.0]) == [0.0, 1.0]
+    for bad in ([float("nan")], [0.1, float("inf")], [float("-inf")]):
+        with pytest.raises(FloatingPointError):
+            holm_bonferroni(bad)
+    for bad in ([-0.01], [0.2, 1.01]):
+        with pytest.raises(ValueError):
+            holm_bonferroni(bad)
