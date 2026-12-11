@@ -53,3 +53,15 @@ def test_example_03_scan_and_erase(tmp_path, capsys):
     data = json.loads((tmp_path / "scan_and_erase.json").read_text(encoding="utf-8"))
     assert len(data["emitted_recipe"]["terms"]) == 3
     assert data["compile_check"]["equal"] is True and data["compile_check"]["restored"] is True
+
+
+def test_example_04_trajectory_and_multilayer_verify(tmp_path, capsys):
+    mod = _load_example("04_trajectory_and_multilayer_verify.py")
+    code = mod.main(["--out-dir", str(tmp_path)])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "Causality barrier:  PASS" in out and "equal=YES" in out and "restored=YES" in out
+    data = json.loads((tmp_path / "trajectory_and_verify.json").read_text(encoding="utf-8"))
+    assert data["steered_trajectory"]["causality_barrier_ok"] is True
+    assert data["steered_trajectory"]["max_pre_edit_kl"] == 0.0
+    assert data["multilayer_verify"]["equal"] is True and data["multilayer_verify"]["restored"] is True
