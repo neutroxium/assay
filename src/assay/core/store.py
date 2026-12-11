@@ -17,6 +17,7 @@ by all neurons). ``top_k`` keeps ``k_store`` candidates per neuron and pole;
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -29,9 +30,10 @@ import torch
 from .corpus import Corpus, Window, batch_windows
 from .model import ModelHandle
 
-__all__ = ["ActivationStore", "QUANTILE_LEVELS"]
+__all__ = ["ActivationStore", "QUANTILE_LEVELS", "TOP_NEURON_METRICS"]
 
 QUANTILE_LEVELS = (0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95, 0.99, 0.999)
+TOP_NEURON_METRICS = ("std", "max", "abs_max", "sparsity", "skew")
 
 
 @dataclass
@@ -270,6 +272,82 @@ class ActivationStore:
     @property
     def quantile_levels(self) -> list[float]:
         return list(self.meta["quantile_levels"])
+
+    def _quantile_skew(self, layer: int) -> np.ndarray:
+        """Galton/Bowley quantile skewness ``(q95 + q05 - 2*q50) / (q95 - q05)`` in ``[-1, 1]``."""
+        qs = self.quantiles(layer).astype(np.float64)
+        levels = np.asarray(self.quantile_levels, dtype=np.float64)
+        i_lo = int(np.argmin(np.abs(levels - 0.05)))
+        i_mid = int(np.argmin(np.abs(levels - 0.5)))
+        i_hi = int(np.argmin(np.abs(levels - 0.95)))
+        lo, mid, hi = qs[:, i_lo], qs[:, i_mid], qs[:, i_hi]
+        span = hi - lo
+        num = hi + lo - 2.0 * mid
+        out = np.zeros_like(span)
+        valid = span > 1e-12
+        out[valid] = np.clip(num[valid] / span[valid], -1.0, 1.0)
+        return out
+
+    def top_neurons(self, layer: int, k: int = 20, *, by: str = "std") -> list[dict[str, Any]]:
+        """Top-``k`` neurons of ``layer`` ranked descending by ``by`` (std, max, abs_max, sparsity, skew)."""
+        if isinstance(k, bool) or not isinstance(k, (int, np.integer)) or int(k) < 1:
+            raise ValueError(f"k must be a positive integer, got {k!r}")
+        if by not in TOP_NEURON_METRICS:
+            raise ValueError(f"by must be one of {TOP_NEURON_METRICS}, got {by!r}")
+        mean = self.mean(layer).astype(np.float64)
+        std = self.std(layer).astype(np.float64)
+        mx = self.max(layer).astype(np.float64)
+        mn = self.min(layer).astype(np.float64)
+        fp = self.frac_pos(layer).astype(np.float64)
+        if by == "std":
+            score = std
+        elif by == "max":
+            score = mx
+        elif by == "abs_max":
+            score = np.maximum(np.abs(mx), np.abs(mn))
+        elif by == "sparsity":
+            score = 1.0 - fp
+        else:
+            score = self._quantile_skew(layer)
+        order = np.argsort(-score, kind="stable")[: int(k)]
+        return [
+            {
+                "layer": int(layer),
+                "neuron": int(n),
+                "metric": by,
+                "score": float(score[n]),
+                "mean": float(mean[n]),
+                "std": float(std[n]),
+                "max": float(mx[n]),
+                "min": float(mn[n]),
+                "frac_pos": float(fp[n]),
+            }
+            for n in order
+        ]
+
+    def dead_neurons(
+        self,
+        layer: int,
+        *,
+        abs_max_threshold: float = 1e-3,
+        std_threshold: float | None = None,
+    ) -> list[int]:
+        """Sorted indices of dead/near-silent neurons in ``layer`` with ``abs_max <= abs_max_threshold`` (or
+        ``std <= std_threshold`` when given)."""
+        if isinstance(abs_max_threshold, bool) or not (
+            isinstance(abs_max_threshold, (int, float)) and math.isfinite(abs_max_threshold) and abs_max_threshold >= 0
+        ):
+            raise ValueError(f"abs_max_threshold must be a finite number >= 0, got {abs_max_threshold!r}")
+        if std_threshold is not None and (
+            isinstance(std_threshold, bool)
+            or not (isinstance(std_threshold, (int, float)) and math.isfinite(std_threshold) and std_threshold >= 0)
+        ):
+            raise ValueError(f"std_threshold must be a finite number >= 0 or None, got {std_threshold!r}")
+        abs_max = np.maximum(np.abs(self.max(layer)), np.abs(self.min(layer)))
+        mask = abs_max <= float(abs_max_threshold)
+        if std_threshold is not None:
+            mask = mask | (self.std(layer) <= float(std_threshold))
+        return [int(i) for i in np.flatnonzero(mask)]
 
     def attach(self, tokenizer_or_handle: Any) -> ActivationStore:
         self.tokenizer = getattr(tokenizer_or_handle, "tokenizer", tokenizer_or_handle)

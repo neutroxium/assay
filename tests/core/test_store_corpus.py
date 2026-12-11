@@ -205,3 +205,33 @@ def test_corpus_stratified_split_disjoint_balanced_and_deterministic():
     for bad in (0.0, 1.0, -0.1, 1.5, float("nan"), True):
         with pytest.raises(ValueError, match="eval_frac"):
             c.stratified_split(eval_frac=bad)  # type: ignore[arg-type]
+
+
+def test_store_top_neurons_and_dead_neurons(make_tiny):
+    h = make_tiny("qwen3", dtype="float32")
+    _plant(h, layer=0, neuron=7, strength=30.0)
+    # Silence neuron 3 completely by zeroing its up_proj row
+    with torch.no_grad():
+        _, up = h.w_in(0)
+        up[3].zero_()
+    st = ActivationStore.build(h, _corpus(), layers=[0], ctx=16, batch_size=4, k_store=8)
+
+    for metric in ("std", "max", "abs_max", "sparsity", "skew"):
+        top = st.top_neurons(0, k=5, by=metric)
+        assert len(top) == 5 and all(r["metric"] == metric for r in top)
+        scores = [r["score"] for r in top]
+        assert scores == sorted(scores, reverse=True)
+    # Planted neuron 7 dominates max and abs_max
+    assert st.top_neurons(0, k=1, by="max")[0]["neuron"] == 7
+    assert st.top_neurons(0, k=1, by="abs_max")[0]["neuron"] == 7
+    # Zeroed neuron 3 is detected as dead
+    dead = st.dead_neurons(0, abs_max_threshold=1e-6)
+    assert 3 in dead and 7 not in dead
+    dead_std = st.dead_neurons(0, abs_max_threshold=0.0, std_threshold=1e-6)
+    assert 3 in dead_std
+    with pytest.raises(ValueError, match="by must be"):
+        st.top_neurons(0, by="bogus")
+    with pytest.raises(ValueError, match="k must be"):
+        st.top_neurons(0, k=0)
+    with pytest.raises(ValueError, match="abs_max_threshold"):
+        st.dead_neurons(0, abs_max_threshold=-1.0)
