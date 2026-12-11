@@ -95,7 +95,10 @@ class _RenderCtx:
         if not multiline:
             s = s.replace("\r", " ").replace("\n", " ")
         if self.escape_html:
-            s = s.replace("<", "&lt;").replace(">", "&gt;")
+            # Escaping every '<' makes raw HTML tag open impossible under CommonMark/GFM/HTML5 while keeping
+            # ASCII arrows ('->') and inequalities ('>=') readable in plain Markdown; also escape line-leading '>'.
+            s = s.replace("<", "&lt;")
+            s = re.sub(r"(?m)^([ \t]*)>", r"\1&gt;", s)
         return s
 
     def text(self, v: Any) -> str:
@@ -620,8 +623,9 @@ def render_markdown_report(
 ) -> str:
     """Render any saved ``assay --json`` payload (or result object) as understated technical Markdown.
 
-    Escapes raw HTML angle brackets in interpolated payload fields, titles, warnings, and caveats so rendered Markdown
-    does not pass through active HTML tags when viewed in permissive renderers.
+    Escapes raw HTML tag openers (``<``) and line-leading blockquote markers (``>``) in interpolated payload fields,
+    titles, warnings, and caveats so rendered Markdown does not pass through active HTML tags when viewed in permissive
+    renderers.
     """
     data = load_result_json(result)
     kind = detect_report_kind(data)

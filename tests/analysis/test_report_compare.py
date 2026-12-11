@@ -108,14 +108,18 @@ def test_render_html_report_is_standalone_and_escapes_xss_payloads():
     assert "&lt;/style&gt;&lt;script&gt;document.cookie&lt;/script&gt;" in doc
     assert "<table>" in doc and "</table>" in doc
 
-    # Markdown output must also escape raw HTML tags across title, bullets, tables, warnings, and caveat
+    # Markdown output must also neutralize raw HTML tags across title, bullets, tables, warnings, and caveat
     md = render_markdown_report(payload, title=f"Report {xss_script}\n## injected")
     assert "<script" not in md.lower()
     assert "<img" not in md.lower()
     assert "</style" not in md.lower()
-    assert "&lt;script&gt;alert('xss')&lt;/script&gt;" in md
-    assert "&lt;img src=x onerror=\"alert(1)\"&gt;" in md
+    assert "&lt;script>alert('xss')&lt;/script>" in md
+    assert "&lt;img src=x onerror=\"alert(1)\">" in md
     assert "\n## injected" not in md
+    # Plain ASCII arrows in titles stay readable while line-leading '>' blockquotes in caveats are escaped
+    md_arrow = render_markdown_report({**payload, "caveat": "> quoted\nBase -> Target"}, title="Base -> Stage 2")
+    assert "# Base -> Stage 2" in md_arrow
+    assert "&gt; quoted" in md_arrow and "Base -> Target" in md_arrow
 
 
 def test_compare_runs_reproducibility_diffs_sign_flips_and_rendering(tmp_path: Path):
@@ -176,10 +180,10 @@ def test_compare_runs_reproducibility_diffs_sign_flips_and_rendering(tmp_path: P
     assert comp_huge.exact_match is True
 
 
-def test_wave2_public_exports_complete_and_importable():
+def test_v05_public_exports_complete_and_importable():
     import assay
 
-    wave2_names = (
+    v05_names = (
         "PreregSpec",
         "PreregVerification",
         "verify_result_against_prereg",
@@ -201,7 +205,7 @@ def test_wave2_public_exports_complete_and_importable():
         "compare_runs",
         "RunComparison",
     )
-    for name in wave2_names:
+    for name in v05_names:
         assert name in assay.__all__, name
         assert getattr(assay, name) is not None, name
     assert assay.__version__ == "0.5.0"
