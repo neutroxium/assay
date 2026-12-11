@@ -18,11 +18,14 @@ pip install -e ".[dev]"
 Run the checks that CI runs:
 
 ```bash
-ruff check src tests scripts
+ruff check src tests scripts examples
+node --check src/assay/web/static/app.js
+node --check src/assay/web/static/charts.js
 pytest
 ```
 
-CI tests Python 3.11 and 3.12. Development never needs a GPU.
+CI tests Python 3.11 and 3.12 with `HF_HUB_OFFLINE=1`, `OMP_NUM_THREADS=1`, and `MKL_NUM_THREADS=1`. Development never
+needs a GPU.
 
 ## Tests must run offline
 
@@ -42,12 +45,21 @@ CI tests Python 3.11 and 3.12. Development never needs a GPU.
 
 ## Exactness invariants
 
-- **Interventions.** Every intervention mode (`add`, `mul`, `clamp`, `mean`, `ResidAdd`) must match editing the weights
-  by hand. A change to `src/assay/core/hooks.py` needs a test that compares `intervene(...)` with a hand-edited copy
-  of the model.
+- **Interventions & compiled weights.** Every intervention mode (`add`, `mul`, `clamp`, `mean`, `ResidAdd`,
+  `ResidProjectOut`) must match editing the weights by hand. Single-layer edits (`equality_check`), multi-layer recipes
+  (`recipe_equality_check`), and directional erasure (`erasure_equality_check`) must match hooked logits within
+  `verify.tolerance` and restore weights bit-for-bit (SHA-256).
 - **Engine.** A change to `src/assay/core/engine.py` must keep the float64 parity tests in `tests/test_assay_depth.py`
-  passing. Those tests require `< 1e-11` against naive `intervene()` and `< 1e-12` across batch and chunk sizes.
-- **p-values.** Every empirical p-value goes through `assay.core.stats.empirical_p_upper`.
+  passing (`< 1e-11` against naive `intervene()`, `< 1e-12` across `chunk_rows` and `condition_batch_size`).
+- **Causality barrier & splits.** Steered trajectories (`compare_steered_trajectory`) must maintain exact zero KL and
+  zero residual diff below `min(recipe.layers)`. Train/eval splits in `scan`, `erasure`, and `procrustes` must run
+  separate forward passes with zero test leakage.
+- **p-values & multiple testing.** Every empirical p-value goes through `assay.core.stats.empirical_p_upper` / `_lower`
+  / `_two_sided`, with Holm-Bonferroni (`holm_bonferroni`) or Benjamini-Hochberg (`benjamini_hochberg`) for families
+  of tests.
+- **Workbench & examples.** Changes under `src/assay/web/static/` must pass all CSP, zero-inline-script/style,
+  zero-external-URL, `node --check`, and form-to-API sync tests in `tests/test_web_app.py`. New scripts under
+  `examples/` must run offline on `tiny_model` and have smoke tests in `tests/test_examples.py`.
 
 ## Method changes
 

@@ -20,8 +20,9 @@ accounts. The library and the analysis commands open no network listener. The on
 
 **What is untrusted.** Model sources (`--model`, `--tokenizer` and `--adapter` strings), model repositories, LoRA
 adapters and local checkpoint folders: weights, configs, tokenizers, chat templates and any Python code they ship.
-Text files passed with `--text`, `--prompt`, `--pos-file`, `--neg-file` and `--roles-json`. Recipe JSON files. For the
-workbench, also every HTTP request and every saved result file opened in the page.
+Text files passed with `--text`, `--prompt`, `--prompts-file`, `--pos-file`, `--neg-file` and `--roles-json`. Recipe,
+pre-registration, and saved result JSON files. For the workbench, also every HTTP request, inline prompt list, and
+saved result file opened, compared, or exported through the page.
 
 **Defaults that protect you:**
 
@@ -57,10 +58,12 @@ workbench, also every HTTP request and every saved result file opened in the pag
   `subprocess`, `eval(`, ...), are refused. This blocklist is defense-in-depth on top of Transformers'
   `ImmutableSandboxedEnvironment`; it is not exhaustive against obfuscated Jinja2 syntax and does not bound render
   time on hostile loops, so only pass `--chat-template` for tokenizers you trust.
-- **Input files are data, and bounded.** `--pos-file`, `--neg-file` and `--roles-json` must be regular files of at
-  most 2 MiB, checked before they are read (directories and FIFOs are refused, exit code 2). Text, prompt and recipe
-  files are parsed as plain text or JSON and never executed. Output goes only to stdout and to the path you pass to
-  `--out`.
+- **Input files and cache deletion are bounded.** `--pos-file`, `--neg-file`, `--roles-json`, and `--prompts-file` must
+  be regular files of at most 2 MiB, checked before reading (directories and FIFOs are refused, exit code 2).
+  Pre-registration files are SHA-256 tamper-checked on load (`PreregSpec`). `assay cache clear` requires explicit
+  `--yes`, refuses symlinks, filesystem roots, and `$HOME`, and confines deletion strictly inside resolved
+  `cache_dir()`. Standalone HTML reports (`assay report --format html` and `/api/report`) strictly escape every data
+  string via `html.escape(..., quote=True)` and emit zero `<script>` tags and zero external URLs.
 - **No telemetry.** Assay sends nothing anywhere. It uses the network only when Hugging Face libraries download a
   model or tokenizer you named, or when you call `Corpus.fineweb`. Set `HF_HUB_OFFLINE=1` to forbid even that. The
   test suite runs with it set.
@@ -82,13 +85,25 @@ What it does defend against is web pages and other hosts:
 - **Headers.** Every response carries `Content-Security-Policy` (`default-src 'self'`, no inline script or style),
   `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and same-origin
   resource and opener policies. API responses are `Cache-Control: no-store`.
-- **Requests cannot loosen the defaults.** Unknown parameters are refused. `trust_remote_code` and `allow_pickle` come
-  only from the flags the server was started with, and requests cannot set the device, an output path or an input file.
-  Recipes are parsed from the request text and never read from disk. Model, target and adapter sources pass the same
-  allowlist and folder preflight as on the command line. As on the command line, a source may name any checkpoint
-  folder the account can read, or a Hub repository to download.
-- **Bounds.** Request bodies are capped (2 MiB for a job, 16 MiB for a file to convert), lists at 256 entries, and one
-  job runs at a time with at most four waiting. A job has no time limit; cancel it from the page.
+- **Requests cannot loosen the defaults or read arbitrary files.** Unknown parameters are refused. `trust_remote_code`
+  and `allow_pickle` come only from the flags the server was started with, and requests cannot set the device, an
+  output path or any input file path (`--pos-file`, `--neg-file`, `--roles-json`, `--out`). Recipes on `audit`,
+  `phase_curve`, and `trajectory` are parsed from request text and never read from disk; contrastive prompts for
+  `decompose`, `scan`, and `erase` are passed inline (`pos_texts`, `neg_texts`). Model, target and adapter sources pass
+  the same allowlist and folder preflight as on the command line. As on the command line, a source may name any
+  checkpoint folder the account can read, or a Hub repository to download.
+- **Health, comparison, and report endpoints.**
+  - `GET /api/health` returns loopback status (`ok`, `version`, `uptime_seconds`, `queued`, `running`) under `Host`,
+    `Origin`/`Sec-Fetch-Site`, `Cache-Control: no-store`, and all `SECURITY_HEADERS`. It never exposes `X-Assay-Token`.
+  - `POST /api/compare` compares two runs given strictly as 16-hex job IDs or inline JSON objects (strict RFC 8259
+    JSON, 16 MiB cap, requires `Host`, `Origin`, and `X-Assay-Token`). Any string that is not a 16-hex job ID is
+    rejected with HTTP 400 and never passed to the filesystem.
+  - `POST /api/report` renders Markdown (`md`) or standalone HTML (`html`) from a 16-hex `job_id` or inline `data` JSON
+    object (strict RFC 8259 JSON, 16 MiB cap, requires `Host`, `Origin`, and `X-Assay-Token`), never reading disk paths,
+    and returns strictly escaped output inside a JSON envelope with `SECURITY_HEADERS`.
+- **Bounds.** Request bodies are capped (2 MiB for `/api/run`, 16 MiB for `/api/inspect-json`, `/api/compare`, and
+  `/api/report`), lists at 256 entries, and one job runs at a time with at most four waiting. A job has no time limit;
+  cancel it from the page.
 - **Errors and files.** Errors are one-line JSON without tracebacks, with Hugging Face tokens redacted. Static files
   are served only from the package's `static` folder. The server writes no files of its own; jobs use the same caches as
   the command line. Files dropped on the page are read by the browser (one with bare `NaN` literals is also sent to the
