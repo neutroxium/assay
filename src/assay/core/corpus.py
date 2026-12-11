@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import random
 import stat
 from collections.abc import Iterator, Sequence
@@ -275,6 +276,39 @@ class Corpus:
         rng = random.Random(seed)
         idx = sorted(rng.sample(range(len(self.docs)), min(n, len(self.docs))))
         return Corpus([self.docs[i] for i in idx], name=self.name)
+
+    def stratified_split(self, eval_frac: float = 0.2, *, seed: int = 0) -> tuple[Corpus, Corpus]:
+        """Leak-free deterministic ``(train, eval)`` split stratified by document ``category``.
+
+        Every category with at least 2 documents contributes at least one document to both splits (``eval_frac``
+        rounded to ``1 .. n_cat - 1``); singleton categories go to ``train``. Splits are disjoint by construction.
+        """
+        if isinstance(eval_frac, bool) or not (isinstance(eval_frac, (int, float)) and math.isfinite(eval_frac)):
+            raise ValueError(f"eval_frac must be a finite float in (0, 1), got {eval_frac!r}")
+        if not 0.0 < float(eval_frac) < 1.0:
+            raise ValueError(f"eval_frac must lie strictly in (0, 1), got {eval_frac!r}")
+        by_cat: dict[str, list[int]] = {}
+        for i, d in enumerate(self.docs):
+            by_cat.setdefault(str(d.get("category", "misc")), []).append(i)
+        rng = random.Random(seed)
+        train_idx: list[int] = []
+        eval_idx: list[int] = []
+        for cat in sorted(by_cat):
+            idxs = list(by_cat[cat])
+            rng.shuffle(idxs)
+            n_c = len(idxs)
+            if n_c == 1:
+                train_idx.extend(idxs)
+            else:
+                n_eval = max(1, min(n_c - 1, round(n_c * float(eval_frac))))
+                eval_idx.extend(idxs[:n_eval])
+                train_idx.extend(idxs[n_eval:])
+        train_idx.sort()
+        eval_idx.sort()
+        return (
+            Corpus([self.docs[i] for i in train_idx], name=f"{self.name}:train"),
+            Corpus([self.docs[i] for i in eval_idx], name=f"{self.name}:eval"),
+        )
 
     def save_jsonl(self, path: str | Path) -> Path:
         p = Path(path)

@@ -180,3 +180,28 @@ def test_corpus_sha256_and_from_directory(tmp_path):
         Corpus.from_directory(root)
     with pytest.raises(FileNotFoundError):
         Corpus.from_directory(tmp_path / "missing")
+
+
+def test_corpus_stratified_split_disjoint_balanced_and_deterministic():
+    c = Corpus.builtin()  # 12 categories x 10 passages
+    tr1, ev1 = c.stratified_split(eval_frac=0.2, seed=42)
+    tr2, ev2 = c.stratified_split(eval_frac=0.2, seed=42)
+    tr3, ev3 = c.stratified_split(eval_frac=0.2, seed=99)
+    assert tr1.sha256() == tr2.sha256() and ev1.sha256() == ev2.sha256()
+    assert ev1.sha256() != ev3.sha256()
+    assert len(tr1) + len(ev1) == len(c)
+    assert tr1.name == "builtin:train" and ev1.name == "builtin:eval"
+    # Strictly disjoint IDs and texts
+    tr_ids, ev_ids = {d["id"] for d in tr1}, {d["id"] for d in ev1}
+    assert tr_ids.isdisjoint(ev_ids) and tr_ids | ev_ids == {d["id"] for d in c}
+    # Every category (10 docs) gets exactly 8 train / 2 eval
+    for cat in c.categories:
+        assert len(tr1.filter(cat)) == 8 and len(ev1.filter(cat)) == 2
+    # Singleton category stays in train without crashing
+    small = Corpus([{"text": "only one", "category": "solo"}, {"text": "a", "category": "pair"},
+                    {"text": "b", "category": "pair"}], name="small")
+    st, se = small.stratified_split(eval_frac=0.5, seed=0)
+    assert len(st) == 2 and len(se) == 1 and len(se.filter("pair")) == 1
+    for bad in (0.0, 1.0, -0.1, 1.5, float("nan"), True):
+        with pytest.raises(ValueError, match="eval_frac"):
+            c.stratified_split(eval_frac=bad)  # type: ignore[arg-type]
