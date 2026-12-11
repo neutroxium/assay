@@ -19,6 +19,8 @@ from assay.core.stats import (
     empirical_p_two_sided,
     empirical_p_upper,
     holm_bonferroni,
+    rankdata,
+    spearman_rho,
 )
 
 
@@ -229,3 +231,31 @@ def test_cliffs_delta_exact_ties_and_auroc_identity():
         cliffs_delta([], [1.0])
     with pytest.raises(FloatingPointError):
         cliffs_delta([1.0], [float("inf")])
+
+
+def test_rankdata_and_spearman_rho_centralized_with_ties():
+    from assay.analysis import transplant as T
+
+    assert T.spearman_rho is spearman_rho
+    assert rankdata([]).tolist() == []
+    assert rankdata([42.0]).tolist() == [1.0]
+    assert rankdata([5.0, 2.0, 5.0, 1.0, 2.0]).tolist() == [4.5, 2.5, 4.5, 1.0, 2.5]
+    # Exact tie handling matches scipy.stats.spearmanr
+    x = np.array([1.0, 2.0, 2.0, 4.0, 5.0, 5.0, 7.0])
+    y = np.array([3.0, 1.0, 4.0, 4.0, 2.0, 9.0, 9.0])
+    rho = spearman_rho(x, y)
+    assert rho is not None and -1.0 <= rho <= 1.0
+    scipy_stats = pytest.importorskip("scipy.stats")
+    assert rho == pytest.approx(float(scipy_stats.spearmanr(x, y).statistic), rel=0, abs=1e-14)
+    assert rankdata(x).tolist() == pytest.approx(scipy_stats.rankdata(x).tolist(), rel=0, abs=1e-15)
+    # Monotone transform invariance and edge cases
+    assert spearman_rho(x, np.exp(x)) == pytest.approx(1.0, abs=1e-15)
+    assert spearman_rho(x, -np.exp(x)) == pytest.approx(-1.0, abs=1e-15)
+    assert spearman_rho([1.0, 2.0], [2.0, 3.0]) is None
+    assert spearman_rho([1.0, 1.0, 1.0], [1.0, 2.0, 3.0]) is None
+    with pytest.raises(ValueError, match="equal-length"):
+        spearman_rho([1.0, 2.0, 3.0], [1.0, 2.0])
+    with pytest.raises(FloatingPointError):
+        rankdata([1.0, float("nan")])
+    with pytest.raises(FloatingPointError):
+        spearman_rho([1.0, 2.0, float("inf")], [1.0, 2.0, 3.0])

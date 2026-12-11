@@ -27,6 +27,8 @@ __all__ = [
     "bootstrap_diff_ci",
     "cohens_d",
     "cliffs_delta",
+    "rankdata",
+    "spearman_rho",
     "loo_zscores",
     "robust_zscore",
     "wilson_ci",
@@ -306,6 +308,35 @@ def cliffs_delta(a: Sequence[float] | np.ndarray, b: Sequence[float] | np.ndarra
     total = int(xa.size * xb.size)
     n_lt = total - n_le
     return float(max(-1.0, min(1.0, (n_gt - n_lt) / total)))
+
+
+def rankdata(values: Sequence[float] | np.ndarray) -> np.ndarray:
+    """1-based ranks with ties averaged (matches ``scipy.stats.rankdata(..., method='average')``)."""
+    x = _finite_floats(list(values) if not isinstance(values, np.ndarray) else values, "values")
+    if x.size == 0:
+        return np.empty(0, dtype=np.float64)
+    order = np.argsort(x, kind="mergesort")
+    xs = x[order]
+    ranks = np.empty(x.size, dtype=np.float64)
+    starts = np.flatnonzero(np.r_[True, xs[1:] != xs[:-1]])
+    ends = np.r_[starts[1:], x.size]
+    for s, e in zip(starts, ends):
+        ranks[order[s:e]] = 0.5 * (s + e - 1) + 1.0
+    return ranks
+
+
+def spearman_rho(x: Sequence[float] | np.ndarray, y: Sequence[float] | np.ndarray) -> float | None:
+    """Spearman rank correlation (average ranks for ties) in numpy; ``None`` when either side is constant or ``n < 3``."""
+    ax = _finite_floats(list(x) if not isinstance(x, np.ndarray) else x, "x")
+    ay = _finite_floats(list(y) if not isinstance(y, np.ndarray) else y, "y")
+    if ax.size != ay.size:
+        raise ValueError("spearman_rho needs equal-length inputs")
+    if ax.size < 3:
+        return None
+    rx, ry = rankdata(ax), rankdata(ay)
+    rx, ry = rx - rx.mean(), ry - ry.mean()
+    den = math.sqrt(float((rx * rx).sum()) * float((ry * ry).sum()))
+    return None if den == 0.0 else float(max(-1.0, min(1.0, (rx * ry).sum() / den)))
 
 
 def loo_zscores(values: np.ndarray | Sequence[float]) -> np.ndarray:

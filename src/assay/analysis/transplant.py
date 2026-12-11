@@ -44,7 +44,8 @@ import torch
 from assay.core._passages import calibration_passages
 from assay.core.engine import UNEMBED_ROW_CHUNK, _check_chunk_rows, forward_selected_hidden, kl_rows, unembed_rows
 from assay.core.hooks import suspended
-from assay.core.stats import empirical_p_upper, json_safe
+from assay.core.stats import empirical_p_upper, json_safe, spearman_rho
+from assay.core.stats import rankdata as _rankdata
 
 __all__ = [
     "COMPONENTS",
@@ -807,32 +808,6 @@ class TransplantAuditResult:
 
 
 # ============================================================================ statistics helpers
-def _rankdata(x: np.ndarray) -> np.ndarray:
-    """1-based ranks with ties averaged (as ``scipy.stats.rankdata``)."""
-    x = np.asarray(x, dtype=np.float64).reshape(-1)
-    order = np.argsort(x, kind="mergesort")
-    xs = x[order]
-    ranks = np.empty(x.size)
-    starts = np.flatnonzero(np.r_[True, xs[1:] != xs[:-1]])
-    ends = np.r_[starts[1:], x.size]
-    for s, e in zip(starts, ends):
-        ranks[order[s:e]] = 0.5 * (s + e - 1) + 1.0
-    return ranks
-
-
-def spearman_rho(x: Sequence[float] | np.ndarray, y: Sequence[float] | np.ndarray) -> float | None:
-    """Spearman rank correlation (average ranks for ties) in numpy; None when either side is constant or n < 3."""
-    x, y = np.asarray(x, dtype=np.float64).reshape(-1), np.asarray(y, dtype=np.float64).reshape(-1)
-    if x.size != y.size:
-        raise ValueError("spearman_rho needs equal-length inputs")
-    if x.size < 3:
-        return None
-    rx, ry = _rankdata(x), _rankdata(y)
-    rx, ry = rx - rx.mean(), ry - ry.mean()
-    den = math.sqrt(float((rx * rx).sum()) * float((ry * ry).sum()))
-    return None if den == 0 else float((rx * ry).sum() / den)
-
-
 def depth_quartiles(n_layers: int) -> list[list[int]]:
     """``range(n_layers)`` in (at most) 4 contiguous, nearly equal blocks; fewer when ``n_layers < 4``."""
     return [list(map(int, b)) for b in np.array_split(np.arange(int(n_layers)), min(4, int(n_layers))) if len(b)]
