@@ -13,8 +13,10 @@ from assay.analysis.oscilloscope import unembedding_meter
 from assay.analysis.scan import (
     SCAN_PRESETS,
     ContrastiveScanResult,
+    OutlierScanResult,
     WeightScanResult,
     get_scan_preset,
+    scan_activation_outliers,
     scan_contrastive_neurons,
     scan_weight_neurons,
 )
@@ -183,5 +185,56 @@ def test_scan_presets_and_to_recipe_feeds_audit_recipe(preset):
 
     with pytest.raises(ValueError, match="unknown scan preset"):
         get_scan_preset("nonexistent")
+
+
+def test_scan_activation_outliers_detects_sink_heavy_tail_and_dead_neurons():
+    h = tiny_model("qwen3", dtype="float64", n_layers=2, d_model=32, d_mlp=64)
+    # Plant dead neuron at L0 N7 (zero input projections)
+    with torch.no_grad():
+        Wg, Wu = h.w_in(0)
+        Wu[7].zero_()
+        if Wg is not None:
+            Wg[7].zero_()
+
+    # Plant pos-0 sink at L0 N11 and heavy-tail spike on one body token at L1 N22
+    def plant_l0(module, args):
+        x = args[0].clone()
+        x[:, 0, 11] = 200.0
+        x[:, 1:, 11] = 0.05
+        return (x,) + tuple(args[1:])
+
+    def plant_l1(module, args):
+        x = args[0].clone()
+        x[:, :, 22] = 0.01
+        x[0, 3, 22] = 80.0
+        return (x,) + tuple(args[1:])
+
+    hd0 = h.adapter.down_proj(0).register_forward_pre_hook(plant_l0)
+    hd1 = h.adapter.down_proj(1).register_forward_pre_hook(plant_l1)
+    texts = [
+        "The river rose over its banks and the bridge held firm.",
+        "A small creek feeds the lake below the hills at dawn.",
+        "Numbers like 12 and 34 appear in the ledger today.",
+    ]
+    try:
+        res = scan_activation_outliers(h, texts=texts, layers=[0, 1], k=10)
+    finally:
+        hd0.remove()
+        hd1.remove()
+
+    assert isinstance(res, OutlierScanResult)
+    assert res.scan_mode == "outliers" and res.n_texts == 3 and res.n_body_tokens > 0
+    assert (res.pos0_sinks[0].layer, res.pos0_sinks[0].neuron) == (0, 11)
+    assert res.pos0_sinks[0].is_pos0_sink and res.pos0_sinks[0].pos0_to_body_peak_ratio > 100.0
+    assert (res.heavy_tail[0].layer, res.heavy_tail[0].neuron) == (1, 22)
+    assert res.heavy_tail[0].body_kurtosis > 20.0
+    assert {"layer": 0, "neuron": 7} in res.dead_neurons
+    assert 7 in res.layer_summaries[0].dead_indices
+    assert res.layer_summaries[0].n_dead >= 1
+
+    rec = res.to_recipe(k=2, dose=0.5, category="heavy_tail")
+    assert len(rec.terms) == 2
+    json.dumps(res.to_dict(), allow_nan=False)
+
 
 

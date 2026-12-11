@@ -21,10 +21,11 @@ from typing import Any
 import numpy as np
 import torch
 
+from assay.core.hooks import record
 from assay.core.model import ModelHandle
 from assay.core.stats import auroc, cohens_d, empirical_p_upper, holm_bonferroni, json_safe, robust_zscore
 
-from .audit import EXPLORATORY, RecipeSpec, RecipeTerm, _capture
+from .audit import EXPLORATORY, RecipeSpec, RecipeTerm, _capture, heldout_passages
 from .interactions import INJECTION_A, INJECTION_B, _is_layernorm, _vec_at, effective_norm_gain
 from .oscilloscope import _proj, _unembed_weight, _unit, unembedding_gram
 
@@ -40,8 +41,12 @@ __all__ = [
     "WeightScanResult",
     "ContrastiveNeuronCandidate",
     "ContrastiveScanResult",
+    "OutlierNeuronCandidate",
+    "OutlierLayerSummary",
+    "OutlierScanResult",
     "scan_weight_neurons",
     "scan_contrastive_neurons",
+    "scan_activation_outliers",
 ]
 
 FACTUAL_VS_MATH_A: tuple[str, ...] = (
@@ -695,4 +700,253 @@ def scan_contrastive_neurons(
         preset=preset_name,
         dtype=str(h.dtype).replace("torch.", ""),
     )
+
+
+# ============================================================================ activation outlier scan
+@dataclass(frozen=True)
+class OutlierNeuronCandidate:
+    layer: int
+    neuron: int
+    pole: str
+    pos0_abs_max: float
+    body_abs_max: float
+    pos0_to_body_peak_ratio: float
+    body_kurtosis: float
+    body_crest: float
+    is_pos0_sink: bool
+    is_dead: bool
+    category: str  # "pos0_sink" | "heavy_tail"
+
+    @property
+    def ref(self) -> str:
+        return f"L{self.layer} N{self.neuron} {self.pole}"
+
+
+@dataclass(frozen=True)
+class OutlierLayerSummary:
+    layer: int
+    n_neurons: int
+    n_pos0_sinks: int
+    n_dead: int
+    dead_fraction: float
+    median_body_kurtosis: float
+    max_body_kurtosis: float
+    max_pos0_ratio: float
+    dead_indices: list[int]
+
+
+@dataclass(frozen=True)
+class OutlierScanResult:
+    model: str
+    family: str
+    scan_mode: str  # "outliers"
+    layers: list[int]
+    n_texts: int
+    n_body_tokens: int
+    k: int
+    pos0_sinks: list[OutlierNeuronCandidate]
+    heavy_tail: list[OutlierNeuronCandidate]
+    dead_neurons: list[dict[str, int]]
+    layer_summaries: list[OutlierLayerSummary]
+    caveat: str
+    dtype: str = ""
+
+    @property
+    def candidates(self) -> list[OutlierNeuronCandidate]:
+        return list(self.heavy_tail)
+
+    def to_recipe(
+        self,
+        k: int = 5,
+        dose: float = 1.0,
+        *,
+        category: str = "heavy_tail",
+        units: str = "resid",
+    ) -> RecipeSpec:
+        """Emit a canonical :class:`~assay.analysis.audit.RecipeSpec` from top-``k`` outlier candidates."""
+        if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+            raise ValueError(f"k must be an integer >= 1, got {k!r}")
+        if isinstance(dose, bool) or not (isinstance(dose, (int, float)) and math.isfinite(dose)):
+            raise ValueError(f"dose must be a finite number, got {dose!r}")
+        pools = {"heavy_tail": self.heavy_tail, "pos0_sink": self.pos0_sinks}
+        if category not in pools:
+            raise ValueError(f"category must be one of {tuple(pools)}, got {category!r}")
+        picked = pools[category][:k]
+        if not picked:
+            raise ValueError(f"no candidates available in category {category!r}")
+        terms = tuple(
+            sorted(
+                (
+                    RecipeTerm(
+                        layer=c.layer,
+                        neuron=c.neuron,
+                        dose=float(dose) if c.pole == "+" else -float(dose),
+                        explicit_pole=c.pole,
+                    )
+                    for c in picked
+                ),
+                key=lambda t: (t.layer, t.neuron),
+            )
+        )
+        return RecipeSpec(terms=terms, units=units, model=self.model, name=f"scan_outliers_{category}")
+
+    def to_dict(self) -> dict[str, Any]:
+        d = json_safe(asdict(self))
+        d["kind"] = "scan"
+        d["candidates"] = json_safe(self.heavy_tail)
+        return d
+
+
+def scan_activation_outliers(
+    h: ModelHandle,
+    texts: Sequence[str] | None = None,
+    *,
+    layers: Sequence[int] | int | None = None,
+    k: int = 20,
+    max_length: int = 128,
+    batch_size: int = 8,
+    sink_ratio_threshold: float = 10.0,
+    dead_threshold: float = 1e-8,
+) -> OutlierScanResult:
+    """One-pass ``record`` scan flagging position-0 massive activations, heavy-tail outliers, and dead neurons.
+
+    Position 0 (first real token per sequence) is kept strictly apart from body tokens (``r >= 1``). A neuron is
+    flagged as a position-0 sink when ``pos0_abs_max > sink_ratio_threshold * max(body_abs_max, 1e-6)`` (matching
+    :func:`assay.analysis.oscilloscope.channel_selectivity_stats`), and as dead when ``body_abs_max <= dead_threshold``.
+    """
+    layer_list = _resolve_layers(h, layers)
+    k = _check_k(k)
+    if isinstance(max_length, bool) or not isinstance(max_length, int) or max_length < 2:
+        raise ValueError(f"max_length must be an integer >= 2, got {max_length!r}")
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1:
+        raise ValueError(f"batch_size must be an integer >= 1, got {batch_size!r}")
+    if isinstance(sink_ratio_threshold, bool) or not (math.isfinite(sink_ratio_threshold) and sink_ratio_threshold > 0):
+        raise ValueError(f"sink_ratio_threshold must be positive and finite, got {sink_ratio_threshold!r}")
+    if isinstance(dead_threshold, bool) or not (math.isfinite(dead_threshold) and dead_threshold >= 0):
+        raise ValueError(f"dead_threshold must be >= 0 and finite, got {dead_threshold!r}")
+
+    txts = heldout_passages(0) if texts is None else [t for t in texts if isinstance(t, str) and t.strip()]
+    if not txts:
+        raise ValueError("give at least one non-empty text")
+
+    enc = h.tokenize(txts, max_length=max_length)
+    rec = record(h, enc, layers=layer_list, batch_size=batch_size)
+    mask = rec["mask"].bool()  # [B, T]
+    B = int(mask.shape[0])
+    first_idx = mask.long().argmax(dim=1)  # [B]
+    body_mask = mask.clone()
+    body_mask[torch.arange(B), first_idx] = False
+    has_body = bool(body_mask.any())
+    if not has_body:
+        body_mask = mask
+    n_body = int(body_mask.sum())
+
+    sink_rows: list[OutlierNeuronCandidate] = []
+    tail_rows: list[OutlierNeuronCandidate] = []
+    dead_all: list[dict[str, int]] = []
+    summaries: list[OutlierLayerSummary] = []
+
+    ar_b = torch.arange(B)
+    for L in layer_list:
+        acts = rec[L].double()  # [B, T, d_mlp]
+        pos0_vals = acts[ar_b, first_idx]  # [B, d_mlp]
+        pos0_abs_max = pos0_vals.abs().max(dim=0).values  # [d_mlp]
+        ab = acts[body_mask]  # [N_body, d_mlp]
+        body_abs_max = ab.abs().max(dim=0).values
+        pos_peak = ab.clamp_min(0.0).max(dim=0).values
+        neg_peak = (-ab).clamp_min(0.0).max(dim=0).values
+        body_rms = (ab * ab).mean(dim=0).sqrt()
+        body_crest = body_abs_max / (body_rms + 1e-12)
+
+        centered = ab - ab.mean(dim=0, keepdim=True)
+        var = (centered * centered).mean(dim=0)
+        kurt = torch.zeros_like(var)
+        ok = var > 1e-24
+        if bool(ok.any()):
+            kurt[ok] = ((centered[:, ok] ** 4).mean(dim=0)) / (var[ok] * var[ok]) - 3.0
+
+        pos0_ratio = pos0_abs_max / body_abs_max.clamp_min(1e-12) if has_body else torch.ones_like(pos0_abs_max)
+        is_sink = (pos0_abs_max > float(sink_ratio_threshold) * body_abs_max.clamp_min(1e-6)) if has_body else torch.zeros_like(pos0_abs_max, dtype=torch.bool)
+        is_dead = body_abs_max <= float(dead_threshold)
+
+        dead_idx = is_dead.nonzero().flatten().tolist()
+        for n in dead_idx:
+            dead_all.append({"layer": L, "neuron": int(n)})
+
+        live = ~is_dead
+        lv_k = kurt[live] if bool(live.any()) else kurt
+        summaries.append(
+            OutlierLayerSummary(
+                layer=L,
+                n_neurons=int(h.d_mlp),
+                n_pos0_sinks=int(is_sink.sum()),
+                n_dead=len(dead_idx),
+                dead_fraction=len(dead_idx) / max(int(h.d_mlp), 1),
+                median_body_kurtosis=float(torch.median(lv_k)) if lv_k.numel() else 0.0,
+                max_body_kurtosis=float(lv_k.max()) if lv_k.numel() else 0.0,
+                max_pos0_ratio=float(pos0_ratio.max()) if pos0_ratio.numel() else 0.0,
+                dead_indices=[int(n) for n in dead_idx[:256]],
+            )
+        )
+
+        for n in is_sink.nonzero().flatten().tolist():
+            pole = "+" if float(pos_peak[n]) >= float(neg_peak[n]) else "-"
+            sink_rows.append(
+                OutlierNeuronCandidate(
+                    layer=L,
+                    neuron=int(n),
+                    pole=pole,
+                    pos0_abs_max=float(pos0_abs_max[n]),
+                    body_abs_max=float(body_abs_max[n]),
+                    pos0_to_body_peak_ratio=float(pos0_ratio[n]),
+                    body_kurtosis=float(kurt[n]),
+                    body_crest=float(body_crest[n]),
+                    is_pos0_sink=True,
+                    is_dead=bool(is_dead[n]),
+                    category="pos0_sink",
+                )
+            )
+        for n in live.nonzero().flatten().tolist():
+            pole = "+" if float(pos_peak[n]) >= float(neg_peak[n]) else "-"
+            tail_rows.append(
+                OutlierNeuronCandidate(
+                    layer=L,
+                    neuron=int(n),
+                    pole=pole,
+                    pos0_abs_max=float(pos0_abs_max[n]),
+                    body_abs_max=float(body_abs_max[n]),
+                    pos0_to_body_peak_ratio=float(pos0_ratio[n]),
+                    body_kurtosis=float(kurt[n]),
+                    body_crest=float(body_crest[n]),
+                    is_pos0_sink=bool(is_sink[n]),
+                    is_dead=False,
+                    category="heavy_tail",
+                )
+            )
+
+    sink_rows.sort(key=lambda c: (-c.pos0_to_body_peak_ratio, -c.pos0_abs_max, c.layer, c.neuron))
+    tail_rows.sort(key=lambda c: (-c.body_kurtosis, -c.body_crest, c.layer, c.neuron))
+
+    caveat = (
+        f"One-pass activation outlier scan over {len(layer_list)} layer(s), {len(txts)} passage(s) "
+        f"({n_body} body tokens, position 0 excluded from body statistics). Dead counts depend on passage coverage; "
+        "position-0 sinks and heavy-tail kurtosis are descriptive leads to inspect with `assay oscilloscope` or test "
+        "with `assay ablate`. " + EXPLORATORY
+    )
+    return OutlierScanResult(
+        model=h.name,
+        family=h.family,
+        scan_mode="outliers",
+        layers=layer_list,
+        n_texts=len(txts),
+        n_body_tokens=n_body,
+        k=k,
+        pos0_sinks=sink_rows[:k],
+        heavy_tail=tail_rows[:k],
+        dead_neurons=dead_all[:512],
+        layer_summaries=summaries,
+        caveat=caveat,
+        dtype=str(h.dtype).replace("torch.", ""),
+    )
+
 
