@@ -48,6 +48,9 @@ __all__ = [
     "kl_rows",
     "jensen_shannon_rows",
     "tv_distance_rows",
+    "topk_overlap_rows",
+    "rank_shift_rows",
+    "top1_flip_rows",
     "resolve_deadline",
     "check_deadline",
 ]
@@ -139,6 +142,59 @@ def tv_distance_rows(lp_p: torch.Tensor, lp_q: torch.Tensor) -> torch.Tensor:
     if lp_p.shape != lp_q.shape:
         raise ValueError(f"lp_p and lp_q shapes differ: {tuple(lp_p.shape)} vs {tuple(lp_q.shape)}")
     return (0.5 * (lp_p.exp() - lp_q.exp()).abs().sum(-1)).clamp(0.0, 1.0)
+
+
+def topk_overlap_rows(lp_p: torch.Tensor, lp_q: torch.Tensor, k: int = 10) -> torch.Tensor:
+    """Per-row Jaccard overlap ``|top_k(P) & top_k(Q)| / |top_k(P) | top_k(Q)|`` in ``[0, 1]``."""
+    if lp_p.shape != lp_q.shape:
+        raise ValueError(f"lp_p and lp_q shapes differ: {tuple(lp_p.shape)} vs {tuple(lp_q.shape)}")
+    if lp_p.dim() < 1:
+        raise ValueError("lp_p and lp_q must have at least 1 dimension")
+    V = int(lp_p.shape[-1])
+    if isinstance(k, bool) or not isinstance(k, int) or not 1 <= k <= V:
+        raise ValueError(f"k must be an integer in [1, {V}], got {k!r}")
+    ip = lp_p.topk(k, dim=-1).indices
+    iq = lp_q.topk(k, dim=-1).indices
+    if k <= 128:
+        inter = (ip.unsqueeze(-1) == iq.unsqueeze(-2)).any(dim=-1).sum(dim=-1)
+    else:
+        lead = lp_p.shape[:-1]
+        mp = torch.zeros((*lead, V), dtype=torch.bool, device=lp_p.device)
+        mq = torch.zeros((*lead, V), dtype=torch.bool, device=lp_q.device)
+        mp.scatter_(-1, ip, True)
+        mq.scatter_(-1, iq, True)
+        inter = (mp & mq).sum(dim=-1)
+    union = (2 * k - inter).to(torch.float64)
+    out_dtype = lp_p.dtype if lp_p.dtype in (torch.float32, torch.float64) else torch.float32
+    return (inter.to(torch.float64) / union).to(out_dtype)
+
+
+def rank_shift_rows(lp_p: torch.Tensor, lp_q: torch.Tensor) -> torch.Tensor:
+    """Per-row 0-based rank of ``P``'s greedy top-1 token inside ``Q`` (using ``argmax`` tie-breaking).
+
+    ``0`` means ``P``'s top-1 token remains ``Q``'s greedy top-1; ``r > 0`` means ``r`` tokens outrank it in ``Q``.
+    Therefore ``rank_shift_rows(lp_p, lp_q) > 0`` is identical to :func:`top1_flip_rows`.
+    """
+    if lp_p.shape != lp_q.shape:
+        raise ValueError(f"lp_p and lp_q shapes differ: {tuple(lp_p.shape)} vs {tuple(lp_q.shape)}")
+    if lp_p.dim() < 1:
+        raise ValueError("lp_p and lp_q must have at least 1 dimension")
+    V = int(lp_p.shape[-1])
+    top1_p = lp_p.argmax(dim=-1)  # [...]
+    q_at_p = lp_q.gather(-1, top1_p.unsqueeze(-1))  # [..., 1]
+    vocab_idx = torch.arange(V, device=lp_q.device, dtype=torch.long)
+    strictly_better = lp_q > q_at_p
+    tied_earlier = (lp_q == q_at_p) & (vocab_idx < top1_p.unsqueeze(-1))
+    return (strictly_better | tied_earlier).sum(dim=-1)
+
+
+def top1_flip_rows(lp_p: torch.Tensor, lp_q: torch.Tensor) -> torch.Tensor:
+    """Per-row boolean indicator of whether greedy top-1 differs between ``P`` and ``Q``."""
+    if lp_p.shape != lp_q.shape:
+        raise ValueError(f"lp_p and lp_q shapes differ: {tuple(lp_p.shape)} vs {tuple(lp_q.shape)}")
+    if lp_p.dim() < 1:
+        raise ValueError("lp_p and lp_q must have at least 1 dimension")
+    return lp_p.argmax(dim=-1) != lp_q.argmax(dim=-1)
 
 
 # ============================================================================ deadlines
