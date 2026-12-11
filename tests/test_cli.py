@@ -377,6 +377,27 @@ def test_report_cli_markdown_and_standalone_html(capsys, tmp_path):
     _fails(capsys, ["report", str(tmp_path / "missing.json")], "not found", code=2)
 
 
+def test_compare_cli_identical_diff_and_kind_mismatch(capsys, tmp_path):
+    p1 = tmp_path / "a.json"
+    p2 = tmp_path / "b.json"
+    p3 = tmp_path / "c.json"
+    out = tmp_path / "cmp.json"
+
+    _json(capsys, ["trajectory", "--text", "The river rose over its banks today.", "--tiny", "--json", "--out", str(p1)])
+    _json(capsys, ["trajectory", "--text", "The river rose over its banks today.", "--tiny", "--json", "--out", str(p2)])
+    _json(capsys, ["scan", "--mode", "weight", "--layer", "0", "--k", "3", "--tiny", "--json", "--out", str(p3)])
+
+    d = _json(capsys, ["compare", str(p1), str(p2), "--json", "--out", str(out)])
+    assert d["kind"] == "compare" and d["exact_match"] is True and d["max_abs_delta"] == 0.0
+    assert json.loads(out.read_text(encoding="utf-8")) == d
+
+    assert cli.main(["compare", str(p1), str(p2)]) == 0
+    assert "exact_match: YES" in capsys.readouterr().out
+
+    _fails(capsys, ["compare", str(p1), str(p3)], "different assay kinds", code=2)
+    _fails(capsys, ["compare", str(tmp_path / "missing.json"), str(p2)], "not found", code=2)
+
+
 def test_version_is_in_sync_everywhere():
     import tomllib
     from pathlib import Path

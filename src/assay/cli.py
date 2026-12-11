@@ -1143,7 +1143,47 @@ def _cmd_report(args: argparse.Namespace) -> int:
     return 0
 
 
-# ============================================================================ 14. prereg
+# ============================================================================ 14. compare
+def _cmd_compare(args: argparse.Namespace) -> int:
+    from assay.analysis.compare import compare_runs
+
+    pa, pb = Path(args.run_a), Path(args.run_b)
+    if not pa.is_file():
+        raise CLIError(f"file not found: {args.run_a}")
+    if not pb.is_file():
+        raise CLIError(f"file not found: {args.run_b}")
+    try:
+        comp = compare_runs(
+            pa,
+            pb,
+            label_a=args.label_a or pa.name,
+            label_b=args.label_b or pb.name,
+            rtol=args.rtol,
+            atol=args.atol,
+        )
+    except (ValueError, TypeError, json.JSONDecodeError) as e:
+        raise CLIError(str(e)) from None
+
+    lines = [
+        f"Compare {comp.compared_kind}: {comp.label_a} vs {comp.label_b}",
+        f"  exact_match: {'YES' if comp.exact_match else 'NO'}  "
+        f"numeric_match: {'YES' if comp.numeric_match else 'NO'}  "
+        f"metrics: {comp.n_metrics_compared}  max |delta|: {comp.max_abs_delta:.3e}  "
+        f"sign_changes: {comp.n_sign_changes}  verdict_changes: {comp.n_verdict_changes}",
+    ]
+    for s in comp.setting_diffs[:10]:
+        lines.append(f"  setting diff {s.field}: {s.a!r} -> {s.b!r}")
+    for v in comp.verdict_changes[:10]:
+        lines.append(f"  verdict diff {v.field}: {v.a!r} -> {v.b!r}")
+    for m in comp.metric_diffs[:10]:
+        if not m.within_tol or comp.exact_match:
+            lines.append(f"  metric {m.name}: {m.a:.6g} -> {m.b:.6g} (delta {m.delta:+.3e})")
+    lines += ["", comp.caveat]
+    _emit(args, comp, "\n".join(lines))
+    return 0
+
+
+# ============================================================================ 15. prereg
 def _parse_threshold_item(raw: str) -> tuple[str, Any]:
     if "=" not in raw:
         raise CLIError(f"--threshold must have the form KEY=VALUE, got {raw!r}")
@@ -1583,6 +1623,17 @@ def build_parser() -> argparse.ArgumentParser:
     rp.add_argument("--title", default=None, help="optional report heading / HTML title")
     rp.add_argument("--out", metavar="PATH", help="write the rendered report to PATH")
     rp.set_defaults(func=_cmd_report)
+
+    cm = sub.add_parser("compare", help="side-by-side comparison and reproducibility check of two `assay --json` runs")
+    cm.add_argument("run_a", metavar="A.json", help="first saved `assay --json` output file")
+    cm.add_argument("run_b", metavar="B.json", help="second saved `assay --json` output file")
+    cm.add_argument("--label-a", default=None, help="display label for A (default: filename)")
+    cm.add_argument("--label-b", default=None, help="display label for B (default: filename)")
+    cm.add_argument("--rtol", type=_finite_float, default=1e-9, help="relative tolerance (default 1e-9)")
+    cm.add_argument("--atol", type=_finite_float, default=1e-12, help="absolute tolerance (default 1e-12)")
+    cm.add_argument("--json", action="store_true", help="print the comparison as strict JSON")
+    cm.add_argument("--out", metavar="PATH", help="also write the comparison JSON to PATH")
+    cm.set_defaults(func=_cmd_compare)
     return p
 
 
