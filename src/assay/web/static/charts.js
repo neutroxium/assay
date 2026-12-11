@@ -911,6 +911,159 @@
       h("details", null, h("summary", { text: "Full file" }), tree(d)))];
   }
 
+  // ------------------------------------------------------------------ scan
+  function recipeSnippet(rec) {
+    if (!isObj(rec) || !rec.canonical) return null;
+    const copy = h("button", { type: "button", class: "button-quiet", text: "Copy recipe" });
+    copy.addEventListener("click", () => {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(String(rec.canonical)).then(() => {
+          copy.textContent = "Copied";
+          setTimeout(() => { copy.textContent = "Copy recipe"; }, 1200);
+        }).catch(() => {});
+      }
+    });
+    return h("div", { class: "recipe-box" },
+      h("span", { class: "hint", text: "Emitted recipe:" }),
+      h("code", { class: "mono", text: String(rec.canonical) }),
+      copy);
+  }
+
+  function scanView(d) {
+    const mode = text(d.scan_mode || "weight");
+    const layers = arr(d.layers);
+    const head = [
+      h("h2", { text: `Neuron scan (${mode})` }),
+      h("p", { class: "subtitle", text: `${text(d.model)} · ${text(d.family)} · ${layers.length} layer(s)`
+        + (mode === "contrastive" ? ` · preset ${text(d.preset)} · position ${text(d.position)}` : "") }),
+      recipeSnippet(d.emitted_recipe),
+      warnings(d.warnings),
+    ];
+
+    if (mode === "weight") {
+      const en = arr(d.entropy_null_candidates);
+      const hk = arr(d.high_kurtosis_writers);
+      const wn = arr(d.top_write_norm);
+      const summaries = arr(d.layer_summaries);
+      return [
+        section(null, ...head,
+          tiles(
+            tile("Layers scanned", fmt(layers.length)),
+            tile("Lowest η_U", en.length ? fmt(en[0].eta_u) : "n/a",
+              en.length ? `L${text(en[0].layer)} N${text(en[0].neuron)}` : null),
+            tile("Peak vocab kurtosis", hk.length ? fmt(hk[0].vocab_kurtosis) : "n/a",
+              hk.length ? `L${text(hk[0].layer)} N${text(hk[0].neuron)}` : null),
+            tile("Peak write norm", wn.length ? fmt(wn[0].write_norm) : "n/a",
+              wn.length ? `L${text(wn[0].layer)} N${text(wn[0].neuron)}` : null)),
+          switcher([
+            { label: "Entropy-null (η_U)", render: () => (en.length ? hbars({
+              title: "Entropy-null candidates (lowest η_U)",
+              subtitle: "η_U relative to the layer average (1); lower values sit closer to the unembedding nullspace.",
+              series: [{ cls: "fill-s1", label: "η_U" }], refs: [{ v: 1, label: "avg" }],
+              rows: en.slice(0, 20).map((c) => ({
+                label: `L${text(c.layer)} N${text(c.neuron)}`,
+                values: [num(c.eta_u)],
+                note: `pct ${pct(c.eta_u_layer_pct)} · ‖w‖ ${fmt(c.write_norm)} (z ${fmt(c.write_norm_z)}) · kurt ${fmt(c.vocab_kurtosis)}`,
+              })),
+            }) : h("p", { class: "hint", text: "No entropy-null candidates." })) },
+            { label: "High kurtosis", render: () => (hk.length ? hbars({
+              title: "High-kurtosis vocabulary writers",
+              subtitle: "Excess kurtosis across vocabulary logits (z-scored within each layer).",
+              series: [{ cls: "fill-s2", label: "vocab kurtosis" }],
+              rows: hk.slice(0, 20).map((c) => ({
+                label: `L${text(c.layer)} N${text(c.neuron)}`,
+                values: [num(c.vocab_kurtosis)],
+                note: `z ${fmt(c.vocab_kurtosis_z)} · η_U ${fmt(c.eta_u)} · ‖w‖ ${fmt(c.write_norm)}`,
+              })),
+            }) : h("p", { class: "hint", text: "No high-kurtosis candidates." })) },
+            { label: "Top write norm", render: () => (wn.length ? hbars({
+              title: "Largest norm-folded write norms",
+              series: [{ cls: "fill-s3", label: "‖w‖" }],
+              rows: wn.slice(0, 20).map((c) => ({
+                label: `L${text(c.layer)} N${text(c.neuron)}`,
+                values: [num(c.write_norm)],
+                note: `z ${fmt(c.write_norm_z)} · pct ${pct(c.write_norm_layer_pct)} · η_U ${fmt(c.eta_u)}`,
+              })),
+            }) : h("p", { class: "hint", text: "No write-norm candidates." })) },
+          ])),
+        summaries.length ? section("Per-layer weight summary", table(
+          ["layer", "live / total", "median η_U", "min η_U", "median ‖w‖", "max kurtosis"],
+          summaries.map((ls) => [`L${text(ls.layer)}`, `${fmt(ls.n_live)} / ${fmt(ls.n_neurons)}`,
+            fmt(ls.median_eta_u), fmt(ls.min_eta_u), fmt(ls.median_write_norm), fmt(ls.max_vocab_kurtosis)]),
+          [2, 3, 4, 5])) : null,
+        caveat(d.caveat),
+      ];
+    }
+
+    if (mode === "contrastive") {
+      const cands = arr(d.candidates);
+      const top = cands.slice(0, 20);
+      return [
+        section(null, ...head,
+          tiles(
+            tile("Train / Eval split", `${fmt(d.n_pos_train)}+${fmt(d.n_neg_train)} / ${fmt(d.n_pos_eval)}+${fmt(d.n_neg_eval)}`,
+              `seed ${text(d.seed)}`),
+            tile("Permutations", fmt(d.n_perm), `min p ${fmt(1 / (1 + num(d.n_perm)))}`),
+            tile("Significant (raw)", fmt(d.n_significant_raw), `α = ${fmt(d.alpha)}`),
+            tile("Significant (Holm)", fmt(d.n_significant_holm), `across ${fmt(cands.length)} candidates`)),
+          h("p", { class: "hint", text: `Split SHA-256: train ${text(d.train_split_sha256).slice(0, 16)} · eval `
+            + text(d.eval_split_sha256).slice(0, 16) }),
+          top.length ? h("div", { class: "chart-grid" },
+            hbars({ compact: true, title: "Held-out eval AUROC",
+              subtitle: "Oriented by train pole on disjoint eval texts (0.5 = chance).",
+              series: [{ cls: "fill-s1", label: "eval AUROC" }], refs: [{ v: 0.5, label: "0.5" }], include: [0, 1],
+              rows: top.map((c) => ({ label: `L${text(c.layer)} N${text(c.neuron)} ${text(c.pole)}`,
+                values: [num(c.eval_auroc)],
+                note: `p ${fmt(c.p_perm)} · Holm ${fmt(c.p_perm_holm)}` })) }),
+            hbars({ compact: true, title: "Train vs held-out Cohen's d",
+              subtitle: "Shrinkage from train to eval reveals selection optimism.",
+              series: [{ cls: "fill-neutral", label: "train d" }, { cls: "fill-s2", label: "eval d" }],
+              rows: top.map((c) => ({ label: `L${text(c.layer)} N${text(c.neuron)} ${text(c.pole)}`,
+                values: [num(c.train_cohens_d), num(c.eval_cohens_d)] })) })) : null),
+        section("Contrastive candidates", table(
+          ["neuron", "train d", "eval d", "eval AUROC", "p_perm", "p_holm"],
+          cands.map((c) => [`L${text(c.layer)} N${text(c.neuron)} ${text(c.pole)}`, fmt(c.train_cohens_d),
+            fmt(c.eval_cohens_d), fmt(c.eval_auroc), fmt(c.p_perm), fmt(c.p_perm_holm)]),
+          [1, 2, 3, 4, 5])),
+        caveat(d.caveat),
+      ];
+    }
+
+    // outliers
+    const sinks = arr(d.pos0_sinks);
+    const tails = arr(d.heavy_tail);
+    const dead = arr(d.dead_neurons);
+    const summaries = arr(d.layer_summaries);
+    return [
+      section(null, ...head,
+        tiles(
+          tile("Passages", fmt(d.n_texts), `${fmt(d.n_body_tokens)} body tokens`),
+          tile("Pos-0 sinks", fmt(sinks.length)),
+          tile("Dead neurons", fmt(dead.length)),
+          tile("Top body kurtosis", tails.length ? fmt(tails[0].body_kurtosis) : "n/a",
+            tails.length ? `L${text(tails[0].layer)} N${text(tails[0].neuron)}` : null)),
+        h("div", { class: "chart-grid" },
+          tails.length ? hbars({ compact: true, title: "Heavy-tail body kurtosis",
+            subtitle: "Position 0 excluded from body statistics.",
+            series: [{ cls: "fill-s1", label: "body kurtosis" }],
+            rows: tails.slice(0, 15).map((c) => ({
+              label: `L${text(c.layer)} N${text(c.neuron)} ${text(c.pole)}`,
+              values: [num(c.body_kurtosis)], note: `crest ${fmt(c.body_crest)}` })) }) : null,
+          sinks.length ? hbars({ compact: true, title: "Position-0 massive activations",
+            subtitle: "pos0 |a| / body peak |a|.",
+            series: [{ cls: "fill-s2", label: "pos0 / body ratio" }],
+            rows: sinks.slice(0, 15).map((c) => ({
+              label: `L${text(c.layer)} N${text(c.neuron)} ${text(c.pole)}`,
+              values: [num(c.pos0_to_body_peak_ratio)], note: `pos0 max ${fmt(c.pos0_abs_max)}` })) }) : null)),
+      summaries.length ? section("Per-layer outlier summary", table(
+        ["layer", "pos-0 sinks", "dead", "dead %", "median kurtosis", "max kurtosis", "max pos0 ratio"],
+        summaries.map((ls) => [`L${text(ls.layer)}`, fmt(ls.n_pos0_sinks), fmt(ls.n_dead), pct(ls.dead_fraction),
+          fmt(ls.median_body_kurtosis), fmt(ls.max_body_kurtosis), fmt(ls.max_pos0_ratio)]),
+        [1, 2, 3, 4, 5, 6])) : null,
+      caveat(d.caveat),
+    ];
+  }
+
   // ------------------------------------------------------------------ dispatch
   function tree(value, depth = 0, budget = { n: 4000 }) {
     if (budget.n-- <= 0) return h("span", { text: "…" });
@@ -929,12 +1082,13 @@
     transplant_study: studyView, transplant: transplantView, audit: auditView, phase_curve: phaseCurveView,
     phase_landscape: landscapeView, ablate: ablateView, steer: steerView, verify: verifyView,
     oscilloscope: oscilloscopeView, interactions_coupled: coupledView, interactions_synergy: synergyView,
-    decompose: decomposeView, decompose_roles: rolesView, benchmark: benchmarkView,
+    decompose: decomposeView, decompose_roles: rolesView, benchmark: benchmarkView, scan: scanView,
   };
 
   function detectKind(d) {
     if (!isObj(d)) return "unknown";
     const has = (...keys) => keys.every((k) => d[k] !== undefined && d[k] !== null);
+    if (d.kind === "scan" || has("scan_mode", "layers")) return "scan";
     if (isObj(d.models) && Object.values(d.models).some((m) => isObj(m) && isObj(m.audit))) return "transplant_study";
     if (has("components", "weight_diff", "integrity")) return "transplant";
     if (has("dose_audit", "random_neuron_controls")) return "audit";
