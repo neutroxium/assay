@@ -238,6 +238,9 @@
     const params = collect(form);
     if (verb === "transplant" && transplantMode() === "tiny") params.tiny = true;
     if (verb === "decompose" && !params.pos_texts && !params.neg_texts) params.preset = "injection";
+    if (verb === "scan" && params.mode === "contrastive" && !params.preset && !params.pos_texts && !params.neg_texts) {
+      params.preset = "injection";
+    }
     const button = $('button[type="submit"]', form);
     button.disabled = true;
     try {
@@ -249,6 +252,59 @@
       resultsOf(view).replaceChildren(notice(error.message));
     } finally {
       button.disabled = false;
+    }
+  }
+
+  const DEMO_PRESETS = {
+    transplant_full: {
+      mode: "tiny",
+      values: { n_controls: "4", seed: "0" },
+      flags: { layer_profile: true, procrustes: true, synergy: true, run_necessity: true, run_quartiles: true },
+    },
+    audit_demo: {
+      values: { recipe: "L1 N5 +1.0 L2 N9 -0.5", n_controls: "5", n_mixtures: "5", gen_tokens: "8", seed: "0" },
+      flags: { tiny: true, run_position_split: true },
+    },
+    scan_contrastive: {
+      values: { mode: "contrastive", layers: "0,1", preset: "factual_vs_math", k: "6", n_perm: "9",
+        recipe_k: "3", seed: "0" },
+      flags: { tiny: true, emit_recipe: true },
+    },
+    erase_demo: {
+      values: { layer: "1", preset: "factual_vs_math", strength: "1.0", n_controls: "5", seed: "0" },
+      flags: { tiny: true, compile_check: true },
+    },
+    trajectory_steered: {
+      values: { recipe: "L2 N5 +1.0",
+        texts: "The river rose over its banks today.\nA small creek feeds the lake below the hills." },
+      flags: { tiny: true, token_grid: false },
+    },
+    verify_demo: {
+      values: { ref: "L1 N5,9", mode: "add", value: "0.5", n_controls: "5", seed: "0" },
+      flags: { tiny: true },
+    },
+  };
+
+  function applyDemoPreset(form, key) {
+    const preset = DEMO_PRESETS[key];
+    if (!preset) return;
+    if (preset.mode) {
+      const radio = $(`#tp-mode input[value="${preset.mode}"]`);
+      if (radio) {
+        radio.checked = true;
+        syncTransplantMode();
+      }
+    }
+    for (const [param, val] of Object.entries(preset.values || {})) {
+      const el = $(`[data-param="${param}"]`, form);
+      if (el) el.value = val;
+    }
+    for (const [param, checked] of Object.entries(preset.flags || {})) {
+      const el = $(`[data-param="${param}"]`, form);
+      if (el && el.type === "checkbox") {
+        el.checked = Boolean(checked);
+        el.dispatchEvent(new Event("change"));
+      }
     }
   }
 
@@ -270,14 +326,39 @@
         if (session) submit(form);
       });
     }
+    for (const btn of $$("button[data-preset-fill]")) {
+      btn.addEventListener("click", () => {
+        const form = btn.closest("form[data-verb]");
+        if (form) applyDemoPreset(form, btn.dataset.presetFill);
+      });
+    }
     for (const view of $$(".view")) {
       const tabs = $$(".subtabs button[data-sub]", view);
-      for (const tab of tabs) {
-        tab.addEventListener("click", () => {
-          for (const other of tabs) other.setAttribute("aria-selected", String(other === tab));
-          for (const panel of $$("[data-panel]", view)) panel.hidden = panel.dataset.panel !== tab.dataset.sub;
+      const activate = (tab, moveFocus) => {
+        for (const other of tabs) {
+          const active = other === tab;
+          other.setAttribute("aria-selected", String(active));
+          other.setAttribute("tabindex", active ? "0" : "-1");
+        }
+        for (const panel of $$("[data-panel]", view)) panel.hidden = panel.dataset.panel !== tab.dataset.sub;
+        if (moveFocus) tab.focus();
+      };
+      tabs.forEach((tab, idx) => {
+        const isInit = tab.getAttribute("aria-selected") === "true";
+        tab.setAttribute("tabindex", isInit ? "0" : "-1");
+        tab.addEventListener("click", () => activate(tab, false));
+        tab.addEventListener("keydown", (event) => {
+          let next = -1;
+          if (event.key === "ArrowRight") next = (idx + 1) % tabs.length;
+          else if (event.key === "ArrowLeft") next = (idx - 1 + tabs.length) % tabs.length;
+          else if (event.key === "Home") next = 0;
+          else if (event.key === "End") next = tabs.length - 1;
+          if (next >= 0) {
+            event.preventDefault();
+            activate(tabs[next], true);
+          }
         });
-      }
+      });
     }
   }
 
