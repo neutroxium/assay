@@ -139,3 +139,11 @@ def test_token_logit_lens_grid_bounds_and_final_layer_parity():
         token_logit_lens_grid(h, text, max_tokens=999)
 
 
+def test_trajectory_public_exports():
+    import assay
+
+    for name in ("trace_logit_trajectory", "compare_steered_trajectory", "token_logit_lens_grid"):
+        assert name in assay.__all__ and getattr(assay, name) is not None
+
+
+

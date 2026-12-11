@@ -113,6 +113,10 @@ _EXPORTS: dict[str, str] = {
     "causal_erasure_test": "assay.analysis.erasure",
     "compile_erasure": "assay.analysis.erasure",
     "erasure_equality_check": "assay.analysis.erasure",
+    # layerwise logit-lens trajectory
+    "trace_logit_trajectory": "assay.analysis.trajectory",
+    "compare_steered_trajectory": "assay.analysis.trajectory",
+    "token_logit_lens_grid": "assay.analysis.trajectory",
 }
 
 __all__ = [
@@ -134,6 +138,7 @@ __all__ = [
     "evaluate_procrustes", "layerwise_procrustes_profile", "ProcrustesProfile",
     "scan_weight_neurons", "scan_contrastive_neurons", "scan_activation_outliers",
     "extract_concept_direction", "causal_erasure_test", "compile_erasure", "erasure_equality_check",
+    "trace_logit_trajectory", "compare_steered_trajectory", "token_logit_lens_grid",
 ]
 
 assert set(__all__) == {"__version__", *_EXPORTS}
@@ -165,6 +170,11 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
         scan_activation_outliers,
         scan_contrastive_neurons,
         scan_weight_neurons,
+    )
+    from assay.analysis.trajectory import (
+        compare_steered_trajectory,
+        token_logit_lens_grid,
+        trace_logit_trajectory,
     )
     from assay.analysis.transplant import (
         TransplantAuditResult,
