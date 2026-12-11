@@ -1119,7 +1119,31 @@ def _cmd_trajectory(args: argparse.Namespace) -> int:
     return 0
 
 
-# ============================================================================ 13. prereg
+# ============================================================================ 13. report
+def _cmd_report(args: argparse.Namespace) -> int:
+    from assay.analysis.report import render_html_report, render_markdown_report
+    from assay.core.norms import _atomic_write_text
+
+    p = Path(args.input)
+    if not p.is_file():
+        raise CLIError(f"input file not found: {args.input}")
+    try:
+        rendered = (
+            render_html_report(p, title=args.title)
+            if args.format == "html"
+            else render_markdown_report(p, title=args.title)
+        )
+    except (ValueError, TypeError, json.JSONDecodeError) as e:
+        raise CLIError(str(e)) from None
+    if args.out:
+        _atomic_write_text(Path(args.out), rendered)
+        print(f"Saved {args.out}")
+    else:
+        print(rendered, end="")
+    return 0
+
+
+# ============================================================================ 14. prereg
 def _parse_threshold_item(raw: str) -> tuple[str, Any]:
     if "=" not in raw:
         raise CLIError(f"--threshold must have the form KEY=VALUE, got {raw!r}")
@@ -1552,6 +1576,13 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--chunk-rows", type=_int_in(1, 1_000_000), default=64, help=chunk_help)
     model_flags(tr)
     tr.set_defaults(func=_cmd_trajectory)
+
+    rp = sub.add_parser("report", help="render any saved `assay --json` output as Markdown or standalone HTML")
+    rp.add_argument("input", metavar="INPUT.json", help="path to a saved `assay --json` output file")
+    rp.add_argument("--format", choices=["md", "html"], default="md", help="output format: md (default) or html")
+    rp.add_argument("--title", default=None, help="optional report heading / HTML title")
+    rp.add_argument("--out", metavar="PATH", help="write the rendered report to PATH")
+    rp.set_defaults(func=_cmd_report)
     return p
 
 

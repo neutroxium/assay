@@ -355,6 +355,28 @@ def test_verify_cli_multi_layer_recipe_and_backwards_compatibility(capsys):
     assert ds["verified"] is True and ds["controls"] is None and "recipe" not in ds
 
 
+def test_report_cli_markdown_and_standalone_html(capsys, tmp_path):
+    res_json = tmp_path / "traj.json"
+    _json(capsys, ["trajectory", "--text", "The river rose over its banks today.", "--tiny", "--json",
+                   "--out", str(res_json)])
+
+    # Markdown to stdout
+    assert cli.main(["report", str(res_json), "--format", "md"]) == 0
+    md = capsys.readouterr().out
+    assert "# Assay Report: trajectory" in md and "| Layer" in md
+
+    # Standalone HTML to file
+    html_out = tmp_path / "report.html"
+    assert cli.main(["report", str(res_json), "--format", "html", "--title", "Custom <Title>",
+                     "--out", str(html_out)]) == 0
+    assert "Saved" in capsys.readouterr().out
+    html_text = html_out.read_text(encoding="utf-8")
+    assert html_text.startswith("<!DOCTYPE html>") and "&lt;Title&gt;" in html_text
+    assert "<script" not in html_text.lower()
+
+    _fails(capsys, ["report", str(tmp_path / "missing.json")], "not found", code=2)
+
+
 def test_version_is_in_sync_everywhere():
     import tomllib
     from pathlib import Path
