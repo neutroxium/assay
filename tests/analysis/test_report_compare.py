@@ -181,7 +181,7 @@ def test_wave2_public_exports_complete_and_importable():
     for name in wave2_names:
         assert name in assay.__all__, name
         assert getattr(assay, name) is not None, name
-    assert assay.__version__ == "0.4.0"
+    assert assay.__version__ == "0.5.0"
 
 
 

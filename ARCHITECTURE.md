@@ -11,7 +11,7 @@ local loopback workbench that runs the same commands. Method definitions live in
 ```text
 src/assay/
   __init__.py          public API (lazy re-exports via __getattr__; __version__)
-  cli.py               the `assay` CLI: 18 commands, strict RFC 8259 JSON, exit codes 0 / 1 / 2
+  cli.py               the `assay` CLI: 19 commands, strict RFC 8259 JSON, exit codes 0 / 1 / 2
   core/
     __init__.py        lazy re-exports of the core names
     _passages.py       120 built-in passages; calibration slots 0-4, evaluation slots 5-9 per category
@@ -66,7 +66,7 @@ Inside `analysis/`, `audit` is the shared base (`interactions`, `phase`, `oscill
   web (runner, server, static/)
    │
    ▼
-  cli (18 subcommands, strict JSON, exit 0/1/2)
+  cli (19 subcommands, strict JSON, exit 0/1/2)
    │
    ▼
   analysis (audit, causal, phase, interactions, oscilloscope, verify,

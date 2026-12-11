@@ -9,7 +9,7 @@ contain breaking changes. Entries before 0.4.0 describe the earlier `neutrox` pa
 
 ## [0.5.0] - 2026-12-11
 
-A major release expanding Assay to 33 modules across 18 CLI commands and a full local workbench (`assay serve`), adding
+A major release expanding Assay to 33 modules across 19 CLI commands and a full local workbench (`assay serve`), adding
 statistical rigor, reversible weight transplants, orthogonal Procrustes residual geometry, cryptographic
 pre-registration, neuron discovery scanning, directional concept erasure, logit-lens trajectory verification,
 side-by-side run comparison, and standalone Markdown/HTML reporting.

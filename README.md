@@ -176,7 +176,7 @@ Assay focuses narrowly on falsification-first hypothesis testing: matched null c
 ## Command Line Reference
 
 <details>
-<summary><strong>Full CLI reference (all 18 commands)</strong></summary>
+<summary><strong>Full CLI reference (all 19 commands)</strong></summary>
 
 <br>
 
