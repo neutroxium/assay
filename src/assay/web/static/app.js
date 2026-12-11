@@ -284,6 +284,66 @@
   // ------------------------------------------------------------------ runs and saved files
   let runsTimer = null;
   let selectedRun = "";
+  let comparableRuns = [];
+
+  function syncCompareSelects(rows) {
+    const selA = $("#compare-a");
+    const selB = $("#compare-b");
+    const go = $("#compare-go");
+    const hint = $("#compare-hint");
+    if (!selA || !selB || !go) return;
+    comparableRuns = rows.filter((r) => r.status === "done");
+    const prevA = selA.value;
+    const prevB = selB.value;
+    const makeOpts = (selected) => comparableRuns.map((r) => {
+      const opt = h("option", { value: r.id, text: (r.imported ? "[file] " : "") + r.name });
+      if (r.id === selected) opt.selected = true;
+      return opt;
+    });
+    const pickA = comparableRuns.some((r) => r.id === prevA) ? prevA : (comparableRuns[0] ? comparableRuns[0].id : "");
+    const fallbackB = comparableRuns.length > 1 ? comparableRuns[1].id : pickA;
+    const pickB = comparableRuns.some((r) => r.id === prevB) ? prevB : fallbackB;
+    selA.replaceChildren(...makeOpts(pickA));
+    selB.replaceChildren(...makeOpts(pickB));
+    const ready = comparableRuns.length >= 2;
+    selA.disabled = !ready;
+    selB.disabled = !ready;
+    go.disabled = !ready;
+    if (hint) hint.textContent = ready ? `${comparableRuns.length} completed runs available.`
+      : "Need at least two completed runs.";
+  }
+
+  function resolveCompareArg(id) {
+    const local = localFiles.find((f) => f.id === id);
+    if (local) return { ref: local.data, label: local.name };
+    const found = comparableRuns.find((r) => r.id === id);
+    return { ref: id, label: found ? found.name : id };
+  }
+
+  function setUpCompare() {
+    const go = $("#compare-go");
+    const out = $("#compare-output");
+    if (!go || !out) return;
+    go.addEventListener("click", async () => {
+      const idA = $("#compare-a").value;
+      const idB = $("#compare-b").value;
+      if (!idA || !idB) return;
+      const a = resolveCompareArg(idA);
+      const b = resolveCompareArg(idB);
+      go.disabled = true;
+      out.replaceChildren(h("p", { class: "hint", text: "Comparing…" }));
+      try {
+        const res = await api("/api/compare", JSON.stringify({
+          a: a.ref, b: b.ref, label_a: a.label, label_b: b.label,
+        }));
+        out.replaceChildren(resultBlock(res.comparison, `Compare: ${a.label} vs ${b.label}`));
+      } catch (error) {
+        out.replaceChildren(notice(error.message));
+      } finally {
+        go.disabled = comparableRuns.length < 2;
+      }
+    });
+  }
 
   function runRow(entry) {
     const open = h("button", { type: "button", class: "button-quiet", text: "Open" });
@@ -311,6 +371,7 @@
     const local = localFiles.map((f) => ({ id: f.id, name: f.name, status: "done", imported: true })).reverse();
     const rows = local.concat(jobs);
     $("#runs-body").replaceChildren(...rows.map(runRow));
+    syncCompareSelects(rows);
     const empty = $("#runs-empty");
     empty.hidden = rows.length > 0 && !failure;
     empty.textContent = failure || "No runs yet.";
@@ -422,6 +483,7 @@
     setUpTheme();
     setUpForms();
     setUpFiles();
+    setUpCompare();
     window.addEventListener("hashchange", route);
     route();
     try {

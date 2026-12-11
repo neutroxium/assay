@@ -477,6 +477,24 @@
       </div>
       <p class="hint" id="runs-empty">No runs yet.</p>
     </div>
+    <div class="panel compare-panel" id="compare-panel">
+      <h2>Compare two runs</h2>
+      <p class="hint">Select any two completed jobs or opened JSON files of the same kind to check exact
+        reproducibility and metric deltas.</p>
+      <div class="fields fields-wide">
+        <label>Run A (baseline)
+          <select id="compare-a"></select>
+        </label>
+        <label>Run B (comparison)
+          <select id="compare-b"></select>
+        </label>
+      </div>
+      <div class="actions">
+        <button type="button" id="compare-go">Compare runs</button>
+        <span class="hint" id="compare-hint">Need at least two completed runs.</span>
+      </div>
+      <div class="compare-output" id="compare-output" aria-live="polite"></div>
+    </div>
     <div class="results" data-results="runs" aria-live="polite"></div>
   </section>
 </main>
