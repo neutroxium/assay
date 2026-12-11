@@ -19,7 +19,7 @@ abstract: >-
   weight transplants with orthogonal Procrustes residual geometry, weight/
   contrastive/outlier neuron discovery scanning, directional concept erasure
   against Haar-orthogonal nulls, chunked logit-lens trajectories with causality
-  barrier checks, SHA-256 cryptographic pre-registration, side-by-side run
+  barrier checks, SHA-256 pre-registration integrity digests, side-by-side run
   comparison, and Markdown/HTML technical report generation.
 keywords:
   - mechanistic interpretability

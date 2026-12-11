@@ -451,6 +451,27 @@ def test_doctor_and_cache_status_clear_cli(capsys, tmp_path, monkeypatch):
     _fails(capsys, ["cache", "clear"], "--yes", code=2)
     assert (cache_root / "resid_norms" / "a.json").is_file()
 
+    # Nested junction/symlink inside resid_norms must refuse atomically (exit 2) without clearing resid_norms or corpus
+    import os
+
+    if os.name == "nt":
+        import subprocess
+
+        ext_target = tmp_path / "ext_target"
+        ext_target.mkdir()
+        (ext_target / "secret.txt").write_text("external data", encoding="utf-8")
+        nested_junc = cache_root / "resid_norms" / "junc_escape"
+        mk = subprocess.run(["cmd", "/c", "mklink", "/J", str(nested_junc), str(ext_target)],
+                            capture_output=True, text=True)
+        if mk.returncode == 0:
+            try:
+                _fails(capsys, ["cache", "clear", "--yes"], "symlink/junction", code=2)
+                assert (cache_root / "resid_norms" / "a.json").is_file()
+                assert (cache_root / "corpus" / "sample.txt").is_file()
+                assert (ext_target / "secret.txt").read_text(encoding="utf-8") == "external data"
+            finally:
+                os.rmdir(nested_junc)
+
     # Clear with --yes removes ONLY Assay's known cache subdirs, preserving unrelated files inside and outside
     cl = _json(capsys, ["cache", "clear", "--yes", "--json"])
     assert cl["cleared"] is True and cl["removed_files"] == 2 and cl["removed_dirs"] == 2

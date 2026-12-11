@@ -12,7 +12,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square)
 ![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2d6a4f?style=flat-square)
 ![Version v0.5.0](https://img.shields.io/badge/version-v0.5.0-1f4e79?style=flat-square)
-![Offline Tests](https://img.shields.io/badge/offline%20tests-845%20passing-2d6a4f?style=flat-square)
+![Offline Tests](https://img.shields.io/badge/offline%20tests-847%20passing-2d6a4f?style=flat-square)
 ![CPU-First · Zero Telemetry](https://img.shields.io/badge/runtime-CPU--first%20%C2%B7%20zero%20telemetry-334155?style=flat-square)
 
 <br>

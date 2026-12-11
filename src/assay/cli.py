@@ -1357,11 +1357,30 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
 _KNOWN_CACHE_SUBDIRS: tuple[str, ...] = ("resid_norms", "corpus")
 
 
+def _is_link_or_junction(p: Path) -> bool:
+    if p.is_symlink():
+        return True
+    is_junc = getattr(p, "is_junction", None)
+    if callable(is_junc):
+        try:
+            if is_junc():
+                return True
+        except OSError:
+            pass
+    if os.name == "nt":
+        try:
+            st = os.lstat(p)
+            return bool(getattr(st, "st_file_attributes", 0) & 0x400)  # FILE_ATTRIBUTE_REPARSE_POINT
+        except OSError:
+            return False
+    return False
+
+
 def _cache_inventory(root: Path) -> dict[str, Any]:
-    if not root.exists() or not root.is_dir() or root.is_symlink():
+    if not root.exists() or not root.is_dir() or _is_link_or_junction(root):
         return {
             "cache_dir": str(root),
-            "exists": root.is_dir() and not root.is_symlink(),
+            "exists": root.is_dir() and not _is_link_or_junction(root),
             "n_files": 0,
             "total_bytes": 0,
             "total_mb": 0.0,
@@ -1373,18 +1392,20 @@ def _cache_inventory(root: Path) -> dict[str, Any]:
     subdirs: dict[str, dict[str, int]] = {}
     for bucket in _KNOWN_CACHE_SUBDIRS:
         sub_root = resolved / bucket
-        if not sub_root.exists() or not sub_root.is_dir() or sub_root.is_symlink():
+        if not sub_root.exists() or not sub_root.is_dir() or _is_link_or_junction(sub_root):
             continue
         sub_resolved = sub_root.resolve()
         if not sub_resolved.is_relative_to(resolved):
             continue
-        for dirpath, _dirnames, filenames in os.walk(sub_resolved, topdown=True, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(sub_resolved, topdown=True, followlinks=False):
             dp = Path(dirpath)
             if not dp.resolve().is_relative_to(sub_resolved):
+                dirnames[:] = []
                 continue
+            dirnames[:] = [dn for dn in dirnames if not _is_link_or_junction(dp / dn)]
             for fn in filenames:
                 fp = dp / fn
-                if fp.is_symlink():
+                if _is_link_or_junction(fp):
                     continue
                 try:
                     sz = fp.stat().st_size
@@ -1424,56 +1445,64 @@ def _cmd_cache(args: argparse.Namespace) -> int:
     # clear: only touch Assay's known cache subdirectories so a misconfigured ASSAY_CACHE_DIR cannot wipe user files.
     if not args.yes:
         raise CLIError("refusing to clear assay cache without --yes")
-    if raw_root.is_symlink():
-        raise CLIError(f"refusing to clear symlink cache_dir: {raw_root}")
+    if _is_link_or_junction(raw_root):
+        raise CLIError(f"refusing to clear symlink/junction cache_dir: {raw_root}")
     resolved = raw_root.resolve()
     home = Path.home().resolve()
     if resolved == resolved.parent or resolved == home:
         raise CLIError(f"refusing to clear unsafe cache_dir path: {resolved}")
 
-    removed_files = 0
-    removed_dirs = 0
-    removed_bytes = 0
-    cleared_subdirs: list[str] = []
+    # Preflight every known cache subdirectory before deleting anything so symlink/junction refusals are atomic.
+    targets: list[tuple[str, Path]] = []
     if resolved.exists() and resolved.is_dir():
         for name in _KNOWN_CACHE_SUBDIRS:
             sub_root = resolved / name
-            if sub_root.is_symlink():
-                raise CLIError(f"refusing to clear symlink cache subdirectory: {sub_root}")
+            if _is_link_or_junction(sub_root):
+                raise CLIError(f"refusing to clear symlink/junction cache subdirectory: {sub_root}")
             if not sub_root.exists() or not sub_root.is_dir():
                 continue
             sub_resolved = sub_root.resolve()
             if not sub_resolved.is_relative_to(resolved):
                 raise CLIError(f"refusing to clear cache subdirectory outside cache_dir: {sub_root}")
-            for dirpath, dirnames, filenames in os.walk(sub_resolved, topdown=False, followlinks=False):
+            for dirpath, dirnames, filenames in os.walk(sub_resolved, topdown=True, followlinks=False):
                 dp = Path(dirpath)
                 if not dp.resolve().is_relative_to(sub_resolved):
-                    continue
-                for fn in filenames:
-                    fp = dp / fn
-                    if fp.is_symlink():
-                        fp.unlink()
-                        removed_files += 1
-                    else:
-                        if not fp.resolve().is_relative_to(sub_resolved):
-                            continue
-                        try:
-                            removed_bytes += fp.stat().st_size
-                        except OSError:
-                            pass
-                        fp.unlink()
-                        removed_files += 1
+                    raise CLIError(f"refusing to clear cache path outside cache_dir: {dp}")
                 for dn in dirnames:
                     sub_p = dp / dn
-                    if sub_p.is_symlink():
-                        sub_p.unlink()
-                        removed_dirs += 1
-                    elif sub_p.resolve().is_relative_to(sub_resolved):
-                        sub_p.rmdir()
-                        removed_dirs += 1
-            sub_resolved.rmdir()
-            removed_dirs += 1
-            cleared_subdirs.append(name)
+                    if _is_link_or_junction(sub_p):
+                        raise CLIError(f"refusing to clear cache containing symlink/junction: {sub_p}")
+                    if not sub_p.resolve().is_relative_to(sub_resolved):
+                        raise CLIError(f"refusing to clear cache directory outside cache_dir: {sub_p}")
+                for fn in filenames:
+                    fp = dp / fn
+                    if _is_link_or_junction(fp):
+                        raise CLIError(f"refusing to clear cache containing symlink/junction: {fp}")
+                    if not fp.resolve().is_relative_to(sub_resolved):
+                        raise CLIError(f"refusing to clear cache file outside cache_dir: {fp}")
+            targets.append((name, sub_resolved))
+
+    removed_files = 0
+    removed_dirs = 0
+    removed_bytes = 0
+    cleared_subdirs: list[str] = []
+    for name, sub_resolved in targets:
+        for dirpath, dirnames, filenames in os.walk(sub_resolved, topdown=False, followlinks=False):
+            dp = Path(dirpath)
+            for fn in filenames:
+                fp = dp / fn
+                try:
+                    removed_bytes += fp.stat().st_size
+                except OSError:
+                    pass
+                fp.unlink()
+                removed_files += 1
+            for dn in dirnames:
+                (dp / dn).rmdir()
+                removed_dirs += 1
+        sub_resolved.rmdir()
+        removed_dirs += 1
+        cleared_subdirs.append(name)
     payload = {
         "kind": "cache_clear",
         "cache_dir": str(resolved),

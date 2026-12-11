@@ -85,30 +85,40 @@ def detect_report_kind(data: Mapping[str, Any]) -> str:
     return inferred if inferred is not None else "unknown"
 
 
+_BLOCK_PREFIX_RE = re.compile(r"^([ \t]*)([#>*+\-|`])")
+
+
 class _RenderCtx:
-    """Format values safely for Markdown output (optionally escaping raw HTML angle brackets)."""
+    """Format values safely for Markdown output (neutralizing raw HTML, links, and block structure)."""
 
     def __init__(self, *, escape_html: bool) -> None:
         self.escape_html = escape_html
 
-    def _clean(self, s: str, *, multiline: bool = False) -> str:
-        if not multiline:
-            s = s.replace("\r", " ").replace("\n", " ")
+    def _clean(self, s: str) -> str:
+        s = re.sub(r"[\r\n]+", " ", s)
         if self.escape_html:
             # Escaping every '<' makes raw HTML tag open impossible under CommonMark/GFM/HTML5 while keeping
-            # ASCII arrows ('->') and inequalities ('>=') readable in plain Markdown; also escape line-leading '>'.
-            s = s.replace("<", "&lt;")
+            # ASCII arrows ('->') and inequalities ('>=') readable in plain Markdown; neutralize Markdown links '](',
+            # and escape line-leading '>'.
+            s = s.replace("<", "&lt;").replace("](", r"]\(")
             s = re.sub(r"(?m)^([ \t]*)>", r"\1&gt;", s)
         return s
 
     def text(self, v: Any) -> str:
-        return self._clean(str(v), multiline=False)
+        return self._clean(str(v))
 
     def block(self, v: Any) -> str:
-        return self._clean(str(v), multiline=True)
+        s = self._clean(str(v)).strip()
+        if self.escape_html and s:
+            m = _BLOCK_PREFIX_RE.match(s)
+            if m:
+                lead, ch = m.group(1), m.group(2)
+                repl = "&gt;" if ch == ">" else ("'" if ch == "`" else f"\\{ch}")
+                s = f"{lead}{repl}{s[m.end():]}"
+        return s
 
     def code(self, v: Any) -> str:
-        s = self._clean(str(v), multiline=False).replace("`", "'")
+        s = self._clean(str(v)).replace("`", "'")
         return f"`{s}`"
 
     def fmt(self, v: Any, digits: int = 4) -> str:
@@ -124,7 +134,7 @@ class _RenderCtx:
             if abs(v) < 1e-3 or abs(v) >= 1e4:
                 return f"{v:.{digits}g}"
             return f"{v:.{digits}f}"
-        return self._clean(str(v), multiline=False).replace("|", r"\|")
+        return self._clean(str(v)).replace("|", r"\|")
 
     def table(self, headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> str:
         if not rows:
@@ -715,6 +725,10 @@ def render_html_report(
         ln = md_lines[i]
         stripped = ln.strip()
         if not stripped:
+            i += 1
+            continue
+        if in_caveat:
+            body.append(f'<p class="caveat">{_inline_html(stripped)}</p>')
             i += 1
             continue
         if stripped.startswith("# "):

@@ -62,10 +62,11 @@ saved result file opened, compared, or exported through the page.
   be regular files of at most 2 MiB, checked before reading (directories and FIFOs are refused, exit code 2).
   Pre-registration files require a valid lowercase 64-hex `spec_sha256` on load and reject unknown or mismatched
   derived fields (`PreregSpec`; tamper-evident when `spec_sha256` is recorded externally). `assay cache clear` requires
-  explicit `--yes`, refuses symlinks, filesystem roots, and `$HOME`, and removes only Assay's known cache
-  subdirectories (`resid_norms`, `corpus`) inside resolved `cache_dir()`. Markdown reports escape raw HTML tag openers
-  (`<`) and line-leading blockquote markers (`>`) in interpolated payload fields, titles, warnings, and caveats; standalone HTML reports (`assay report
-  --format html` and `/api/report`) escape every data string via `html.escape(..., quote=True)`, include a strict
+  explicit `--yes`, preflights every known cache subdirectory (`resid_norms`, `corpus`) atomically before deletion,
+  and refuses symlinks, Windows junctions, filesystem roots, and `$HOME`. Markdown reports collapse newlines and
+  neutralize raw HTML tag openers (`<`), Markdown link/image openers (`](`), and leading block markers in interpolated
+  payload fields, titles, warnings, and caveats; standalone HTML reports (`assay report --format html` and
+  `/api/report`) escape every data string via `html.escape(..., quote=True)`, include a strict
   `Content-Security-Policy` `<meta>` tag, and emit zero `<script>` tags and zero external URLs.
 - **No telemetry.** Assay sends nothing anywhere. It uses the network only when Hugging Face libraries download a
   model or tokenizer you named, or when you call `Corpus.fineweb`. Set `HF_HUB_OFFLINE=1` to forbid even that. The

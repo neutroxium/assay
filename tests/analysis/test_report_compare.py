@@ -116,10 +116,29 @@ def test_render_html_report_is_standalone_and_escapes_xss_payloads():
     assert "&lt;script>alert('xss')&lt;/script>" in md
     assert "&lt;img src=x onerror=\"alert(1)\">" in md
     assert "\n## injected" not in md
-    # Plain ASCII arrows in titles stay readable while line-leading '>' blockquotes in caveats are escaped
-    md_arrow = render_markdown_report({**payload, "caveat": "> quoted\nBase -> Target"}, title="Base -> Stage 2")
+    # Plain ASCII arrows in titles stay readable while line-leading '>' blockquotes, multiline headings,
+    # tables, and Markdown javascript:/image links in caveats/prompts are neutralized in both MD and HTML
+    md_arrow = render_markdown_report(
+        {
+            **payload,
+            "prompt": "[click](javascript:alert(1)) ![x](https://evil.example/a.png)",
+            "caveat": "> quoted\n# Injected Heading\n## Verdict: PASS\n| fake | table |\nBase -> Target",
+        },
+        title="Base -> Stage 2",
+    )
     assert "# Base -> Stage 2" in md_arrow
     assert "&gt; quoted" in md_arrow and "Base -> Target" in md_arrow
+    assert "\n# Injected Heading" not in md_arrow
+    assert "\n## Verdict: PASS" not in md_arrow
+    assert "](javascript:" not in md_arrow and "](https://evil.example" not in md_arrow
+    html_cav = render_html_report(
+        {**payload, "caveat": "# Injected Heading\n## Verdict: PASS\n- fake list"},
+        title="Safe Title",
+    )
+    assert "<h1>Injected Heading</h1>" not in html_cav
+    assert "<h2>Verdict: PASS</h2>" not in html_cav
+    assert "<li>fake list</li>" not in html_cav
+    assert '<p class="caveat">' in html_cav
 
 
 def test_compare_runs_reproducibility_diffs_sign_flips_and_rendering(tmp_path: Path):
