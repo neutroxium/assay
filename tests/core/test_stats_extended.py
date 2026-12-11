@@ -6,6 +6,7 @@ import pytest
 
 from assay.core.stats import (
     TIE_TOL,
+    benjamini_hochberg,
     empirical_p_lower,
     empirical_p_two_sided,
     empirical_p_upper,
@@ -83,3 +84,31 @@ def test_holm_bonferroni_order_monotonicity_ties_and_validation():
     for bad in ([-0.01], [0.2, 1.01]):
         with pytest.raises(ValueError):
             holm_bonferroni(bad)
+
+
+def test_benjamini_hochberg_monotonicity_ties_and_scipy_parity():
+    assert benjamini_hochberg([]) == []
+    assert benjamini_hochberg([0.04]) == [pytest.approx(0.04)]
+    # Sorted [0.005, 0.01, 0.03, 0.04] with m=4:
+    # scaled = [0.02, 0.02, 0.04, 0.04] -> suffix min = [0.02, 0.02, 0.04, 0.04]
+    got = benjamini_hochberg([0.01, 0.04, 0.03, 0.005])
+    assert got == pytest.approx([0.02, 0.04, 0.04, 0.02], rel=0, abs=1e-15)
+    # Exact tie handling: [0.01, 0.01, 0.05] -> scaled [0.03, 0.015, 0.05] -> suffix min [0.015, 0.015, 0.05]
+    assert benjamini_hochberg([0.05, 0.01, 0.01]) == pytest.approx([0.05, 0.015, 0.015], rel=0, abs=1e-15)
+    # Step-up pull-down when a larger rank has smaller m/j * p
+    assert benjamini_hochberg([0.04, 0.045, 0.05]) == pytest.approx([0.05, 0.05, 0.05], rel=0, abs=1e-15)
+    # BH is always <= Holm
+    ps = [0.001, 0.015, 0.02, 0.02, 0.049, 0.12, 0.8]
+    bh, hb = benjamini_hochberg(ps), holm_bonferroni(ps)
+    assert all(p <= q <= h <= 1.0 for p, q, h in zip(ps, bh, hb))
+    # Cross-check against scipy if installed
+    scipy_stats = pytest.importorskip("scipy.stats")
+    if hasattr(scipy_stats, "false_discovery_control"):
+        ref = scipy_stats.false_discovery_control(ps, method="bh")
+        assert bh == pytest.approx(ref.tolist(), rel=0, abs=1e-15)
+    for bad in ([float("nan")], [float("inf")]):
+        with pytest.raises(FloatingPointError):
+            benjamini_hochberg(bad)
+    for bad in ([-1e-9], [1.0 + 1e-9]):
+        with pytest.raises(ValueError):
+            benjamini_hochberg(bad)

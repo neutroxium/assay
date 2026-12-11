@@ -22,6 +22,7 @@ __all__ = [
     "empirical_p_lower",
     "empirical_p_two_sided",
     "holm_bonferroni",
+    "benjamini_hochberg",
     "loo_zscores",
     "robust_zscore",
     "wilson_ci",
@@ -126,6 +127,25 @@ def holm_bonferroni(p_values: Sequence[float] | np.ndarray) -> list[float]:
     order = np.argsort(p, kind="mergesort")
     scaled = (m - np.arange(m, dtype=np.float64)) * p[order]
     adj_sorted = np.minimum(1.0, np.maximum.accumulate(scaled))
+    out = np.empty(m, dtype=np.float64)
+    out[order] = adj_sorted
+    return [float(x) for x in out]
+
+
+def benjamini_hochberg(p_values: Sequence[float] | np.ndarray) -> list[float]:
+    """Step-up Benjamini-Hochberg FDR q-values, preserving input order.
+
+    For sorted ``p_(1) <= ... <= p_(m)``, ``q_(k) = min(1, min_{j >= k} (m / j) * p_(j))``. Ties receive the same
+    q-value regardless of order. Rejects non-finite values and values outside ``[0, 1]``.
+    """
+    p = _p_values_array(p_values)
+    m = p.size
+    if m == 0:
+        return []
+    order = np.argsort(p, kind="mergesort")
+    ranks = np.arange(1, m + 1, dtype=np.float64)
+    scaled = (m / ranks) * p[order]
+    adj_sorted = np.minimum(1.0, np.minimum.accumulate(scaled[::-1])[::-1])
     out = np.empty(m, dtype=np.float64)
     out[order] = adj_sorted
     return [float(x) for x in out]
