@@ -420,6 +420,8 @@ JOBS = {
              {"kind", "scan_mode", "entropy_null_candidates", "emitted_recipe"}),
     "erase": ({"tiny": True, "layer": 1, "preset": "factual_vs_math", "n_controls": 2, "compile_check": True},
               {"kind", "projection_drop_fraction", "target_kl", "compile_check"}),
+    "trajectory": ({"tiny": True, "recipe": "L2 N5 +1.0", "texts": ["The river rose over its banks today."]},
+                   {"kind", "trajectory_mode", "causality_barrier_ok", "layer_stats"}),
 }
 
 
@@ -523,6 +525,25 @@ def test_erase_inline_contrast_compile_check_and_security(shared):
     res = job["result"]
     assert res["kind"] == "erasure" and res["preset"] == "custom"
     assert res["compile_check"]["equal"] is True and res["compile_check"]["restored"] is True
+
+
+def test_trajectory_modes_and_recipe_path_security(shared):
+    status, payload = run(shared, "trajectory", {"tiny": True, "recipe": "C:/secrets/recipe.json"})
+    assert status == 400 and "file paths are not read" in payload["error"]
+
+    clean = finished(shared, "trajectory", {"tiny": True, "texts": ["The river rose over its banks today."]})
+    assert clean["status"] == "done" and clean["result"]["trajectory_mode"] == "clean"
+    assert clean["result"]["layer_stats"][-1]["kl_to_final"] == 0.0
+
+    steered = finished(shared, "trajectory", {"tiny": True, "recipe": "L2 N5 +1.0",
+                                              "texts": ["The river rose over its banks today."]})
+    assert steered["status"] == "done" and steered["result"]["trajectory_mode"] == "steered"
+    assert steered["result"]["causality_barrier_ok"] is True and steered["result"]["min_edited_layer"] == 2
+
+    grid = finished(shared, "trajectory", {"tiny": True, "token_grid": True, "max_tokens": 10,
+                                           "texts": ["The quick brown fox jumps over the lazy dog."]})
+    assert grid["status"] == "done" and grid["result"]["trajectory_mode"] == "token_grid"
+    assert grid["result"]["n_tokens"] == 10 and len(grid["result"]["grid"]) == 4
 
 
 def test_the_model_is_loaded_once_and_reused(shared):

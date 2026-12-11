@@ -92,6 +92,8 @@ VERBS: dict[str, tuple[tuple[str, ...], tuple[str, ...], dict[str, str], tuple[s
     "erase": (("erase",), ("--layer", "0"), {
         **_COMMON, **_SEED, "layer": "layer", "preset": "preset", "position": "position", "train_frac": "train_frac",
         "strength": "strength", "n_controls": "n_controls", "compile_check": "compile_check"}, ("layer",)),
+    "trajectory": (("trajectory",), (), {
+        **_COMMON, "recipe": "recipe", "texts": "text", "token_grid": "token_grid", "max_tokens": "max_tokens"}, ()),
 }
 _DECOMPOSE_TEXT_FIELDS = ("pos_texts", "neg_texts", "roles")  # inline replacements for --pos-file / --roles-json
 _CONTRAST_TEXT_FIELDS = ("pos_texts", "neg_texts")  # inline replacements for --pos-file / --neg-file
@@ -290,6 +292,8 @@ def _validate(ns: argparse.Namespace, verb: str) -> None:
     elif verb == "erase":
         if not (0.0 < ns.train_frac < 1.0):
             raise cli.CLIError(f"train_frac must lie strictly in (0, 1), got {ns.train_frac!r}")
+    elif verb == "trajectory" and ns.recipe:
+        ns.recipe = _parse_recipe_text(ns.recipe)
     if verb.startswith("phase"):
         if ns.fluency_wall <= 1.0:
             raise cli.CLIError("fluency_wall must be > 1")

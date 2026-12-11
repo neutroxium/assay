@@ -298,6 +298,7 @@
     </div>
     <div class="subtabs" role="tablist">
       <button type="button" role="tab" data-sub="oscilloscope" aria-selected="true">Oscilloscope</button>
+      <button type="button" role="tab" data-sub="trajectory">Trajectory</button>
       <button type="button" role="tab" data-sub="steer">Steer</button>
       <button type="button" role="tab" data-sub="verify">Verify</button>
       <button type="button" role="tab" data-sub="decompose">Decompose</button>
@@ -318,6 +319,24 @@
       </details>
       <div class="model-row"></div>
       <div class="actions"><button type="submit">Trace neuron</button></div>
+    </form>
+
+    <form class="panel" data-verb="trajectory" data-panel="trajectory" autocomplete="off" hidden>
+      <div class="fields">
+        <label class="span-2">Recipe (optional — omit for clean trajectory)
+          <input data-param="recipe" spellcheck="false" placeholder="e.g. L2 N5 +1.0">
+        </label>
+        <label>Token cap (grid) <input data-param="max_tokens" inputmode="numeric" placeholder="32"></label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" data-param="token_grid" data-kind="flag"> Per-token logit-lens grid</label>
+      </div>
+      <details><summary>Passages</summary>
+        <div class="fields fields-wide"><label>One per line (default: 6 held-out passages; first line used for grid)
+          <textarea data-param="texts" data-kind="lines" rows="3"></textarea></label></div>
+      </details>
+      <div class="model-row"></div>
+      <div class="actions"><button type="submit">Trace trajectory</button></div>
     </form>
 
     <form class="panel" data-verb="steer" data-panel="steer" autocomplete="off" hidden>
