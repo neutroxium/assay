@@ -2,7 +2,7 @@ import pytest
 import torch
 
 from assay.core.hooks import NeuronRef, record
-from assay.core.registry import detect_family, get_adapter
+from assay.core.registry import FAMILY_ALIASES, detect_family, get_adapter
 from assay.core.testing import TINY_FAMILIES, ByteTokenizer, tiny_looped_model
 
 TEXTS = ["Hello there, world.", "a", "Neurons all the way down!"]
@@ -65,7 +65,8 @@ def test_tiny_looped_model_ouro_fixture():
     out1 = h1.forward(["hello world"])
     out2 = h2.forward(["hello world"])
     torch.testing.assert_close(out1, out2, atol=0, rtol=0)
-    step0 = h1.model(**h1.model_inputs(["hello world"]), exit_at_step=0).logits
+    with torch.no_grad():
+        step0 = h1.model(**h1.model_inputs(["hello world"]), exit_at_step=0).logits
     assert float((out1 - step0).abs().max()) > 1e-4
     with pytest.raises(ValueError):
         tiny_looped_model(total_ut_steps=0)
@@ -143,3 +144,62 @@ def test_byte_tokenizer_roundtrip():
     enc = tok(["ab", "abcd"], return_tensors="pt", padding=True)
     assert enc["input_ids"].shape == (2, 5) and enc["attention_mask"].sum().item() == 8
     assert tok.convert_ids_to_tokens(ord("a") + 4) == "a"
+
+
+def test_family_aliases_and_structural_probes():
+    from types import SimpleNamespace
+
+    from torch import nn
+
+    for alias, want in (
+        ("qwen2_5", "qwen2"),
+        ("qwen2.5", "qwen2"),
+        ("llama3", "llama"),
+        ("smollm", "llama"),
+        ("smollm3", "llama"),
+        ("deepseek", "llama"),
+        ("pythia", "gpt_neox"),
+    ):
+        assert FAMILY_ALIASES[alias] == want
+
+    class _MLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(8, 16, bias=False)
+            self.up_proj = nn.Linear(8, 16, bias=False)
+            self.down_proj = nn.Linear(16, 8, bias=False)
+            self.act_fn = nn.SiLU()
+
+    class _Block(nn.Module):
+        def __init__(self, post_norm: str | None = None):
+            super().__init__()
+            self.mlp = _MLP()
+            if post_norm:
+                setattr(self, post_norm, nn.Identity())
+
+    class _GenericCausalLM(nn.Module):
+        def __init__(self, model_type: str | None = None, post_norm: str | None = None):
+            super().__init__()
+            if model_type is not None:
+                self.config = SimpleNamespace(model_type=model_type)
+            self.model = nn.Module()
+            self.model.layers = nn.ModuleList([_Block(post_norm)])
+            self.model.norm = nn.Identity()
+            self.model.embed_tokens = nn.Embedding(16, 8)
+            self.lm_head = nn.Linear(8, 16, bias=False)
+
+    # Alias detection by config.model_type (including mixed case)
+    assert detect_family(_GenericCausalLM("SmolLM3")) == "llama"
+    assert detect_family(_GenericCausalLM("Qwen2_5")) == "qwen2"
+    assert detect_family(_GenericCausalLM("deepseek")) == "llama"
+    # Structural probe: generic llama-like falls back to "llama"
+    assert detect_family(_GenericCausalLM("unknown_arch")) == "llama"
+    # Structural probe: post-MLP norm presence resolves to a post-MLP-norm family
+    post_ff = _GenericCausalLM("unknown_post_norm", post_norm="post_feedforward_layernorm")
+    ad = get_adapter(post_ff)
+    assert ad.has_post_mlp_norm and ad.post_mlp_norm(0) is not None
+    post_ouro = _GenericCausalLM("unknown_loop", post_norm="post_attention_layernorm_2")
+    assert detect_family(post_ouro) == "ouro"
+    # Explicit alias in get_adapter
+    assert get_adapter(_GenericCausalLM(), "LLAMA3").family == "llama"
+    assert get_adapter(_GenericCausalLM(), "qwen2.5").family == "qwen2"

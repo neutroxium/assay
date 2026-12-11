@@ -38,6 +38,7 @@ __all__ = [
     "FamilySpec",
     "Adapter",
     "FAMILIES",
+    "FAMILY_ALIASES",
     "get_adapter",
     "detect_family",
     "register_family",
@@ -187,13 +188,27 @@ register_family(
     )
 )
 
-# aliases accepted by detect_family / tiny_model
+# aliases accepted by detect_family / tiny_model / get_adapter
 FAMILY_ALIASES = {
     "pythia": "gpt_neox",
     "neox": "gpt_neox",
     "gptneox": "gpt_neox",
+    "qwen2.5": "qwen2",
+    "qwen2_5": "qwen2",
+    "qwen25": "qwen2",
     "qwen3.5": "qwen3_5",
     "qwen35": "qwen3_5",
+    "llama2": "llama",
+    "llama3": "llama",
+    "llama3.1": "llama",
+    "llama3.2": "llama",
+    "llama3_1": "llama",
+    "llama3_2": "llama",
+    "smollm": "llama",
+    "smollm2": "llama",
+    "smollm3": "llama",
+    "deepseek": "llama",
+    "yi": "llama",
     "olmo2": "olmo",
     "olmo3": "olmo",
     "gemma3_text": "gemma3",
@@ -231,18 +246,30 @@ def detect_family(model: nn.Module) -> str:
     cfg = getattr(model, "config", None)
     mt = getattr(cfg, "model_type", None)
     if mt:
-        mt = FAMILY_ALIASES.get(mt, mt)
+        mt_s = str(mt)
+        mt_norm = FAMILY_ALIASES.get(mt_s, FAMILY_ALIASES.get(mt_s.lower(), mt_s.lower()))
         for spec in FAMILIES.values():
-            if mt == spec.name or mt in spec.model_types:
+            if mt_norm == spec.name or mt_norm in spec.model_types or mt_s == spec.name or mt_s in spec.model_types:
                 return spec.name
-    # structural fallback
+    # structural fallback: prefer specs whose post-MLP norm matches, then "llama" for generic gated llama-like blocks
+    post_norm_matches: list[str] = []
+    plain_matches: list[str] = []
     for name, spec in FAMILIES.items():
         _, layers = _first(model, spec.layers_paths)
         if isinstance(layers, nn.ModuleList) and len(layers) > 0:
             mlp = getattr(layers[0], spec.mlp_attr, None)
             if mlp is not None and hasattr(mlp, spec.down_attr) and hasattr(mlp, spec.up_attr):
                 if spec.gate_attr is None or hasattr(mlp, spec.gate_attr):
-                    return name
+                    if spec.post_mlp_norm_attr and getattr(layers[0], spec.post_mlp_norm_attr, None) is not None:
+                        post_norm_matches.append(name)
+                    elif spec.post_mlp_norm_attr is None:
+                        plain_matches.append(name)
+    if post_norm_matches:
+        return post_norm_matches[0]
+    if "llama" in plain_matches:
+        return "llama"
+    if plain_matches:
+        return plain_matches[0]
     raise ValueError(
         f"Unsupported model class {cls} (model_type={mt!r}). "
         f"Known families: {sorted(FAMILIES)}. Register one with assay.core.registry.register_family."
@@ -422,7 +449,12 @@ class Adapter:
 
 def get_adapter(model: nn.Module, family: str | None = None) -> Adapter:
     """Build an :class:`Adapter` for ``model`` (auto-detected unless ``family`` given)."""
-    fam = FAMILY_ALIASES.get(family, family) if family else detect_family(model)
+    if family is None:
+        fam = detect_family(model)
+    elif family in FAMILIES:
+        fam = family
+    else:
+        fam = FAMILY_ALIASES.get(family, FAMILY_ALIASES.get(family.lower(), family.lower()))
     if fam not in FAMILIES:
         raise ValueError(f"unknown family {family!r}; known: {sorted(FAMILIES)}")
     return Adapter(FAMILIES[fam], model)
