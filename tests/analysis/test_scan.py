@@ -8,10 +8,13 @@ import math
 import pytest
 import torch
 
+from assay.analysis.audit import RecipeSpec, audit_recipe
 from assay.analysis.oscilloscope import unembedding_meter
 from assay.analysis.scan import (
+    SCAN_PRESETS,
     ContrastiveScanResult,
     WeightScanResult,
+    get_scan_preset,
     scan_contrastive_neurons,
     scan_weight_neurons,
 )
@@ -154,4 +157,31 @@ def test_scan_contrastive_neurons_recovers_planted_signal_and_prevents_leakage()
     for a, b in zip(r_base.candidates, r_mut.candidates):
         assert a.train_mean_diff == pytest.approx(b.train_mean_diff, abs=1e-12)
         assert a.train_cohens_d == pytest.approx(b.train_cohens_d, abs=1e-12)
+
+
+@pytest.mark.parametrize("preset", ["injection", "factual_vs_math", "formal_vs_casual"])
+def test_scan_presets_and_to_recipe_feeds_audit_recipe(preset):
+    assert preset in SCAN_PRESETS
+    pos, neg = get_scan_preset(preset)
+    assert len(pos) >= 8 and len(neg) >= 8 and len(set(pos)) == len(pos) and len(set(neg)) == len(neg)
+    assert not (set(pos) & set(neg))
+
+    h = tiny_model("qwen3", dtype="float32", n_layers=2, d_model=32, d_mlp=64)
+    res = scan_contrastive_neurons(h, preset=preset, layers=[0, 1], k=5, n_perm=5, seed=0)
+    assert res.preset == preset and len(res.candidates) == 5
+
+    rec = res.to_recipe(k=3, dose=0.5)
+    assert isinstance(rec, RecipeSpec) and len(rec.terms) == 3 and rec.model == h.name
+    # Emitted recipe runs directly through audit_recipe
+    aud = audit_recipe(h, rec, prompts=("Who are you?",), n_controls=2, n_mixtures=2, run_position_split=False, seed=0)
+    assert aud.recipe.sha256 == rec.sha256
+
+    # Weight scan to_recipe also emits a canonical RecipeSpec
+    wres = scan_weight_neurons(h, layers=[0, 1], k=5)
+    wrec = wres.to_recipe(k=3, dose=0.25, category="high_kurtosis")
+    assert isinstance(wrec, RecipeSpec) and len(wrec.terms) == 3
+
+    with pytest.raises(ValueError, match="unknown scan preset"):
+        get_scan_preset("nonexistent")
+
 

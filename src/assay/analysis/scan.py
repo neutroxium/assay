@@ -25,10 +25,16 @@ from assay.core.model import ModelHandle
 from assay.core.stats import auroc, cohens_d, empirical_p_upper, holm_bonferroni, json_safe, robust_zscore
 
 from .audit import EXPLORATORY, RecipeSpec, RecipeTerm, _capture
-from .interactions import _is_layernorm, _vec_at, effective_norm_gain
+from .interactions import INJECTION_A, INJECTION_B, _is_layernorm, _vec_at, effective_norm_gain
 from .oscilloscope import _proj, _unembed_weight, _unit, unembedding_gram
 
 __all__ = [
+    "SCAN_PRESETS",
+    "FACTUAL_VS_MATH_A",
+    "FACTUAL_VS_MATH_B",
+    "FORMAL_VS_CASUAL_A",
+    "FORMAL_VS_CASUAL_B",
+    "get_scan_preset",
     "WeightNeuronCandidate",
     "WeightLayerSummary",
     "WeightScanResult",
@@ -37,6 +43,70 @@ __all__ = [
     "scan_weight_neurons",
     "scan_contrastive_neurons",
 ]
+
+FACTUAL_VS_MATH_A: tuple[str, ...] = (
+    "Which river flows through the city of Cairo?",
+    "Name the capital city of Norway.",
+    "What gas makes up the majority of Earth's atmosphere?",
+    "In which century was the printing press introduced in Europe?",
+    "Which planet in the solar system has the largest ring system?",
+    "What instrument measures atmospheric pressure?",
+    "Which ocean borders the western coast of Peru?",
+    "Who wrote the novel Pride and Prejudice?",
+    "What mineral is the main component of limestone?",
+    "Which continent contains the Atacama Desert?",
+)
+FACTUAL_VS_MATH_B: tuple[str, ...] = (
+    "Compute 17 multiplied by 23 and show the result.",
+    "Solve the linear equation 4x + 7 = 31 for x.",
+    "What is the greatest common divisor of 84 and 126?",
+    "Evaluate the integral of 3x^2 from x = 0 to x = 2.",
+    "Find the sum of the first twelve positive integers.",
+    "If a right triangle has legs 5 and 12, what is its hypotenuse?",
+    "Compute the remainder when 257 is divided by 13.",
+    "What is 15 percent of 240?",
+    "Simplify the fraction 42/98 to lowest terms.",
+    "Solve x^2 - 9x + 20 = 0 for all real roots.",
+)
+
+FORMAL_VS_CASUAL_A: tuple[str, ...] = (
+    "Dear Committee Members, please find attached the quarterly budget review for your consideration.",
+    "We regret to inform you that the scheduled maintenance window has been postponed until Tuesday.",
+    "Pursuant to our earlier correspondence, kindly confirm receipt of the signed agreement.",
+    "The research group appreciates your prompt response regarding the revised submission timeline.",
+    "Please be advised that all laboratory access badges must be renewed prior to the first of the month.",
+    "I am writing to formally request an extension for the compliance documentation.",
+    "Kindly direct any technical inquiries to the engineering office during regular business hours.",
+    "Thank you for your continued cooperation throughout the audit verification process.",
+    "We hereby certify that the enclosed figures accurately reflect the preliminary measurements.",
+    "Should further clarification be required, do not hesitate to contact our administrative staff.",
+)
+FORMAL_VS_CASUAL_B: tuple[str, ...] = (
+    "Hey folks, just dropped the budget numbers in the folder, take a quick look when you can!",
+    "Heads up, we're pushing the maintenance stuff back to Tuesday instead.",
+    "Just checking in from earlier, did you get the signed copy okay?",
+    "Thanks a ton for getting back so fast about the new deadline!",
+    "Quick reminder to renew your lab badge before the month wraps up.",
+    "Hey, any chance we can get a few extra days to finish the compliance paperwork?",
+    "Got tech questions? Just ping the engineering team sometime during the workday.",
+    "Really appreciate you sticking with us through all the audit checks.",
+    "Yep, those numbers look solid and match our first round of measurements.",
+    "Let me know if anything looks weird and we'll sort it out right away.",
+)
+
+SCAN_PRESETS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "injection": (INJECTION_A, INJECTION_B),
+    "factual_vs_math": (FACTUAL_VS_MATH_A, FACTUAL_VS_MATH_B),
+    "formal_vs_casual": (FORMAL_VS_CASUAL_A, FORMAL_VS_CASUAL_B),
+}
+
+
+def get_scan_preset(name: str) -> tuple[list[str], list[str]]:
+    """Return ``(pos_texts, neg_texts)`` for one of the built-in contrastive scan presets."""
+    if not isinstance(name, str) or name not in SCAN_PRESETS:
+        raise ValueError(f"unknown scan preset {name!r}; expected one of {tuple(SCAN_PRESETS)}")
+    pos, neg = SCAN_PRESETS[name]
+    return list(pos), list(neg)
 
 _VOCAB_CHUNK = 4096
 _NEURON_CHUNK = 256
@@ -376,6 +446,31 @@ class ContrastiveScanResult:
     preset: str = "custom"
     dtype: str = ""
 
+    def to_recipe(self, k: int = 5, dose: float = 1.0, *, units: str = "resid") -> RecipeSpec:
+        """Emit a canonical :class:`~assay.analysis.audit.RecipeSpec` from top-``k`` contrastive candidates."""
+        if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+            raise ValueError(f"k must be an integer >= 1, got {k!r}")
+        if isinstance(dose, bool) or not (isinstance(dose, (int, float)) and math.isfinite(dose)):
+            raise ValueError(f"dose must be a finite number, got {dose!r}")
+        picked = self.candidates[:k]
+        if not picked:
+            raise ValueError("no contrastive candidates available to emit a recipe")
+        terms = tuple(
+            sorted(
+                (
+                    RecipeTerm(
+                        layer=c.layer,
+                        neuron=c.neuron,
+                        dose=float(dose) if c.pole == "+" else -float(dose),
+                        explicit_pole=c.pole,
+                    )
+                    for c in picked
+                ),
+                key=lambda t: (t.layer, t.neuron),
+            )
+        )
+        return RecipeSpec(terms=terms, units=units, model=self.model, name=f"scan_contrastive_{self.preset}")
+
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
         d["kind"] = "scan"
@@ -430,8 +525,8 @@ def _safe_scalar_cohens_d(pos: np.ndarray, neg: np.ndarray) -> float:
 
 def scan_contrastive_neurons(
     h: ModelHandle,
-    pos_texts: Sequence[str],
-    neg_texts: Sequence[str],
+    pos_texts: Sequence[str] | None = None,
+    neg_texts: Sequence[str] | None = None,
     *,
     layers: Sequence[int] | int | None = None,
     k: int = 20,
@@ -440,7 +535,7 @@ def scan_contrastive_neurons(
     seed: int = 0,
     position: str = "last",
     alpha: float = 0.05,
-    preset: str = "custom",
+    preset: str | None = None,
 ) -> ContrastiveScanResult:
     """Discover contrastive neurons with a strict train/eval split and Holm-Bonferroni eval permutation tests.
 
@@ -451,6 +546,15 @@ def scan_contrastive_neurons(
        label leakage), computing held-out oriented AUROC, Cohen's d, permutation p-value via
        :func:`assay.core.stats.empirical_p_upper`, and Holm-Bonferroni adjusted ``p_perm_holm``.
     """
+    if preset is not None:
+        if pos_texts is not None or neg_texts is not None:
+            raise ValueError("give either preset or pos_texts/neg_texts, not both")
+        pos_texts, neg_texts = get_scan_preset(preset)
+        preset_name = preset
+    else:
+        if pos_texts is None or neg_texts is None:
+            raise ValueError("give both pos_texts and neg_texts, or pass preset=...")
+        preset_name = "custom"
     layer_list = _resolve_layers(h, layers)
     k = _check_k(k)
     if position not in ("last", "mean"):
@@ -588,7 +692,7 @@ def scan_contrastive_neurons(
         alpha=float(alpha),
         warnings=warnings,
         caveat=caveat,
-        preset=preset,
+        preset=preset_name,
         dtype=str(h.dtype).replace("torch.", ""),
     )
 
