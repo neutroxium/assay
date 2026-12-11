@@ -61,6 +61,10 @@ _EXPORTS: dict[str, str] = {
     "stable_rank": "assay.core.stats",
     "wilson_ci": "assay.core.stats",
     "json_safe": "assay.core.stats",
+    "PreregSpec": "assay.core.prereg",
+    "PreregVerification": "assay.core.prereg",
+    "verify_result_against_prereg": "assay.core.prereg",
+    "provenance_receipt": "assay.core.prereg",
     # recipes and audits
     "parse_recipe": "assay.analysis.audit",
     "RecipeSpec": "assay.analysis.audit",
@@ -109,7 +113,8 @@ __all__ = [
     "ConditionRunner", "kl_rows", "entropy_rows", "jensen_shannon_rows", "tv_distance_rows", "topk_overlap_rows",
     "rank_shift_rows", "top1_flip_rows", "empirical_p_upper", "empirical_p_lower", "empirical_p_two_sided",
     "holm_bonferroni", "benjamini_hochberg", "bootstrap_ci", "bootstrap_diff_ci", "cohens_d", "cliffs_delta",
-    "rankdata", "spearman_rho", "effective_rank", "stable_rank", "wilson_ci", "json_safe", "parse_recipe",
+    "rankdata", "spearman_rho", "effective_rank", "stable_rank", "wilson_ci", "json_safe",
+    "PreregSpec", "PreregVerification", "verify_result_against_prereg", "provenance_receipt", "parse_recipe",
     "RecipeSpec", "RecipeTerm",
     "audit_recipe", "heldout_passages", "ablation_test", "steer", "sweep_dose_phase", "sweep_pair_landscape",
     "find_coupled_pairs", "measure_pair_synergy", "decompose_persona_vector", "split_shared_vs_specific",
@@ -175,6 +180,7 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
     )
     from assay.core.model import ModelHandle, apply_lora_adapter, load_model, wrap_model
     from assay.core.norms import residual_norms, residual_unit
+    from assay.core.prereg import PreregSpec, PreregVerification, provenance_receipt, verify_result_against_prereg
     from assay.core.stats import (
         benjamini_hochberg,
         bootstrap_ci,

@@ -52,6 +52,12 @@ _EXPORTS = {
     "ActivationStore": "store",
     "make_control": "controls",
     "tiny_model": "testing",
+    "PreregSpec": "prereg",
+    "PreregVerification": "prereg",
+    "verify_result_against_prereg": "prereg",
+    "provenance_receipt": "prereg",
+    "save_prereg": "prereg",
+    "load_prereg": "prereg",
 }
 
 __all__ = list(_EXPORTS)

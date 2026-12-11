@@ -264,4 +264,16 @@ def test_prereg_cli_catches_tampered_prereg_file_with_exit_1(capsys, tmp_path: P
     assert code == 1 and "integrity failure" in err and "Traceback" not in err
 
 
+def test_prereg_public_exports():
+    import assay
+    import assay.core
+
+    for name in ("PreregSpec", "PreregVerification", "verify_result_against_prereg", "provenance_receipt"):
+        assert name in assay.__all__ and name in assay.core.__all__
+        assert getattr(assay, name) is getattr(assay.core, name)
+    for name in ("save_prereg", "load_prereg"):
+        assert name in assay.core.__all__ and getattr(assay.core, name) is not None
+
+
+
 
