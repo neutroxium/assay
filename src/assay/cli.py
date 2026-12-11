@@ -1008,7 +1008,70 @@ def _cmd_erase(args: argparse.Namespace) -> int:
     return 0
 
 
-# ============================================================================ 12. prereg
+# ============================================================================ 12. trajectory
+def _cmd_trajectory(args: argparse.Namespace) -> int:
+    from assay.analysis import trajectory as TR
+
+    spec = _read_recipe(args.recipe) if args.recipe else None
+    h = _load(args)
+    if spec is not None:
+        _warn_mismatch(args, spec.model, h)
+
+    if args.token_grid:
+        txts = [t for t in (args.text or []) if t.strip()]
+        text = txts[0] if txts else "The quick brown fox jumps over the lazy dog."
+        r = TR.token_logit_lens_grid(h, text, max_tokens=args.max_tokens, recipe=spec, chunk_rows=args.chunk_rows)
+        lines = [
+            f"Token logit-lens grid on {_model_label(args, h)} ({r.n_layers} layers x {r.n_tokens} tokens"
+            f"{f', recipe {r.recipe.canonical_str}' if r.recipe is not None else ''}):",
+            "  tokens: " + " | ".join(repr(t) for t in r.tokens[:16]),
+        ]
+        for row in r.grid:
+            summary = " ".join(f"{c.top1_token!r}({c.top1_prob:.2f})" for c in row[:8])
+            lines.append(f"  L{row[0].layer:<3} {summary}")
+        lines += ["", r.caveat]
+        _emit(args, r, "\n".join(lines))
+        return 0
+
+    texts = [t for t in (args.text or []) if t.strip()] or None
+    if spec is not None:
+        r = TR.compare_steered_trajectory(h, texts, spec, chunk_rows=args.chunk_rows)
+        lines = [
+            f"Steered logit-lens trajectory for {r.recipe.canonical_str} on {_model_label(args, h)} "
+            f"({r.n_passages} passage(s), {r.n_positions} positions):",
+            f"  causality barrier (< L{r.min_edited_layer}): {'PASS' if r.causality_barrier_ok else 'FAIL'} "
+            f"(max pre-edit KL {r.max_pre_edit_kl:.3e}, max resid diff {r.max_pre_edit_resid_diff:.3e})",
+        ]
+        for pt in r.layer_stats:
+            lines.append(
+                f"  L{pt.layer:<3} KL={pt.kl_clean_to_steered:.4g}  JS={pt.js_clean_to_steered:.4g}  "
+                f"dH={pt.delta_entropy:+.4g}  dNLL={pt.delta_nll:+.4g}  flip={pt.top1_flip_rate:.1%}  "
+                f"||dr||={pt.resid_l2_diff:.4g}"
+            )
+        lines += ["", r.caveat]
+        _emit(args, r, "\n".join(lines))
+        if not r.causality_barrier_ok:
+            print("assay trajectory: causality barrier FAILED", file=sys.stderr)
+            return 1
+        return 0
+
+    r = TR.trace_logit_trajectory(h, texts, chunk_rows=args.chunk_rows)
+    lines = [
+        f"Logit-lens trajectory on {_model_label(args, h)} ({r.n_layers} layers, {r.n_passages} passage(s), "
+        f"{r.n_positions} positions):"
+    ]
+    for pt in r.layer_stats:
+        lines.append(
+            f"  L{pt.layer:<3} NLL={pt.nll:.4f}  H={pt.entropy:.4f}  KL->final={pt.kl_to_final:.4g}  "
+            f"JS->final={pt.js_to_final:.4g}  top1_agree={pt.top1_agreement_with_final:.1%}  "
+            f"||r||={pt.median_resid_norm:.4g}"
+        )
+    lines += ["", r.caveat]
+    _emit(args, r, "\n".join(lines))
+    return 0
+
+
+# ============================================================================ 13. prereg
 def _parse_threshold_item(raw: str) -> tuple[str, Any]:
     if "=" not in raw:
         raise CLIError(f"--threshold must have the form KEY=VALUE, got {raw!r}")
@@ -1430,6 +1493,16 @@ def build_parser() -> argparse.ArgumentParser:
     er.add_argument("--seed", type=int, default=0)
     model_flags(er)
     er.set_defaults(func=_cmd_erase)
+
+    tr = sub.add_parser("trajectory", help="chunked layerwise logit-lens trajectory (clean, steered, or token grid)")
+    tr.add_argument("--recipe", default=None, help='optional steering recipe to compare, e.g. "L2 N5 +1.0"')
+    tr.add_argument("--text", action="append", help="passage (repeatable; default: 6 built-in held-out passages)")
+    tr.add_argument("--token-grid", action="store_true",
+                    help="emit per-token layerwise top-1 probability grid for one prompt")
+    tr.add_argument("--max-tokens", type=_int_in(1, 256), default=32, help="token cap for --token-grid (default 32)")
+    tr.add_argument("--chunk-rows", type=_int_in(1, 1_000_000), default=64, help=chunk_help)
+    model_flags(tr)
+    tr.set_defaults(func=_cmd_trajectory)
     return p
 
 

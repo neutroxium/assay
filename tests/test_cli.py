@@ -307,6 +307,27 @@ def test_erase_cli_preset_compile_check_and_validation(capsys, tmp_path):
     _fails(capsys, ["erase", "--layer", "99", "--preset", "injection", "--tiny"], "out of range", code=2)
 
 
+def test_trajectory_cli_clean_steered_and_token_grid(capsys):
+    dc = _json(capsys, ["trajectory", "--text", "The river rose over its banks today.", "--tiny", "--json"])
+    assert dc["kind"] == "trajectory" and dc["trajectory_mode"] == "clean" and len(dc["layer_stats"]) == 4
+    assert dc["layer_stats"][-1]["kl_to_final"] == 0.0
+
+    ds = _json(capsys, ["trajectory", "--recipe", "L2 N5 +1.0", "--text", "The river rose over its banks today.",
+                        "--tiny", "--json"])
+    assert ds["kind"] == "trajectory" and ds["trajectory_mode"] == "steered"
+    assert ds["causality_barrier_ok"] is True and ds["min_edited_layer"] == 2
+
+    dg = _json(capsys, ["trajectory", "--token-grid", "--max-tokens", "10", "--text",
+                        "The quick brown fox jumps over the lazy dog.", "--tiny", "--json"])
+    assert dg["kind"] == "trajectory" and dg["trajectory_mode"] == "token_grid"
+    assert dg["n_tokens"] == 10 and len(dg["grid"]) == 4
+
+    assert cli.main(["trajectory", "--recipe", "L2 N5 +1.0", "--text", "The river rose.", "--tiny"]) == 0
+    assert "causality barrier" in capsys.readouterr().out
+
+    _fails(capsys, ["trajectory", "--recipe", "garbage", "--tiny"], "cannot parse", code=2)
+
+
 def test_version_is_in_sync_everywhere():
     import tomllib
     from pathlib import Path
