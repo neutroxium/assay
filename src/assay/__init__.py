@@ -28,6 +28,7 @@ _EXPORTS: dict[str, str] = {
     "record": "assay.core.hooks",
     "record_residual": "assay.core.hooks",
     "intervene": "assay.core.hooks",
+    "count_hooks": "assay.core.hooks",
     "Intervention": "assay.core.hooks",
     "ResidAdd": "assay.core.hooks",
     "ResidProjectOut": "assay.core.hooks",
@@ -95,8 +96,9 @@ _EXPORTS: dict[str, str] = {
 }
 
 __all__ = [
-    "__version__", "load_model", "wrap_model", "apply_lora_adapter", "ModelHandle", "tiny_model", "make_control", "record", "record_residual", "intervene", "Intervention",
-    "ResidAdd", "ResidProjectOut", "PositionGate", "NeuronRef", "residual_unit", "residual_norms", "Corpus", "ActivationStore",
+    "__version__", "load_model", "wrap_model", "apply_lora_adapter", "ModelHandle", "tiny_model", "make_control",
+    "record", "record_residual", "intervene", "count_hooks", "Intervention", "ResidAdd", "ResidProjectOut",
+    "PositionGate", "NeuronRef", "residual_unit", "residual_norms", "Corpus", "ActivationStore",
     "ConditionRunner", "kl_rows", "entropy_rows", "jensen_shannon_rows", "tv_distance_rows", "topk_overlap_rows",
     "rank_shift_rows", "top1_flip_rows", "empirical_p_upper", "empirical_p_lower", "empirical_p_two_sided",
     "holm_bonferroni", "benjamini_hochberg", "bootstrap_ci", "bootstrap_diff_ci", "cohens_d", "cliffs_delta",
@@ -149,6 +151,7 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
         PositionGate,
         ResidAdd,
         ResidProjectOut,
+        count_hooks,
         intervene,
         record,
         record_residual,

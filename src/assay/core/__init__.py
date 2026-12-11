@@ -17,6 +17,7 @@ _EXPORTS = {
     "record": "hooks",
     "record_residual": "hooks",
     "intervene": "hooks",
+    "count_hooks": "hooks",
     "Intervention": "hooks",
     "ResidAdd": "hooks",
     "ResidProjectOut": "hooks",

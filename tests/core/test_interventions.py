@@ -4,7 +4,17 @@ import pytest
 import torch
 from torch import nn
 
-from assay.core.hooks import Intervention, PositionGate, ResidAdd, ResidProjectOut, intervene, neuron_dose_scale, record
+from assay.core.hooks import (
+    Intervention,
+    PositionGate,
+    ResidAdd,
+    ResidProjectOut,
+    count_hooks,
+    intervene,
+    neuron_dose_scale,
+    record,
+    record_residual,
+)
 from assay.core.norms import residual_unit
 from assay.core.testing import TINY_FAMILIES
 
@@ -273,3 +283,72 @@ def test_resid_project_out_validation(make_tiny):
             pass
     with pytest.raises(ValueError, match="strength"):
         ResidProjectOut(0, torch.ones(h.d_model), strength=float("inf"))
+
+
+@pytest.mark.parametrize("family", CORE)
+def test_intervention_project_out_mode_orthogonality_and_single_neuron(make_tiny, family):
+    h = make_tiny(family)
+    L = 1
+    idx = [2, 5, 11, 19, 31]
+    g = torch.Generator().manual_seed(23)
+    v = torch.randn(len(idx), generator=g, dtype=torch.float64) * 2.5
+    u = v / v.norm()
+
+    base = record(h, TEXTS, layers=[L])
+    m = base["mask"]
+    with intervene(h, Intervention(L, idx, "project_out", v)):
+        erased = record(h, TEXTS, layers=[L])
+        lg_once = h.forward(TEXTS)
+    sub_base = base[L][..., idx][m].double()
+    sub_erased = erased[L][..., idx][m].double()
+    assert float((sub_erased @ u).abs().max()) < 1e-5
+    want = sub_base - (sub_base @ u)[:, None] * u
+    torch.testing.assert_close(sub_erased, want, atol=1e-5, rtol=1e-5)
+    # Non-selected neurons are untouched
+    other = [i for i in range(h.d_mlp) if i not in idx]
+    torch.testing.assert_close(erased[L][..., other], base[L][..., other], atol=1e-6, rtol=0)
+    # Idempotence
+    with intervene(h, [Intervention(L, idx, "project_out", v), Intervention(L, idx, "project_out", u)]):
+        lg_twice = h.forward(TEXTS)
+    torch.testing.assert_close(_real(lg_once, h), _real(lg_twice, h), atol=1e-11, rtol=1e-11)
+    # Single-neuron project_out equals zero ablation (mul 0.0)
+    with intervene(h, Intervention(L, 5, "project_out", 3.0)):
+        lg_po = h.forward(TEXTS)
+    with intervene(h, Intervention(L, 5, "mul", 0.0)):
+        lg_z = h.forward(TEXTS)
+    torch.testing.assert_close(_real(lg_po, h), _real(lg_z, h), atol=1e-11, rtol=1e-11)
+
+
+def test_intervention_project_out_validation_and_count_hooks(make_tiny):
+    h = make_tiny("qwen3")
+    base_hooks = count_hooks(h.model)
+    assert base_hooks == count_hooks(h) == 1  # ModelHandle._state_hook only
+    assert count_hooks(nn.Linear(4, 4)) == 0
+
+    with intervene(h, [Intervention(0, [1, 2], "project_out", [1.0, 2.0]), ResidProjectOut(1, torch.ones(h.d_model))]):
+        assert count_hooks(h.model) == base_hooks + 2
+    assert count_hooks(h.model) == base_hooks
+
+    # Exception inside intervene does not leak hooks
+    with pytest.raises(RuntimeError, match="leak-check"):
+        with intervene(h, [Intervention(0, 1, "add", 1.0), ResidAdd(1, torch.ones(h.d_model))]):
+            assert count_hooks(h.model) == base_hooks + 2
+            raise RuntimeError("leak-check")
+    assert count_hooks(h.model) == base_hooks
+
+    # record and record_residual never leak hooks
+    record(h, TEXTS, layers=[0, 1], resid=[0, 1])
+    record_residual(h, TEXTS, layers=[0, 1])
+    assert count_hooks(h.model) == base_hooks
+
+    with pytest.raises(ValueError, match="non-zero"):
+        with intervene(h, Intervention(0, [1, 2], "project_out", [0.0, 0.0])):
+            pass
+    with pytest.raises(ValueError, match="finite"):
+        with intervene(h, Intervention(0, [1, 2], "project_out", [float("nan"), 1.0])):
+            pass
+    with pytest.raises(ValueError, match="at least one neuron"):
+        with intervene(h, Intervention(0, [], "project_out", [])):
+            pass
+    with pytest.raises(TypeError):
+        count_hooks("not-a-module")  # type: ignore[arg-type]

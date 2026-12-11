@@ -76,6 +76,7 @@ __all__ = [
     "record",
     "record_residual",
     "intervene",
+    "count_hooks",
     "neuron_dose_scale",
     "suspended",
     "position_mask",
@@ -83,7 +84,7 @@ __all__ = [
     "POSITION_GATE_MODES",
 ]
 
-MODES = ("add", "mul", "clamp", "mean")
+MODES = ("add", "mul", "clamp", "mean", "project_out")
 POSITION_GATE_MODES = ("all_tokens", "prefix_only", "generation_only")
 
 
@@ -210,7 +211,7 @@ class Intervention:
             raise ValueError(f"mode must be one of {MODES}, got {self.mode!r}")
         if self.units not in ("resid", "raw"):
             raise ValueError("units must be 'resid' or 'raw'")
-        if self.value is None and self.mode in ("add", "mul", "clamp"):
+        if self.value is None and self.mode in ("add", "mul", "clamp", "project_out"):
             raise ValueError(f"mode {self.mode!r} needs a value")
 
     @property
@@ -421,6 +422,17 @@ def _prepare(h: ModelHandle, iv: Intervention, store: Any) -> _Prepared:
     elif iv.mode == "mean":
         v = iv.value if iv.value is not None else _store_means(store, iv.layer, idx_list)
         vals = _as_vals(v, n, p.dtype, p.device)
+    elif iv.mode == "project_out":
+        if n == 0:
+            raise ValueError("mode='project_out' needs at least one neuron")
+        raw = _as_vals(iv.value, n, p.dtype, p.device)
+        u_hp = _hp(raw)
+        if not bool(torch.isfinite(u_hp).all()):
+            raise ValueError("mode='project_out' direction must be finite")
+        norm = float(u_hp.norm())
+        if norm <= 1e-12:
+            raise ValueError("mode='project_out' direction must have non-zero norm")
+        vals = u_hp / norm
     else:
         vals = _as_vals(iv.value, n, p.dtype, p.device)
     return _Prepared(iv.layer, idx, iv.mode, vals, iv.positions)
@@ -428,17 +440,41 @@ def _prepare(h: ModelHandle, iv: Intervention, store: Any) -> _Prepared:
 
 def _apply(x: torch.Tensor, prep: _Prepared, pm: torch.Tensor | None) -> torch.Tensor:
     cur = x[..., prep.idx]
-    v = prep.vals.to(dtype=x.dtype, device=x.device)
-    if prep.mode == "add":
-        new = cur + v
-    elif prep.mode == "mul":
-        new = cur * v
-    else:  # clamp / mean
-        new = v.expand_as(cur)
+    if prep.mode == "project_out":
+        cur_hp = _hp(cur)
+        u_hp = prep.vals.to(dtype=cur_hp.dtype, device=x.device)
+        proj = (cur_hp * u_hp).sum(dim=-1, keepdim=True) * u_hp
+        new = (cur_hp - proj).to(x.dtype)
+    else:
+        v = prep.vals.to(dtype=x.dtype, device=x.device)
+        if prep.mode == "add":
+            new = cur + v
+        elif prep.mode == "mul":
+            new = cur * v
+        else:  # clamp / mean
+            new = v.expand_as(cur)
     if pm is not None:
         new = torch.where(pm[..., None], new, cur)
     x[..., prep.idx] = new
     return x
+
+
+def count_hooks(target: ModelHandle | torch.nn.Module) -> int:
+    """Count all forward and backward PyTorch hooks currently registered on ``target`` (a ModelHandle or nn.Module).
+
+    Useful as a leak guard: a fresh ``ModelHandle`` carries exactly ``1`` hook (its internal forward-state tracker),
+    so ``count_hooks(h.model)`` before and after any assay call must match.
+    """
+    root = target.model if isinstance(target, ModelHandle) else target
+    if not isinstance(root, torch.nn.Module):
+        raise TypeError(f"count_hooks expects a ModelHandle or torch.nn.Module, got {type(target).__name__}")
+    total = 0
+    for m in root.modules():
+        total += len(getattr(m, "_forward_pre_hooks", ()))
+        total += len(getattr(m, "_forward_hooks", ()))
+        total += len(getattr(m, "_backward_hooks", ()))
+        total += len(getattr(m, "_backward_pre_hooks", ()))
+    return total
 
 
 def _norm_items(items: Any) -> list:
