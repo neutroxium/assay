@@ -36,7 +36,26 @@ _EXPORTS: dict[str, str] = {
     "Corpus": "assay.core.corpus",
     "ActivationStore": "assay.core.store",
     "ConditionRunner": "assay.core.engine",
+    "kl_rows": "assay.core.engine",
+    "entropy_rows": "assay.core.engine",
+    "jensen_shannon_rows": "assay.core.engine",
+    "tv_distance_rows": "assay.core.engine",
+    "topk_overlap_rows": "assay.core.engine",
+    "rank_shift_rows": "assay.core.engine",
+    "top1_flip_rows": "assay.core.engine",
     "empirical_p_upper": "assay.core.stats",
+    "empirical_p_lower": "assay.core.stats",
+    "empirical_p_two_sided": "assay.core.stats",
+    "holm_bonferroni": "assay.core.stats",
+    "benjamini_hochberg": "assay.core.stats",
+    "bootstrap_ci": "assay.core.stats",
+    "bootstrap_diff_ci": "assay.core.stats",
+    "cohens_d": "assay.core.stats",
+    "cliffs_delta": "assay.core.stats",
+    "rankdata": "assay.core.stats",
+    "spearman_rho": "assay.core.stats",
+    "effective_rank": "assay.core.stats",
+    "stable_rank": "assay.core.stats",
     "wilson_ci": "assay.core.stats",
     "json_safe": "assay.core.stats",
     # recipes and audits
@@ -76,7 +95,11 @@ _EXPORTS: dict[str, str] = {
 __all__ = [
     "__version__", "load_model", "wrap_model", "apply_lora_adapter", "ModelHandle", "tiny_model", "make_control", "record", "intervene", "Intervention",
     "ResidAdd", "PositionGate", "NeuronRef", "residual_unit", "residual_norms", "Corpus", "ActivationStore",
-    "ConditionRunner", "empirical_p_upper", "wilson_ci", "json_safe", "parse_recipe", "RecipeSpec", "RecipeTerm",
+    "ConditionRunner", "kl_rows", "entropy_rows", "jensen_shannon_rows", "tv_distance_rows", "topk_overlap_rows",
+    "rank_shift_rows", "top1_flip_rows", "empirical_p_upper", "empirical_p_lower", "empirical_p_two_sided",
+    "holm_bonferroni", "benjamini_hochberg", "bootstrap_ci", "bootstrap_diff_ci", "cohens_d", "cliffs_delta",
+    "rankdata", "spearman_rho", "effective_rank", "stable_rank", "wilson_ci", "json_safe", "parse_recipe",
+    "RecipeSpec", "RecipeTerm",
     "audit_recipe", "heldout_passages", "ablation_test", "steer", "sweep_dose_phase", "sweep_pair_landscape",
     "find_coupled_pairs", "measure_pair_synergy", "decompose_persona_vector", "split_shared_vs_specific",
     "inspect_neuron_oscilloscope", "Procedure", "run_procedure", "compile_edit", "equality_check",
@@ -108,11 +131,36 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
     from assay.analysis.verify import Procedure, compile_edit, equality_check, run_procedure, weights_fingerprint
     from assay.core.controls import make_control
     from assay.core.corpus import Corpus
-    from assay.core.engine import ConditionRunner
+    from assay.core.engine import (
+        ConditionRunner,
+        entropy_rows,
+        jensen_shannon_rows,
+        kl_rows,
+        rank_shift_rows,
+        top1_flip_rows,
+        topk_overlap_rows,
+        tv_distance_rows,
+    )
     from assay.core.hooks import Intervention, NeuronRef, PositionGate, ResidAdd, intervene, record
     from assay.core.model import ModelHandle, apply_lora_adapter, load_model, wrap_model
     from assay.core.norms import residual_norms, residual_unit
-    from assay.core.stats import empirical_p_upper, json_safe, wilson_ci
+    from assay.core.stats import (
+        benjamini_hochberg,
+        bootstrap_ci,
+        bootstrap_diff_ci,
+        cliffs_delta,
+        cohens_d,
+        effective_rank,
+        empirical_p_lower,
+        empirical_p_two_sided,
+        empirical_p_upper,
+        holm_bonferroni,
+        json_safe,
+        rankdata,
+        spearman_rho,
+        stable_rank,
+        wilson_ci,
+    )
     from assay.core.store import ActivationStore
     from assay.core.testing import tiny_model, tiny_transplant_pair
 

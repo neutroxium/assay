@@ -298,3 +298,40 @@ def test_effective_rank_and_stable_rank_identities_and_guards():
     for bad_p in (0.0, -1.0, float("nan"), float("inf"), True):
         with pytest.raises(ValueError):
             effective_rank([1.0, 0.5], power=bad_p)  # type: ignore[arg-type]
+
+
+def test_public_exports_for_stats_and_engine_divergences():
+    import assay
+    import assay.core
+    from assay.core import engine, stats
+
+    stat_names = (
+        "empirical_p_upper",
+        "empirical_p_lower",
+        "empirical_p_two_sided",
+        "holm_bonferroni",
+        "benjamini_hochberg",
+        "bootstrap_ci",
+        "bootstrap_diff_ci",
+        "cohens_d",
+        "cliffs_delta",
+        "rankdata",
+        "spearman_rho",
+        "effective_rank",
+        "stable_rank",
+    )
+    engine_names = (
+        "kl_rows",
+        "entropy_rows",
+        "jensen_shannon_rows",
+        "tv_distance_rows",
+        "topk_overlap_rows",
+        "rank_shift_rows",
+        "top1_flip_rows",
+    )
+    for name in stat_names:
+        assert name in assay.__all__ and name in assay.core.__all__
+        assert getattr(assay, name) is getattr(assay.core, name) is getattr(stats, name)
+    for name in engine_names:
+        assert name in assay.__all__ and name in assay.core.__all__
+        assert getattr(assay, name) is getattr(assay.core, name) is getattr(engine, name)
