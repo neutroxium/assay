@@ -1367,6 +1367,155 @@
     ];
   }
 
+  // ------------------------------------------------------------------ compare, info, prereg
+  function compareView(d) {
+    const la = text(d.label_a || "A");
+    const lb = text(d.label_b || "B");
+    const sdiffs = arr(d.setting_diffs);
+    const vdiffs = arr(d.verdict_changes);
+    const mdiffs = arr(d.metric_diffs);
+    const nonzero = mdiffs.filter((m) => Math.abs(num(m.delta)) > 0).slice(0, 20);
+    const signBadge = (m) => {
+      if (m.sign_changed) return badge("sign flip", "bad");
+      if (m.within_tol) return badge("within tol", "good");
+      return badge(num(m.delta) > 0 ? "+drift" : "−drift", "warn");
+    };
+    const out = [
+      section(null,
+        h("h2", { text: `Run comparison (${text(d.compared_kind).replace(/_/g, " ")})` }),
+        h("p", { class: "subtitle", text: `${la}  vs  ${lb} · rtol ${fmt(d.rtol)} · atol ${fmt(d.atol)}` }),
+        h("div", { class: "badges" },
+          check(d.exact_match === true, "exact match", "differences detected"),
+          check(d.numeric_match === true, "numeric match within tolerance", "numeric drift beyond tolerance"),
+          num(d.n_sign_changes) > 0 ? badge(`${fmt(d.n_sign_changes)} sign flip(s)`, "bad") : null,
+          num(d.n_verdict_changes) > 0 ? badge(`${fmt(d.n_verdict_changes)} verdict change(s)`, "bad") : null),
+        tiles(
+          tile("Metrics compared", fmt(d.n_metrics_compared)),
+          tile("Max |Δ|", fmt(d.max_abs_delta), `max rel Δ ${fmt(d.max_rel_delta)}`),
+          tile("Sign changes", fmt(d.n_sign_changes)),
+          tile("Verdict changes", fmt(d.n_verdict_changes))),
+        nonzero.length ? hbars({ title: "Largest numeric deltas (B − A)",
+          subtitle: "Top changed scalar metrics sorted by tolerance breach and |Δ|.",
+          series: [{ cls: "fill-s1", label: "Δ (B − A)" }],
+          rows: nonzero.map((m) => ({ label: clip(text(m.name), 24), values: [num(m.delta)],
+            note: `A ${fmt(m.a)} → B ${fmt(m.b)} · rel ${fmt(m.rel_delta)}` })) }) : null),
+    ];
+    if (sdiffs.length) {
+      out.push(section("Setting & provenance differences",
+        table(["field", la, lb], sdiffs.map((s) => [s.field, text(s.a), text(s.b)]))));
+    }
+    if (vdiffs.length) {
+      out.push(section("Verdict changes",
+        table(["field", la, lb], vdiffs.map((v) => [v.field, text(v.a), text(v.b)]))));
+    }
+    if (mdiffs.length) {
+      out.push(section("Metric deltas",
+        table(["metric", la, lb, "Δ (B − A)", "rel Δ", "status"],
+          mdiffs.map((m) => [m.name, fmtN(m.a, 5), fmtN(m.b, 5), fmtN(m.delta, 4), fmt(m.rel_delta), signBadge(m)]),
+          [1, 2, 3, 4])));
+    }
+    out.push(caveat(d.caveat));
+    return out;
+  }
+
+  function infoView(d) {
+    if (Array.isArray(d.families)) {
+      const fams = arr(d.families);
+      const tinyCount = fams.filter((f) => f.tiny_supported === true).length;
+      const aliases = obj(d.aliases);
+      return [
+        section(null,
+          h("h2", { text: "Registered Assay model families" }),
+          tiles(
+            tile("Registered families", fmt(fams.length)),
+            tile("Offline tiny fixtures", fmt(tinyCount)),
+            tile("Aliases", fmt(Object.keys(aliases).length))),
+          table(["family", "MLP", "weights", "down_attr", "post-MLP norm", "parallel", "tiny fixture"],
+            fams.map((f) => [f.name, f.gated ? "gated" : "non-gated", f.conv1d ? "Conv1D" : "Linear",
+              text(f.down_attr), text(f.post_mlp_norm_attr || "none"), yes(f.parallel_residual),
+              f.tiny_supported ? badge("tiny", "good") : badge("no", "quiet")]))),
+      ];
+    }
+    return [
+      section(null,
+        h("h2", { text: `Model architecture: ${text(d.name)}` }),
+        h("p", { class: "subtitle", text: `${text(d.family)} · ${text(d.dtype)} on ${text(d.device)}` }),
+        h("div", { class: "badges" },
+          badge(d.gated ? "gated MLP" : "non-gated MLP"),
+          badge(d.conv1d ? "Conv1D weights" : "Linear weights"),
+          d.has_post_mlp_norm ? badge("post-MLP norm", "warn") : badge("plain MLP residual", "quiet"),
+          d.parallel_residual ? badge("parallel residual") : null,
+          d.tied_embeddings ? badge("tied embeddings", "quiet") : badge("untied head", "quiet"),
+          num(d.loop_steps) > 1 ? badge(`looped (${fmt(d.loop_steps)} passes)`, "warn") : null),
+        tiles(
+          tile("Decoder layers", fmt(d.n_layers), `loop_steps ${fmt(d.loop_steps)}`),
+          tile("Hidden / MLP width", `${fmt(d.d_model)} / ${fmt(d.d_mlp)}`),
+          tile("Vocabulary", fmt(d.vocab_size), d.logit_softcap ? `softcap ${fmt(d.logit_softcap)}` : null),
+          tile("Parameters", fmt(d.n_params), `${fmt(d.ram_mb)} MiB`)),
+        table(["adapter attribute", "value"], [
+          ["layers_path", text(d.layers_path)],
+          ["mlp_attr", text(d.mlp_attr)],
+          ["down_attr", text(d.down_attr)],
+          ["up_attr", text(d.up_attr)],
+          ["gate_attr", text(d.gate_attr)],
+          ["post_mlp_norm_attr", text(d.post_mlp_norm_attr || "none")],
+          ["down_proj_has_bias", yes(d.down_proj_has_bias)],
+        ])),
+    ];
+  }
+
+  function preregView(d) {
+    if (isObj(d.checks)) {
+      const checksObj = obj(d.checks);
+      const entries = Object.entries(checksObj);
+      const nPass = entries.filter(([, ok]) => ok === true).length;
+      const devs = arr(d.deviations);
+      return [
+        section(null,
+          h("h2", { text: "Pre-registration compliance receipt" }),
+          h("p", { class: "subtitle", text: `verb ${text(d.verb)} · model ${text(d.model)}` }),
+          h("div", { class: "badges" },
+            check(d.passed === true, "COMPLIANT", "DEVIATION DETECTED"),
+            d.spec_sha256 ? badge(`spec ${text(d.spec_sha256).slice(0, 12)}`, "quiet") : null,
+            d.receipt_sha256 ? badge(`receipt ${text(d.receipt_sha256).slice(0, 12)}`, "quiet") : null),
+          tiles(
+            tile("Checks passed", `${fmt(nPass)} / ${fmt(entries.length)}`),
+            tile("Deviations", fmt(devs.length)),
+            tile("Verb (inferred)", `${text(d.verb)} (${text(d.inferred_verb)})`),
+            tile("Model", text(d.model))),
+          devs.length ? h("ul", { class: "warnings" }, devs.map((msg) => h("li", { text: "Deviation: " + text(msg) })))
+            : null,
+          table(["check", "status"], entries.map(([k, ok]) => [k, check(ok === true, "pass", "fail")]))),
+        section("Provenance digests (SHA-256)", table(["artifact", "sha256"], [
+          ["spec_sha256", text(d.spec_sha256)],
+          ["receipt_sha256", text(d.receipt_sha256)],
+          ["prereg_file_sha256", text(d.prereg_file_sha256)],
+          ["result_file_sha256", text(d.result_file_sha256)],
+          ["result_canonical_sha256", text(d.result_canonical_sha256)],
+        ].filter(([, v]) => v !== "n/a"))),
+      ];
+    }
+    const prompts = arr(d.prompts);
+    const thresh = Object.entries(obj(d.thresholds));
+    return [
+      section(null,
+        h("h2", { text: `Frozen pre-registration: ${text(d.verb)}` }),
+        h("p", { class: "subtitle", text: `${text(d.model)} · created ${text(d.created_utc)}` }),
+        h("div", { class: "badges" },
+          badge(`spec sha256 ${text(d.spec_sha256).slice(0, 16)}`, "good"),
+          d.model_revision ? badge(`revision ${text(d.model_revision)}`, "quiet") : null),
+        tiles(
+          tile("Verb", text(d.verb)),
+          tile("Control budget", fmt(d.n_controls)),
+          tile("Seed", fmt(d.seed)),
+          tile("Frozen prompts", fmt(prompts.length))),
+        d.recipe_canonical ? recipeSnippet({ canonical: d.recipe_canonical }) : null,
+        d.notes ? h("p", { class: "caveat", text: text(d.notes) }) : null,
+        thresh.length ? table(["frozen threshold", "value"], thresh.map(([k, v]) => [k, text(v)])) : null,
+        prompts.length ? table(["#", "frozen prompt"], prompts.map((p, i) => [i + 1, p]), [0]) : null),
+    ];
+  }
+
   // ------------------------------------------------------------------ dispatch
   function tree(value, depth = 0, budget = { n: 4000 }) {
     if (budget.n-- <= 0) return h("span", { text: "…" });
@@ -1386,12 +1535,15 @@
     phase_landscape: landscapeView, ablate: ablateView, steer: steerView, verify: verifyView,
     oscilloscope: oscilloscopeView, interactions_coupled: coupledView, interactions_synergy: synergyView,
     decompose: decomposeView, decompose_roles: rolesView, benchmark: benchmarkView, scan: scanView,
-    erasure: erasureView, trajectory: trajectoryView,
+    erasure: erasureView, trajectory: trajectoryView, compare: compareView, info: infoView, prereg: preregView,
   };
 
   function detectKind(d) {
     if (!isObj(d)) return "unknown";
     const has = (...keys) => keys.every((k) => d[k] !== undefined && d[k] !== null);
+    if (d.kind === "compare" || has("metric_diffs", "verdict_changes", "exact_match")) return "compare";
+    if (d.kind === "info" || (has("layers_path", "down_attr") && has("n_layers", "d_mlp"))) return "info";
+    if (has("spec_sha256", "checks") || has("spec_sha256", "verb", "created_utc")) return "prereg";
     if (d.kind === "scan" || has("scan_mode", "layers")) return "scan";
     if (d.kind === "erasure" || has("projection_drop_fraction", "control_target_kls")) return "erasure";
     if (d.kind === "trajectory" || has("trajectory_mode")) return "trajectory";
