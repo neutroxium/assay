@@ -792,3 +792,26 @@ def test_neuron_transplants_holm_bonferroni_adjusted_p_values():
         assert nt.p_random_subset <= nt.p_random_subset_holm <= 1.0
         assert nt.p_permuted_index <= nt.p_permuted_index_holm <= 1.0
     assert json.loads(json.dumps(r.to_dict(), allow_nan=False)) == r.to_dict()
+
+
+def test_sufficiency_js_divergence_and_collateral_ratio():
+    b, t = _pair()
+    sc = T.TransplantScorer(b, t, PROMPTS, TEXTS)
+    assert 0.0 < sc.js_base_to_target <= math.log(2.0)
+    # Full transplant -> js_to_target == 0, js_recovery == 1, collateral_ratio == 1
+    pt = dict(T._unique_params(t))
+    with T.patch_weights(b, pt):
+        s_full = sc.sufficiency(b, collateral=True)
+    assert s_full.js_to_target == pytest.approx(0.0, abs=EXACT)
+    assert s_full.js_recovery == pytest.approx(1.0, abs=EXACT)
+    assert s_full.collateral_ratio == pytest.approx(1.0, abs=EXACT)
+    # Zero-diff component -> js_recovery == 0, collateral_ratio == 0
+    r = T.audit_transplant(b, t, **{**FAST, "run_neuron_transplant": False, "run_depth_quartiles": False})
+    z = r.components["norms"].sufficiency
+    assert z.js_to_target == pytest.approx(sc.js_base_to_target, abs=EXACT)
+    assert z.js_recovery == pytest.approx(0.0, abs=EXACT)
+    assert z.collateral_ratio == pytest.approx(0.0, abs=EXACT)
+    # Active component has bounded JS and exact collateral ratio
+    m = r.components["mlp_all"].sufficiency
+    assert 0.0 <= m.js_to_target <= math.log(2.0)
+    assert m.collateral_ratio == pytest.approx(m.collateral_kl_base / sc.collateral_reference_kl, rel=1e-12)

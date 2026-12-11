@@ -43,7 +43,14 @@ import numpy as np
 import torch
 
 from assay.core._passages import calibration_passages
-from assay.core.engine import UNEMBED_ROW_CHUNK, _check_chunk_rows, forward_selected_hidden, kl_rows, unembed_rows
+from assay.core.engine import (
+    UNEMBED_ROW_CHUNK,
+    _check_chunk_rows,
+    forward_selected_hidden,
+    jensen_shannon_rows,
+    kl_rows,
+    unembed_rows,
+)
 from assay.core.hooks import suspended
 from assay.core.stats import effective_rank, empirical_p_upper, holm_bonferroni, json_safe, spearman_rho
 from assay.core.stats import rankdata as _rankdata
@@ -680,6 +687,9 @@ class Sufficiency:
     prompt_kl_to_target: list[float] | None = None
     prompt_kl_recovery: list[float | None] | None = None
     kl_recovery_ci95: tuple[float, float] | None = None
+    js_to_target: float | None = None  # mean JS(P_T, P_patch) in [0, ln 2]
+    js_recovery: float | None = None  # 1 - JS(P_T, P_patch) / JS(P_T, P_B)
+    collateral_ratio: float | None = None  # collateral_kl_base / collateral_reference_kl
 
 
 @dataclass
@@ -750,6 +760,7 @@ class TransplantScorer:
         self.nll_target = float(nll.mean())
         base = self._compare(self._hidden(h_base, self.inp_t, self.sel_t), self._ref_b)
         self.kl_base_to_target = base["kl"]
+        self.js_base_to_target = base["js"]
         self.prompt_kl_base_to_target: list[float] = list(base["prompt_kl"])
         self.top1_match_base = base["top1"]
         self.nll_base = base["nll"]
@@ -767,18 +778,20 @@ class TransplantScorer:
     def _compare(self, hs: torch.Tensor, lp_fn) -> dict[str, Any]:
         n = self.n_target_positions
         kl = torch.empty(n, dtype=torch.float64)
+        js = torch.empty(n, dtype=torch.float64)
         hit = torch.empty(n, dtype=torch.bool)
         nll = torch.empty(n, dtype=torch.float64)
         for r0, r1 in self._chunks(n):
             lp_t = self._ref_t(self.hs_target[r0:r1])
             lp = lp_fn(hs[r0:r1])
             kl[r0:r1] = kl_rows(lp_t, lp).double()
+            js[r0:r1] = jensen_shannon_rows(lp_t, lp).double()
             hit[r0:r1] = lp.argmax(-1) == self.top1_target[r0:r1]
             nll[r0:r1] = -lp.gather(-1, self.top1_target[r0:r1, None])[:, 0].double()
             del lp_t, lp
         prompt_kl = [float(kl[s:e].mean()) for s, e in self.prompt_slices]
-        return {"kl": float(kl.mean()), "top1": float(hit.double().mean()), "nll": float(nll.mean()),
-                "prompt_kl": prompt_kl}
+        return {"kl": float(kl.mean()), "js": float(js.mean()), "top1": float(hit.double().mean()),
+                "nll": float(nll.mean()), "prompt_kl": prompt_kl}
 
     def _prompt_ratio_ci95(self, prompt_kl: Sequence[float] | None, *, invert: bool) -> tuple[float, float] | None:
         """Deterministic prompt-cluster percentile bootstrap 95% CI for ``1 - KL/KL_base`` (or ``KL/KL_base``)."""
@@ -843,15 +856,30 @@ class TransplantScorer:
 
     def make_sufficiency(self, r: Mapping[str, Any]) -> Sufficiency:
         pkl = list(r["prompt_kl"]) if r.get("prompt_kl") is not None else None
+        js_val = r.get("js")
+        js_rec = (None if (js_val is None or self.js_base_to_target <= DEN_FLOOR)
+                  else float(1.0 - float(js_val) / self.js_base_to_target))
+        coll = r["collateral"]
+        if coll is None:
+            coll_ratio = None
+        elif self.collateral_reference_kl > DEN_FLOOR:
+            coll_ratio = float(coll / self.collateral_reference_kl)
+        elif coll <= DEN_FLOOR:
+            coll_ratio = 0.0
+        else:
+            coll_ratio = None
         return Sufficiency(
             kl_recovery=1.0 - r["kl"] / self.den,
             kl_to_target=r["kl"],
             top1_match_target=r["top1"],
             target_nll_recovery=self._nll_share(r["nll"]),
-            collateral_kl_base=r["collateral"],
+            collateral_kl_base=coll,
             prompt_kl_to_target=pkl,
             prompt_kl_recovery=self._prompt_recoveries(pkl),
             kl_recovery_ci95=self._prompt_ratio_ci95(pkl, invert=True),
+            js_to_target=None if js_val is None else float(js_val),
+            js_recovery=js_rec,
+            collateral_ratio=coll_ratio,
         )
 
     def necessity(self, h_patched) -> Necessity:
@@ -873,17 +901,18 @@ class TransplantScorer:
     @property
     def base_raw(self) -> dict[str, Any]:
         """The unpatched Base's scores (a zero-diff transplant reproduces them exactly)."""
-        return {"kl": self.kl_base_to_target, "top1": self.top1_match_base, "nll": self.nll_base, "collateral": 0.0,
-                "prompt_kl": list(self.prompt_kl_base_to_target)}
+        return {"kl": self.kl_base_to_target, "js": self.js_base_to_target, "top1": self.top1_match_base,
+                "nll": self.nll_base, "collateral": 0.0, "prompt_kl": list(self.prompt_kl_base_to_target)}
 
     @property
     def target_raw(self) -> dict[str, Any]:
         """The unpatched Target's scores (a zero-diff knockout reproduces them exactly)."""
-        return {"kl": 0.0, "top1": 1.0, "nll": self.nll_target, "collateral": self.collateral_reference_kl,
+        return {"kl": 0.0, "js": 0.0, "top1": 1.0, "nll": self.nll_target, "collateral": self.collateral_reference_kl,
                 "prompt_kl": [0.0] * self.n_target_prompts}
 
     def reference(self) -> dict[str, Any]:
         return {"kl_base_to_target": self.kl_base_to_target,
+                "js_base_to_target": self.js_base_to_target,
                 "prompt_kl_base_to_target": list(self.prompt_kl_base_to_target),
                 "top1_match_base": self.top1_match_base,
                 "target_nll_base": self.nll_base, "target_nll_target": self.nll_target,
