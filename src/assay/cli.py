@@ -961,9 +961,11 @@ def _cmd_erase(args: argparse.Namespace) -> int:
 
     if not (0.0 < args.train_frac < 1.0):
         raise CLIError(f"--train-frac must lie strictly in (0, 1), got {args.train_frac!r}")
+    inline = getattr(args, "inline_contrast", None)  # (pos, neg): workbench sends prompts, never file paths
     has_preset = bool(args.preset)
     has_files = bool(args.pos_file or args.neg_file)
-    if has_preset == has_files:
+    has_inline = inline is not None
+    if sum((has_preset, has_files, has_inline)) != 1:
         raise CLIError("give either --preset or --pos-file/--neg-file")
     if has_files and not (args.pos_file and args.neg_file):
         raise CLIError("--pos-file and --neg-file go together")
@@ -979,8 +981,8 @@ def _cmd_erase(args: argparse.Namespace) -> int:
             preset=args.preset,
         )
     else:
-        pos = _read_lines(args.pos_file, "--pos-file")
-        neg = _read_lines(args.neg_file, "--neg-file")
+        pos, neg = inline if has_inline else (_read_lines(args.pos_file, "--pos-file"),
+                                              _read_lines(args.neg_file, "--neg-file"))
         cd = ER.extract_concept_direction(
             h,
             pos,

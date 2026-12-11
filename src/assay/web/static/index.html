@@ -122,6 +122,7 @@
       <button type="button" role="tab" data-sub="phase_landscape">Phase landscape</button>
       <button type="button" role="tab" data-sub="ablate">Ablate</button>
       <button type="button" role="tab" data-sub="scan">Scan</button>
+      <button type="button" role="tab" data-sub="erase">Erase</button>
     </div>
 
     <form class="panel" data-verb="audit" data-panel="audit" autocomplete="off">
@@ -248,6 +249,42 @@
       </details>
       <div class="model-row"></div>
       <div class="actions"><button type="submit">Run neuron scan</button></div>
+    </form>
+
+    <form class="panel" data-verb="erase" data-panel="erase" autocomplete="off" hidden>
+      <div class="fields">
+        <label>Layer <input data-param="layer" required inputmode="numeric" placeholder="1"></label>
+        <label>Preset
+          <select data-param="preset">
+            <option value="">custom (inline prompts)</option>
+            <option selected>factual_vs_math</option>
+            <option>injection</option>
+            <option>formal_vs_casual</option>
+          </select>
+        </label>
+        <label>Position
+          <select data-param="position"><option value="">last</option><option>mean</option></select>
+        </label>
+        <label>Train fraction <input data-param="train_frac" inputmode="decimal" placeholder="0.5"></label>
+        <label>Strength <input data-param="strength" inputmode="decimal" placeholder="1.0"></label>
+        <label>Orthogonal controls <input data-param="n_controls" inputmode="numeric" placeholder="19"></label>
+        <label>Seed <input data-param="seed" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" data-param="compile_check" data-kind="flag"> Compile down_proj parity check</label>
+      </div>
+      <details><summary>Custom inline prompts (when Preset is custom)</summary>
+        <div class="fields fields-wide">
+          <label>Positive prompts, one per line (at least 2)
+            <textarea data-param="pos_texts" data-kind="lines" rows="3"></textarea>
+          </label>
+          <label>Negative prompts, one per line (at least 2)
+            <textarea data-param="neg_texts" data-kind="lines" rows="3"></textarea>
+          </label>
+        </div>
+      </details>
+      <div class="model-row"></div>
+      <div class="actions"><button type="submit">Run concept erasure</button></div>
     </form>
     <div class="results" data-results="audit" aria-live="polite"></div>
   </section>

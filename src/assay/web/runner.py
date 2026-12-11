@@ -89,10 +89,13 @@ VERBS: dict[str, tuple[tuple[str, ...], tuple[str, ...], dict[str, str], tuple[s
         **_COMMON, **_SEED, "mode": "mode", "layers": "layer", "preset": "preset", "texts": "text", "k": "k",
         "n_perm": "n_perm", "train_frac": "train_frac", "position": "position", "emit_recipe": "emit_recipe",
         "recipe_k": "recipe_k", "recipe_dose": "recipe_dose"}, ()),
+    "erase": (("erase",), ("--layer", "0"), {
+        **_COMMON, **_SEED, "layer": "layer", "preset": "preset", "position": "position", "train_frac": "train_frac",
+        "strength": "strength", "n_controls": "n_controls", "compile_check": "compile_check"}, ("layer",)),
 }
 _DECOMPOSE_TEXT_FIELDS = ("pos_texts", "neg_texts", "roles")  # inline replacements for --pos-file / --roles-json
 _CONTRAST_TEXT_FIELDS = ("pos_texts", "neg_texts")  # inline replacements for --pos-file / --neg-file
-_CONTRAST_VERBS = frozenset({"scan"})
+_CONTRAST_VERBS = frozenset({"scan", "erase"})
 _NUMBER_LIST_FIELDS = ("k_fracs", "scales", "doses_a", "doses_b")
 
 
@@ -284,6 +287,9 @@ def _validate(ns: argparse.Namespace, verb: str) -> None:
     elif verb == "scan" and ns.mode == "contrastive":
         if not (0.0 < ns.train_frac < 1.0):
             raise cli.CLIError(f"train_frac must lie strictly in (0, 1), got {ns.train_frac!r}")
+    elif verb == "erase":
+        if not (0.0 < ns.train_frac < 1.0):
+            raise cli.CLIError(f"train_frac must lie strictly in (0, 1), got {ns.train_frac!r}")
     if verb.startswith("phase"):
         if ns.fluency_wall <= 1.0:
             raise cli.CLIError("fluency_wall must be > 1")
@@ -373,6 +379,8 @@ def build_namespace(verb: str, params: Mapping[str, Any], *, trust_remote_code: 
         _inline_roles(params, ns)
     elif verb == "scan":
         _inline_contrast(params, ns, required=(ns.mode == "contrastive"))
+    elif verb == "erase":
+        _inline_contrast(params, ns, required=True)
     _validate(ns, verb)
     return ns
 

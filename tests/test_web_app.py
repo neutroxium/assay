@@ -418,6 +418,8 @@ JOBS = {
                    "gen_tokens": 2}, {"conditions", "top_neurons"}),
     "scan": ({"tiny": True, "mode": "weight", "layers": [0, 1], "k": 5, "emit_recipe": True},
              {"kind", "scan_mode", "entropy_null_candidates", "emitted_recipe"}),
+    "erase": ({"tiny": True, "layer": 1, "preset": "factual_vs_math", "n_controls": 2, "compile_check": True},
+              {"kind", "projection_drop_fraction", "target_kl", "compile_check"}),
 }
 
 
@@ -501,6 +503,26 @@ def test_scan_modes_inline_contrast_and_security(shared):
     out_job = finished(shared, "scan", {"tiny": True, "mode": "outliers", "layers": [0], "k": 3,
                                         "texts": ["The river rose over its banks today."]})
     assert out_job["status"] == "done" and out_job["result"]["scan_mode"] == "outliers"
+
+
+def test_erase_inline_contrast_compile_check_and_security(shared):
+    for bad in ("pos_file", "neg_file"):
+        status, payload = run(shared, "erase", {"tiny": True, "layer": 1, bad: "C:/secret.txt"})
+        assert status == 400 and "unknown parameter" in payload["error"]
+    assert run(shared, "erase", {"tiny": True, "layer": 1})[0] == 400
+    assert run(shared, "erase", {"tiny": True, "layer": 1, "preset": "injection",
+                                 "pos_texts": ["a", "b"], "neg_texts": ["c", "d"]})[0] == 400
+    assert run(shared, "erase", {"tiny": True, "layer": 1, "preset": "injection", "train_frac": 1.2})[0] == 400
+
+    job = finished(shared, "erase", {
+        "tiny": True, "layer": 1, "n_controls": 2, "compile_check": True,
+        "pos_texts": ["alpha one", "alpha two", "alpha three", "alpha four"],
+        "neg_texts": ["beta one", "beta two", "beta three", "beta four"],
+    })
+    assert job["status"] == "done" and job["exit_code"] == 0, job["error"]
+    res = job["result"]
+    assert res["kind"] == "erasure" and res["preset"] == "custom"
+    assert res["compile_check"]["equal"] is True and res["compile_check"]["restored"] is True
 
 
 def test_the_model_is_loaded_once_and_reused(shared):
@@ -654,7 +676,9 @@ def test_every_form_field_is_one_the_api_accepts():
     shared_fields = {"tiny", "model", "dtype"}  # the model row cloned into each form
     for verb, block in re.findall(r'<form [^>]*data-verb="(\w+)".*?>(.*?)</form>', page, re.S):
         names = set(re.findall(r'data-param="(\w+)"', block))
-        accepted = set(runner_mod.VERBS[verb][2]) | ({"pos_texts", "neg_texts"} if verb in ("decompose", "scan") else set())
+        accepted = set(runner_mod.VERBS[verb][2]) | (
+            {"pos_texts", "neg_texts"} if verb in ("decompose", "scan", "erase") else set()
+        )
         assert names <= accepted, (verb, names - accepted)
         assert set(runner_mod.VERBS[verb][3]) <= names, verb
         if 'class="model-row"' in block:
