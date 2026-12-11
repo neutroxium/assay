@@ -33,6 +33,7 @@ __all__ = [
     "canonical_recipe_info",
     "infer_result_kind",
     "verify_result_against_prereg",
+    "provenance_receipt",
     "save_prereg",
     "load_prereg",
 ]
@@ -791,4 +792,79 @@ def verify_result_against_prereg(
         inferred_verb=inferred,
         prereg_verb=spec.verb,
     )
+
+
+def _file_sha256(path: Path) -> tuple[str, int]:
+    if not path.is_file():
+        raise FileNotFoundError(f"file not found: {path}")
+    h = hashlib.sha256()
+    n = 0
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65_536)
+            if not chunk:
+                break
+            h.update(chunk)
+            n += len(chunk)
+    return h.hexdigest(), n
+
+
+def provenance_receipt(prereg_path: str | Path, result_path: str | Path) -> dict[str, Any]:
+    """Deterministic SHA-256 provenance receipt binding a frozen pre-registration file and a result JSON file.
+
+    Returns exact raw-file SHA-256 hashes, canonical JSON digests, verification checks/deviations, and a combined
+    ``receipt_sha256`` suitable for paper or report appendices.
+    """
+    p_pre = Path(prereg_path)
+    p_res = Path(result_path)
+    pre_sha, pre_bytes = _file_sha256(p_pre)
+    res_sha, res_bytes = _file_sha256(p_res)
+    spec = load_prereg(p_pre)
+    res_data = _load_json_dict(p_res, "result")
+    res_canon_json = json.dumps(
+        json_safe(res_data),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    res_canon_sha = hashlib.sha256(res_canon_json.encode("utf-8")).hexdigest()
+    ver = verify_result_against_prereg(res_data, spec)
+    binding = {
+        "schema_version": PREREG_SCHEMA_VERSION,
+        "spec_sha256": spec.spec_sha256(),
+        "prereg_file_sha256": pre_sha,
+        "result_file_sha256": res_sha,
+        "result_canonical_sha256": res_canon_sha,
+        "passed": ver.passed,
+        "verb": spec.verb,
+        "model": spec.model,
+    }
+    receipt_sha = hashlib.sha256(
+        json.dumps(binding, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode("utf-8")
+    ).hexdigest()
+    return json_safe(
+        {
+            "schema_version": PREREG_SCHEMA_VERSION,
+            "receipt_sha256": receipt_sha,
+            "passed": ver.passed,
+            "verb": spec.verb,
+            "inferred_verb": ver.inferred_verb,
+            "model": spec.model,
+            "model_revision": spec.model_revision,
+            "recipe_canonical": spec.recipe_canonical,
+            "recipe_sha256": spec.recipe_sha256,
+            "spec_sha256": spec.spec_sha256(),
+            "prereg_file": p_pre.name,
+            "prereg_file_sha256": pre_sha,
+            "prereg_bytes": pre_bytes,
+            "result_file": p_res.name,
+            "result_file_sha256": res_sha,
+            "result_canonical_sha256": res_canon_sha,
+            "result_bytes": res_bytes,
+            "checks": ver.checks,
+            "deviations": ver.deviations,
+        }
+    )
+
 

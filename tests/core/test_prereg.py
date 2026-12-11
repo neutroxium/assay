@@ -16,6 +16,7 @@ from assay.core.prereg import (
     canonical_recipe_info,
     infer_result_kind,
     load_prereg,
+    provenance_receipt,
     save_prereg,
     verify_result_against_prereg,
 )
@@ -198,4 +199,49 @@ def test_verify_result_against_prereg_passes_and_catches_every_deviation(tmp_pat
         vt = verify_result_against_prereg(tampered, spec)
         assert vt.passed is False, label
         assert any(expected_msg in msg for msg in vt.deviations), (label, vt.deviations)
+
+
+def test_provenance_receipt_is_deterministic_and_binds_exact_files(tmp_path: Path):
+    import hashlib
+
+    h = tiny_model("qwen3", n_layers=2, d_model=32, d_mlp=64, dtype="float32")
+    res = audit_recipe(
+        h,
+        "L0 N2 +1.0",
+        prompts=("Who are you?",),
+        n_controls=3,
+        n_mixtures=3,
+        run_position_split=False,
+        seed=1,
+    ).to_dict()
+    spec = PreregSpec(
+        verb="audit",
+        model=h.name,
+        recipe="L0 N2 +1.0",
+        prompts=("Who are you?",),
+        n_controls=3,
+        seed=1,
+        created_utc="2026-11-26T12:00:00Z",
+    )
+    p_pre = save_prereg(spec, tmp_path / "frozen.json")
+    p_res = tmp_path / "run.json"
+    p_res.write_text(json.dumps(res, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+    r1 = provenance_receipt(p_pre, p_res)
+    r2 = provenance_receipt(p_pre, p_res)
+    assert r1 == r2
+    assert r1["passed"] is True
+    assert len(r1["receipt_sha256"]) == 64
+    assert r1["prereg_file_sha256"] == hashlib.sha256(p_pre.read_bytes()).hexdigest()
+    assert r1["result_file_sha256"] == hashlib.sha256(p_res.read_bytes()).hexdigest()
+    assert r1["spec_sha256"] == spec.spec_sha256()
+    json.dumps(r1, allow_nan=False)
+
+    # Modifying even a single byte of the result changes result_file_sha256 and receipt_sha256
+    p_res.write_text(json.dumps(res, indent=4, allow_nan=False) + "\n", encoding="utf-8")
+    r3 = provenance_receipt(p_pre, p_res)
+    assert r3["result_canonical_sha256"] == r1["result_canonical_sha256"]
+    assert r3["result_file_sha256"] != r1["result_file_sha256"]
+    assert r3["receipt_sha256"] != r1["receipt_sha256"]
+
 
