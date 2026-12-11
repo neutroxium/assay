@@ -28,3 +28,17 @@ def test_example_01_prereg_and_audit(tmp_path, capsys):
     receipt = json.loads((tmp_path / "provenance_receipt.json").read_text(encoding="utf-8"))
     assert receipt["passed"] is True and len(receipt["receipt_sha256"]) == 64
     assert (tmp_path / "prereg.json").is_file() and (tmp_path / "audit_result.json").is_file()
+
+
+def test_example_02_transplant_procrustes_chain(tmp_path, capsys):
+    mod = _load_example("02_transplant_procrustes_chain.py")
+    code = mod.main(["--out-dir", str(tmp_path), "--n-controls", "2", "--seed", "0"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "All stages restored: YES" in out and "Cumulative synergy:" in out and "Procrustes layers:" in out
+    data = json.loads((tmp_path / "transplant_chain.json").read_text(encoding="utf-8"))
+    assert data["restored"] is True and len(data["transitions"]) == 2
+    assert len(data["cumulative"]["layer_profile"]) == 4
+    assert len(data["cumulative"]["procrustes"]["layers"]) == 4
+    md = (tmp_path / "cumulative_report.md").read_text(encoding="utf-8")
+    assert "# Base -> Stage 2 Cumulative Transplant Report" in md and "## Components" in md
