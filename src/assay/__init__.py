@@ -88,7 +88,9 @@ _EXPORTS: dict[str, str] = {
     "Procedure": "assay.analysis.verify",
     "run_procedure": "assay.analysis.verify",
     "compile_edit": "assay.analysis.verify",
+    "compile_recipe": "assay.analysis.verify",
     "equality_check": "assay.analysis.verify",
+    "recipe_equality_check": "assay.analysis.verify",
     "weights_fingerprint": "assay.analysis.verify",
     # base -> target transplants
     "audit_transplant": "assay.analysis.transplant",
@@ -117,6 +119,11 @@ _EXPORTS: dict[str, str] = {
     "trace_logit_trajectory": "assay.analysis.trajectory",
     "compare_steered_trajectory": "assay.analysis.trajectory",
     "token_logit_lens_grid": "assay.analysis.trajectory",
+    # reporting and run comparison
+    "render_markdown_report": "assay.analysis.report",
+    "render_html_report": "assay.analysis.report",
+    "compare_runs": "assay.analysis.compare",
+    "RunComparison": "assay.analysis.compare",
 }
 
 __all__ = [
@@ -131,7 +138,8 @@ __all__ = [
     "RecipeSpec", "RecipeTerm",
     "audit_recipe", "heldout_passages", "ablation_test", "steer", "sweep_dose_phase", "sweep_pair_landscape",
     "find_coupled_pairs", "measure_pair_synergy", "decompose_persona_vector", "split_shared_vs_specific",
-    "inspect_neuron_oscilloscope", "Procedure", "run_procedure", "compile_edit", "equality_check",
+    "inspect_neuron_oscilloscope", "Procedure", "run_procedure", "compile_edit", "compile_recipe",
+    "equality_check", "recipe_equality_check",
     "weights_fingerprint", "tiny_transplant_pair", "audit_transplant", "audit_transplant_chain",
     "summarize_weight_diff", "patch_weights", "full_weights_sha256", "TransplantAuditResult",
     "TransplantChainResult", "WeightDiffSummary", "fit_orthogonal_procrustes",
@@ -139,6 +147,7 @@ __all__ = [
     "scan_weight_neurons", "scan_contrastive_neurons", "scan_activation_outliers",
     "extract_concept_direction", "causal_erasure_test", "compile_erasure", "erasure_equality_check",
     "trace_logit_trajectory", "compare_steered_trajectory", "token_logit_lens_grid",
+    "render_markdown_report", "render_html_report", "compare_runs", "RunComparison",
 ]
 
 assert set(__all__) == {"__version__", *_EXPORTS}
@@ -146,6 +155,7 @@ assert set(__all__) == {"__version__", *_EXPORTS}
 if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
     from assay.analysis.audit import RecipeSpec, RecipeTerm, audit_recipe, heldout_passages, parse_recipe
     from assay.analysis.causal import ablation_test, steer
+    from assay.analysis.compare import RunComparison, compare_runs
     from assay.analysis.erasure import (
         causal_erasure_test,
         compile_erasure,
@@ -166,6 +176,7 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
         fit_orthogonal_procrustes,
         layerwise_procrustes_profile,
     )
+    from assay.analysis.report import render_html_report, render_markdown_report
     from assay.analysis.scan import (
         scan_activation_outliers,
         scan_contrastive_neurons,
@@ -186,7 +197,15 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
         patch_weights,
         summarize_weight_diff,
     )
-    from assay.analysis.verify import Procedure, compile_edit, equality_check, run_procedure, weights_fingerprint
+    from assay.analysis.verify import (
+        Procedure,
+        compile_edit,
+        compile_recipe,
+        equality_check,
+        recipe_equality_check,
+        run_procedure,
+        weights_fingerprint,
+    )
     from assay.core.controls import make_control
     from assay.core.corpus import Corpus
     from assay.core.engine import (

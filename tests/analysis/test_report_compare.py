@@ -153,3 +153,35 @@ def test_compare_runs_reproducibility_diffs_sign_flips_and_rendering(tmp_path: P
         compare_runs(a1, tr)
 
 
+def test_wave2_public_exports_complete_and_importable():
+    import assay
+
+    wave2_names = (
+        "PreregSpec",
+        "PreregVerification",
+        "verify_result_against_prereg",
+        "provenance_receipt",
+        "scan_weight_neurons",
+        "scan_contrastive_neurons",
+        "scan_activation_outliers",
+        "extract_concept_direction",
+        "causal_erasure_test",
+        "compile_erasure",
+        "erasure_equality_check",
+        "trace_logit_trajectory",
+        "compare_steered_trajectory",
+        "token_logit_lens_grid",
+        "compile_recipe",
+        "recipe_equality_check",
+        "render_markdown_report",
+        "render_html_report",
+        "compare_runs",
+        "RunComparison",
+    )
+    for name in wave2_names:
+        assert name in assay.__all__, name
+        assert getattr(assay, name) is not None, name
+    assert assay.__version__ == "0.4.0"
+
+
+
