@@ -25,7 +25,7 @@ from assay.analysis.interactions import (
 from assay.core.hooks import Intervention, NeuronRef, intervene
 from assay.core.testing import TINY_FAMILIES, tiny_model
 
-ZERO_CENTERED = ("qwen3_5", "gemma2", "gemma3")  # RMSNorm computes x_hat * (1 + w)
+ZERO_CENTERED = ("qwen3_5", "gemma", "gemma2", "gemma3")  # RMSNorm computes x_hat * (1 + w)
 TEXTS = ["The quick brown fox jumps over the lazy dog.", "A small boat drifted along the river at dawn.",
          "Numbers like 12 and 34 appear in the ledger."]
 
