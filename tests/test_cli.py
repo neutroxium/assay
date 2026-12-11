@@ -432,11 +432,16 @@ def test_doctor_and_cache_status_clear_cli(capsys, tmp_path, monkeypatch):
     st0 = _json(capsys, ["cache", "status", "--json"])
     assert st0["n_files"] == 0 and st0["total_bytes"] == 0
 
-    # Populate cache subdirectories
+    # Populate cache subdirectories alongside unrelated user data (simulating misconfigured ASSAY_CACHE_DIR)
     (cache_root / "resid_norms").mkdir(parents=True)
     (cache_root / "resid_norms" / "a.json").write_text('{"norms": [1.0]}', encoding="utf-8")
     (cache_root / "corpus").mkdir(parents=True)
     (cache_root / "corpus" / "sample.txt").write_text("hello world", encoding="utf-8")
+    unrelated_file = cache_root / "user_notes.txt"
+    unrelated_file.write_text("important user file", encoding="utf-8")
+    unrelated_dir = cache_root / "other_project"
+    unrelated_dir.mkdir()
+    (unrelated_dir / "keep.dat").write_text("keep me", encoding="utf-8")
 
     st1 = _json(capsys, ["cache", "status", "--json"])
     assert st1["exists"] is True and st1["n_files"] == 2 and st1["total_bytes"] > 0
@@ -446,10 +451,13 @@ def test_doctor_and_cache_status_clear_cli(capsys, tmp_path, monkeypatch):
     _fails(capsys, ["cache", "clear"], "--yes", code=2)
     assert (cache_root / "resid_norms" / "a.json").is_file()
 
-    # Clear with --yes removes only inside cache_root, leaving outside files untouched
+    # Clear with --yes removes ONLY Assay's known cache subdirs, preserving unrelated files inside and outside
     cl = _json(capsys, ["cache", "clear", "--yes", "--json"])
     assert cl["cleared"] is True and cl["removed_files"] == 2 and cl["removed_dirs"] == 2
+    assert set(cl["cleared_subdirs"]) == {"resid_norms", "corpus"}
     assert outside.read_text(encoding="utf-8") == "do not touch"
+    assert unrelated_file.read_text(encoding="utf-8") == "important user file"
+    assert (unrelated_dir / "keep.dat").read_text(encoding="utf-8") == "keep me"
     st2 = _json(capsys, ["cache", "status", "--json"])
     assert st2["n_files"] == 0 and st2["total_bytes"] == 0
 

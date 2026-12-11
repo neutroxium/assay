@@ -161,6 +161,8 @@ def test_bootstrap_ci_determinism_coverage_and_edge_cases():
         bootstrap_ci(x, alpha=1.0)
     with pytest.raises(ValueError):
         bootstrap_ci(x, n_resamples=0)
+    with pytest.raises(FloatingPointError, match="overflowed"):
+        bootstrap_ci([1e308, 1.7e308, 1.5e308], n_resamples=20, seed=0)
 
 
 def test_bootstrap_diff_ci_paired_and_unpaired():
@@ -183,6 +185,10 @@ def test_bootstrap_diff_ci_paired_and_unpaired():
         bootstrap_diff_ci([1.0, 2.0], [1.0], paired=True)
     with pytest.raises(ValueError):
         bootstrap_diff_ci([], [1.0])
+    with pytest.raises(FloatingPointError, match="overflowed"):
+        bootstrap_diff_ci([1e308, 1.5e308], [-1e308, -1.5e308], paired=True, n_resamples=20)
+    with pytest.raises(FloatingPointError, match="overflowed"):
+        bootstrap_diff_ci([1e308, 1.7e308], [-1e308, -1.7e308], paired=False, n_resamples=20)
 
 
 def test_cohens_d_pooled_hedges_and_zero_variance():

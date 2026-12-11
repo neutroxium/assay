@@ -9,10 +9,11 @@ generalization.
 :func:`fit_orthogonal_procrustes` solves this exactly via the joint row-subspace factorization
 ``Q = I_d + V (Q_m - I_m) V^T`` where ``V in R^{d x m}`` (``m <= min(2N, d)``) is an orthonormal basis for
 ``span(rows(X), rows(Y))``. On the active rank ``r`` of ``M_m = (X V)^T (Y V) = U_1 S_1 V_1^T``, ``Q_m`` matches
-``U_1 V_1^T``; on the subspace nullspace ``(U_2, V_2)``, it takes the unique closest-to-identity polar completion
-``W* = polar(U_2^T V_2)``, while acting as the exact identity ``I_{d - m}`` on ``V_perp``. This is provably identical
-to the full ``d x d`` minimum-norm minimizer of ``||Q - I_d||_F`` over all Procrustes optima, runs in ``O(d m^2 + m^3)``
-time, and never materializes a ``d x d`` matrix during evaluation.
+``U_1 V_1^T``; on the subspace nullspace ``(U_2, V_2)``, it takes the closest-to-identity polar completion
+``W* = polar(U_2^T V_2)`` (unique whenever ``U_2^T V_2`` is nonsingular, which holds in general position), while
+acting as the exact identity ``I_{d - m}`` on ``V_perp``. This matches the full ``d x d`` minimum-norm minimizer of
+``||Q - I_d||_F`` over all Procrustes optima, runs in ``O(d m^2 + m^3)`` time, and never materializes a ``d x d``
+matrix during evaluation.
 """
 
 from __future__ import annotations
@@ -110,8 +111,9 @@ def fit_orthogonal_procrustes(
 ) -> ProcrustesFit:
     """Fit the minimum-norm orthogonal Procrustes alignment from ``X`` to ``Y`` (both ``[N, d]``).
 
-    Minimizes ``||X_w Q - Y_w||_F`` over ``Q in O(d)``, breaking nullspace ambiguity uniquely by minimizing
-    ``||Q - I_d||_F`` via the polar completion ``W* = polar(U_2^T V_2)`` and identity completion on ``V_perp``.
+    Minimizes ``||X_w Q - Y_w||_F`` over ``Q in O(d)``, breaking nullspace ambiguity by minimizing ``||Q - I_d||_F``
+    via the polar completion ``W* = polar(U_2^T V_2)`` (unique whenever ``U_2^T V_2`` is nonsingular, which holds in
+    general position) and identity completion on ``V_perp``.
     """
     ax = _as_2d_float64(X, "X")
     ay = _as_2d_float64(Y, "Y")

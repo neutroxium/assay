@@ -457,7 +457,10 @@ def causal_erasure_test(
     if target_texts is None and pos_eval and neg_eval:
         n_pe = len(pos_eval)
         auc_before = float(auroc(proj_before[:n_pe], proj_before[n_pe:]))
-        auc_after = float(auroc(proj_after[:n_pe], proj_after[n_pe:]))
+        # When full projection erasure zeroes r . u down to floating-point rounding noise, post-erasure AUROC
+        # would only rank ~1e-16 roundoff signs; report None instead of a noise-dominated AUROC.
+        if rms_after > 1e-9 * max(rms_before, 1.0):
+            auc_after = float(auroc(proj_after[:n_pe], proj_after[n_pe:]))
 
     # 2. Target & collateral KL / JS for u and for n_controls Haar-random orthogonal directions
     tgt_sel = last_token_sel(tgt_batch["attention_mask"])

@@ -115,7 +115,12 @@ def test_haar_orthogonal_directions_exact_orthogonality_and_causal_erasure_test(
     assert len(res.control_target_kls) == 5 and len(res.control_collateral_kls) == 5
     assert 1 <= res.rank_target_kl <= 6 and res.p_target_kl == pytest.approx(res.rank_target_kl / 6)
     assert 1 <= res.rank_selectivity <= 6 and res.p_selectivity == pytest.approx(res.rank_selectivity / 6)
-    assert res.heldout_auroc_before is not None and res.heldout_auroc_after is not None
+    # Full projection erasure zeroes r . u to rounding noise, so post-erasure AUROC is reported as None
+    assert res.heldout_auroc_before is not None and res.heldout_auroc_after is None
+
+    # Partial strength preserves a non-zero projection along u, so post-erasure AUROC is computed
+    r_half = causal_erasure_test(h, cd, n_controls=2, strength=0.5, seed=1)
+    assert r_half.proj_rms_after > 1e-6 and r_half.heldout_auroc_after is not None
 
     # Strength 0.0 leaves logits completely unchanged
     r0 = causal_erasure_test(h, cd, n_controls=2, strength=0.0, seed=1)

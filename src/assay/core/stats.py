@@ -177,9 +177,15 @@ def _check_bootstrap_args(
 
 def _eval_boot_block(block: np.ndarray, stat: str | Callable[[np.ndarray], float]) -> np.ndarray:
     if stat == "mean":
-        return block.mean(axis=1)
+        out = block.mean(axis=1)
+        if not bool(np.isfinite(out).all()):
+            raise FloatingPointError("bootstrap mean overflowed float64")
+        return out
     if stat == "median":
-        return np.median(block, axis=1)
+        out = np.median(block, axis=1)
+        if not bool(np.isfinite(out).all()):
+            raise FloatingPointError("bootstrap median overflowed float64")
+        return out
     assert callable(stat)
     vals = np.array([float(stat(row)) for row in block], dtype=np.float64)
     return _finite_floats(vals, "bootstrap statistic")
@@ -187,7 +193,10 @@ def _eval_boot_block(block: np.ndarray, stat: str | Callable[[np.ndarray], float
 
 def _eval_point_stat(x: np.ndarray, stat: str | Callable[[np.ndarray], float]) -> float:
     if stat in ("mean", "median"):
-        return float(x[0]) if float(np.ptp(x)) == 0.0 else float(x.mean() if stat == "mean" else np.median(x))
+        v = float(x[0]) if float(np.ptp(x)) == 0.0 else float(x.mean() if stat == "mean" else np.median(x))
+        if not math.isfinite(v):
+            raise FloatingPointError(f"bootstrap {stat} overflowed float64")
+        return v
     assert callable(stat)
     return float(_finite_floats([float(stat(x))], "bootstrap statistic")[0])
 
@@ -222,7 +231,10 @@ def bootstrap_ci(
         idx = rng.integers(0, n, size=(end - start, n))
         boots[start:end] = _eval_boot_block(x[idx], stat)
     lo, hi = np.quantile(boots, [alpha / 2.0, 1.0 - alpha / 2.0])
-    return float(lo), float(hi)
+    lo_f, hi_f = float(lo), float(hi)
+    if not (math.isfinite(lo_f) and math.isfinite(hi_f)):
+        raise FloatingPointError("bootstrap quantile overflowed float64")
+    return lo_f, hi_f
 
 
 def bootstrap_diff_ci(
@@ -248,9 +260,14 @@ def bootstrap_diff_ci(
     if paired:
         if xa.size != xb.size:
             raise ValueError(f"paired bootstrap_diff_ci needs equal lengths, got {xa.size} and {xb.size}")
-        return bootstrap_ci(xa - xb, stat=stat, n_resamples=n_resamples, alpha=alpha, seed=seed)
+        diffs = xa - xb
+        if not bool(np.isfinite(diffs).all()):
+            raise FloatingPointError("paired differences overflowed float64")
+        return bootstrap_ci(diffs, stat=stat, n_resamples=n_resamples, alpha=alpha, seed=seed)
     if (xa.size == 1 or float(np.ptp(xa)) == 0.0) and (xb.size == 1 or float(np.ptp(xb)) == 0.0):
         d = _eval_point_stat(xa, stat) - _eval_point_stat(xb, stat)
+        if not math.isfinite(d):
+            raise FloatingPointError("bootstrap difference overflowed float64")
         return d, d
     na, nb = xa.size, xb.size
     B = int(n_resamples)
@@ -261,9 +278,15 @@ def bootstrap_diff_ci(
         end = min(start + chunk, B)
         ia = rng.integers(0, na, size=(end - start, na))
         ib = rng.integers(0, nb, size=(end - start, nb))
-        boots[start:end] = _eval_boot_block(xa[ia], stat) - _eval_boot_block(xb[ib], stat)
+        diff_block = _eval_boot_block(xa[ia], stat) - _eval_boot_block(xb[ib], stat)
+        if not bool(np.isfinite(diff_block).all()):
+            raise FloatingPointError("bootstrap difference overflowed float64")
+        boots[start:end] = diff_block
     lo, hi = np.quantile(boots, [alpha / 2.0, 1.0 - alpha / 2.0])
-    return float(lo), float(hi)
+    lo_f, hi_f = float(lo), float(hi)
+    if not (math.isfinite(lo_f) and math.isfinite(hi_f)):
+        raise FloatingPointError("bootstrap difference quantile overflowed float64")
+    return lo_f, hi_f
 
 
 def cohens_d(
