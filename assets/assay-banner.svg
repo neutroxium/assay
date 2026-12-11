@@ -1,0 +1,120 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280" role="img" aria-label="Assay: Falsification-first mechanistic interpretability for open-weight LLMs">
+  <defs>
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="60%" stop-color="#111822"/>
+      <stop offset="100%" stop-color="#0f1724"/>
+    </linearGradient>
+    <linearGradient id="accent-line" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="65%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#1e293b" stop-opacity="0"/>
+    </linearGradient>
+    <pattern id="swiss-grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e293b" stroke-width="0.75" opacity="0.55"/>
+    </pattern>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="0" y="0" width="1200" height="280" rx="12" fill="url(#bg-grad)"/>
+  <rect x="0" y="0" width="1200" height="280" rx="12" fill="url(#swiss-grid)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="278.5" rx="11.5" fill="none" stroke="#263344" stroke-width="1.5"/>
+
+  <!-- Top cobalt architectural hairline -->
+  <rect x="48" y="36" width="56" height="3" rx="1.5" fill="#4f8fd0"/>
+  <text x="116" y="42" fill="#7fadde" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" letter-spacing="2.2">MECHANISTIC INTERPRETABILITY AUDIT SUITE</text>
+
+  <!-- Wordmark + version pill -->
+  <text x="48" y="122" fill="#f1f5f9" font-family="Georgia, 'Iowan Old Style', 'Palatino Linotype', serif" font-size="66" font-weight="600" letter-spacing="-1">Assay</text>
+  <rect x="242" y="84" width="66" height="24" rx="12" fill="#172538" stroke="#335c8a" stroke-width="1"/>
+  <text x="275" y="100" text-anchor="middle" fill="#93c5fd" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600">v0.5.0</text>
+
+  <!-- Tagline -->
+  <text x="48" y="164" fill="#cbd5e1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="20" font-weight="400">Falsification-first mechanistic interpretability for open-weight LLMs</text>
+
+  <!-- Divider rule -->
+  <rect x="48" y="190" width="620" height="1.5" fill="url(#accent-line)"/>
+
+  <!-- Invariants footer strip -->
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" fill="#94a3b8" letter-spacing="0.6">
+    <text x="48" y="222">MATCHED NULL CONTROLS</text>
+    <circle cx="222" cy="218" r="2" fill="#4f8fd0"/>
+    <text x="236" y="222">EXACT WEIGHT PARITY</text>
+    <circle cx="394" cy="218" r="2" fill="#4f8fd0"/>
+    <text x="408" y="222">CPU-FIRST</text>
+    <circle cx="486" cy="218" r="2" fill="#4f8fd0"/>
+    <text x="500" y="222">STRICT JSON</text>
+    <circle cx="595" cy="218" r="2" fill="#4f8fd0"/>
+    <text x="609" y="222">ZERO TELEMETRY</text>
+  </g>
+  <text x="48" y="248" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">p = (1 + #{controls &gt;= T - 1e-12}) / (n + 1)   |   hook == compiled down_proj   |   SHA-256 restored</text>
+
+  <!-- Right-side scientific null-control strip motif -->
+  <g transform="translate(744, 42)">
+    <rect x="0" y="0" width="408" height="196" rx="8" fill="#0b1017" stroke="#223042" stroke-width="1"/>
+    <text x="18" y="26" fill="#94a3b8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" letter-spacing="1.2">NULL-CALIBRATED RANKING</text>
+    <g transform="translate(262, 16)" font-family="system-ui, -apple-system, sans-serif" font-size="10" fill="#94a3b8">
+      <circle cx="0" cy="6" r="3.5" fill="#64748b"/>
+      <text x="8" y="10">null</text>
+      <polygon points="48,1 53,6 48,11 43,6" fill="#e05a47"/>
+      <text x="58" y="10">target</text>
+    </g>
+
+    <!-- Track 1: Random neurons -->
+    <g transform="translate(18, 62)">
+      <text x="0" y="4" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">random</text>
+      <line x1="68" y1="0" x2="366" y2="0" stroke="#283548" stroke-width="1.5"/>
+      <line x1="68" y1="-5" x2="68" y2="5" stroke="#3b4d63" stroke-width="1"/>
+      <line x1="366" y1="-5" x2="366" y2="5" stroke="#3b4d63" stroke-width="1"/>
+      <circle cx="94" cy="0" r="3.5" fill="#64748b" opacity="0.85"/>
+      <circle cx="108" cy="-5" r="3.5" fill="#64748b" opacity="0.85"/>
+      <circle cx="114" cy="5" r="3.5" fill="#64748b" opacity="0.85"/>
+      <circle cx="126" cy="0" r="3.5" fill="#64748b" opacity="0.85"/>
+      <circle cx="134" cy="-6" r="3.5" fill="#64748b" opacity="0.85"/>
+      <circle cx="141" cy="5" r="3.5" fill="#64748b" opacity="0.85"/>
+      <circle cx="152" cy="0" r="3.5" fill="#64748b" opacity="0.85"/>
+      <circle cx="164" cy="-4" r="3.5" fill="#64748b" opacity="0.85"/>
+      <circle cx="176" cy="4" r="3.5" fill="#64748b" opacity="0.85"/>
+      <circle cx="192" cy="0" r="3.5" fill="#64748b" opacity="0.85"/>
+      <circle cx="212" cy="0" r="3.5" fill="#64748b" opacity="0.85"/>
+      <polygon points="328,-7 335,0 328,7 321,0" fill="#e05a47" stroke="#0b1017" stroke-width="1.5"/>
+    </g>
+
+    <!-- Track 2: Haar-rotated mixtures -->
+    <g transform="translate(18, 110)">
+      <text x="0" y="4" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">rotated</text>
+      <line x1="68" y1="0" x2="366" y2="0" stroke="#283548" stroke-width="1.5"/>
+      <line x1="68" y1="-5" x2="68" y2="5" stroke="#3b4d63" stroke-width="1"/>
+      <line x1="366" y1="-5" x2="366" y2="5" stroke="#3b4d63" stroke-width="1"/>
+      <rect x="118" y="-11" width="112" height="22" rx="4" fill="#4f8fd0" opacity="0.14"/>
+      <circle cx="122" cy="0" r="3.5" fill="#4f8fd0" opacity="0.8"/>
+      <circle cx="138" cy="-5" r="3.5" fill="#4f8fd0" opacity="0.8"/>
+      <circle cx="146" cy="5" r="3.5" fill="#4f8fd0" opacity="0.8"/>
+      <circle cx="160" cy="0" r="3.5" fill="#4f8fd0" opacity="0.8"/>
+      <circle cx="170" cy="-6" r="3.5" fill="#4f8fd0" opacity="0.8"/>
+      <circle cx="182" cy="5" r="3.5" fill="#4f8fd0" opacity="0.8"/>
+      <circle cx="196" cy="0" r="3.5" fill="#4f8fd0" opacity="0.8"/>
+      <circle cx="210" cy="-4" r="3.5" fill="#4f8fd0" opacity="0.8"/>
+      <circle cx="226" cy="4" r="3.5" fill="#4f8fd0" opacity="0.8"/>
+      <polygon points="304,-7 311,0 304,7 297,0" fill="#e05a47" stroke="#0b1017" stroke-width="1.5"/>
+    </g>
+
+    <!-- Track 3: Orthogonal erasure null -->
+    <g transform="translate(18, 158)">
+      <text x="0" y="4" fill="#cbd5e1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5">ortho</text>
+      <line x1="68" y1="0" x2="366" y2="0" stroke="#283548" stroke-width="1.5"/>
+      <line x1="68" y1="-5" x2="68" y2="5" stroke="#3b4d63" stroke-width="1"/>
+      <line x1="366" y1="-5" x2="366" y2="5" stroke="#3b4d63" stroke-width="1"/>
+      <circle cx="88" cy="0" r="3.5" fill="#2f9e6e" opacity="0.8"/>
+      <circle cx="102" cy="-5" r="3.5" fill="#2f9e6e" opacity="0.8"/>
+      <circle cx="110" cy="5" r="3.5" fill="#2f9e6e" opacity="0.8"/>
+      <circle cx="122" cy="0" r="3.5" fill="#2f9e6e" opacity="0.8"/>
+      <circle cx="136" cy="-5" r="3.5" fill="#2f9e6e" opacity="0.8"/>
+      <circle cx="148" cy="4" r="3.5" fill="#2f9e6e" opacity="0.8"/>
+      <circle cx="164" cy="0" r="3.5" fill="#2f9e6e" opacity="0.8"/>
+      <circle cx="182" cy="-4" r="3.5" fill="#2f9e6e" opacity="0.8"/>
+      <polygon points="274,-7 281,0 274,7 267,0" fill="#e05a47" stroke="#0b1017" stroke-width="1.5"/>
+    </g>
+  </g>
+</svg>
