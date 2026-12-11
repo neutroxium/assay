@@ -10,7 +10,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -39,6 +40,7 @@ __all__ = [
     "extract_concept_direction",
     "haar_orthogonal_directions",
     "causal_erasure_test",
+    "compile_erasure",
 ]
 
 
@@ -537,4 +539,69 @@ def causal_erasure_test(
         caveat=caveat,
         dtype=str(h.dtype).replace("torch.", ""),
     )
+
+
+# ============================================================================ reversible weight compilation
+@contextmanager
+def compile_erasure(
+    h: ModelHandle,
+    layer: int,
+    direction: ConceptDirection | torch.Tensor | np.ndarray | Sequence[float],
+    *,
+    strength: float = 1.0,
+) -> Iterator[dict[str, Any]]:
+    """Reversibly orthogonalize ``down_proj`` weights (and bias, if present) of ``layer`` against unit ``u``.
+
+    Applies ``W_down <- (I - strength * u u^T) W_down`` (and ``b_down <- (I - strength * u u^T) b_down`` when a bias
+    exists), handling both standard ``nn.Linear`` and GPT-2 ``Conv1D`` layouts transparently via ``h.w_out(layer)``.
+    Restores the original parameter tensors bit-for-bit in ``finally:``.
+    """
+    if isinstance(layer, bool) or not isinstance(layer, int):
+        raise TypeError(f"layer must be an integer, got {type(layer).__name__}")
+    if not 0 <= layer < h.n_layers:
+        raise IndexError(f"layer {layer} out of range [0, {h.n_layers})")
+    if isinstance(strength, bool) or not (isinstance(strength, (int, float)) and math.isfinite(strength)):
+        raise ValueError(f"strength must be a finite number, got {strength!r}")
+    u = _as_unit_direction(direction, h.d_model)
+    s = float(strength)
+
+    mod = h.adapter.down_proj(layer)
+    W_view = h.w_out(layer)  # [d_model, d_mlp] view sharing storage with mod.weight (including Conv1D)
+    saved_weight = mod.weight.detach().clone()
+    has_bias = getattr(mod, "bias", None) is not None
+    saved_bias = mod.bias.detach().clone() if has_bias else None
+
+    try:
+        with torch.no_grad():
+            W64 = W_view.detach().double().cpu()
+            W_new = W64 - s * u[:, None] * (u @ W64)[None, :]
+            delta_frob = float(torch.linalg.vector_norm(W_new - W64))
+            W_view.copy_(W_new.to(device=W_view.device, dtype=W_view.dtype))
+
+            bias_delta = 0.0
+            if has_bias:
+                b64 = mod.bias.detach().double().cpu()
+                b_new = b64 - s * float(u @ b64) * u
+                bias_delta = float(torch.linalg.vector_norm(b_new - b64))
+                mod.bias.copy_(b_new.to(device=mod.bias.device, dtype=mod.bias.dtype))
+
+        changed = [f"layer {layer} down_proj.weight orthogonalized (||dW||_F={delta_frob:.4g})"]
+        if has_bias:
+            changed.append(f"layer {layer} down_proj.bias orthogonalized (||db||_2={bias_delta:.4g})")
+        yield {
+            "layer": layer,
+            "strength": s,
+            "delta_frob": delta_frob,
+            "bias_orthogonalized": has_bias,
+            "bias_delta_norm": bias_delta,
+            "conv1d": bool(h.adapter.conv1d),
+            "has_post_mlp_norm": bool(h.adapter.has_post_mlp_norm),
+            "changed": changed,
+        }
+    finally:
+        with torch.no_grad():
+            mod.weight.copy_(saved_weight)
+            if has_bias and saved_bias is not None:
+                mod.bias.copy_(saved_bias)
+
 

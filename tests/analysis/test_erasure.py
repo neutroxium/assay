@@ -12,9 +12,11 @@ from assay.analysis.erasure import (
     ConceptDirection,
     ErasureTestResult,
     causal_erasure_test,
+    compile_erasure,
     extract_concept_direction,
     haar_orthogonal_directions,
 )
+from assay.analysis.transplant import full_weights_sha256
 from assay.core.hooks import count_hooks
 from assay.core.testing import tiny_model
 
@@ -122,4 +124,53 @@ def test_haar_orthogonal_directions_exact_orthogonality_and_causal_erasure_test(
     payload = res.to_dict()
     assert payload["kind"] == "erasure"
     json.dumps(payload, allow_nan=False)
+
+
+@pytest.mark.parametrize("family", ["qwen3", "gpt2", "llama", "gemma2"])
+def test_compile_erasure_zeroes_write_leakage_and_restores_bit_for_bit(family):
+    h = tiny_model(family, dtype="float64", n_layers=3, d_model=32, d_mlp=64)
+    # Give GPT-2 a non-zero bias to verify bias orthogonalization too
+    mod = h.adapter.down_proj(1)
+    if getattr(mod, "bias", None) is not None:
+        with torch.no_grad():
+            mod.bias.copy_(torch.linspace(-0.5, 0.5, h.d_model, dtype=mod.bias.dtype))
+
+    g = torch.Generator().manual_seed(11)
+    u = torch.randn(h.d_model, generator=g, dtype=torch.float64)
+    u = u / torch.linalg.vector_norm(u)
+    sha_before = full_weights_sha256(h)
+
+    texts = ["The river rose over its banks today.", "A small creek feeds the lake below."]
+    got: dict[str, torch.Tensor] = {}
+
+    def cap_down(module, args, output):
+        got["y"] = output.detach().double().cpu()
+
+    with compile_erasure(h, 1, u, strength=1.0) as info:
+        assert info["delta_frob"] > 1e-6
+        assert info["conv1d"] is (family == "gpt2")
+        assert full_weights_sha256(h) != sha_before
+        # Column projection along u is zero in float64
+        W_eff = h.w_out(1).detach().double().cpu()
+        assert float((u @ W_eff).abs().max()) < 1e-13
+        if info["bias_orthogonalized"]:
+            assert abs(float(u @ mod.bias.detach().double().cpu())) < 1e-13
+        # Forward write from down_proj has near-zero projection along u on every token
+        hd = mod.register_forward_hook(cap_down)
+        try:
+            h.forward(texts)
+        finally:
+            hd.remove()
+        leak = float((got["y"] @ u).abs().max())
+        assert leak < 1e-12, (family, leak)
+
+    assert full_weights_sha256(h) == sha_before
+
+    # Restoration also holds when an exception occurs inside the context
+    with pytest.raises(RuntimeError, match="abort"):
+        with compile_erasure(h, 1, u):
+            assert full_weights_sha256(h) != sha_before
+            raise RuntimeError("abort")
+    assert full_weights_sha256(h) == sha_before
+
 
