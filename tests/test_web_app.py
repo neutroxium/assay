@@ -862,6 +862,18 @@ def test_overflow_float_in_run_body_rejected_and_echo_is_json_safe(server):
     json.dumps(echoed, allow_nan=False)
 
 
+def test_compare_rejects_huge_int_tolerances_as_400(server):
+    payload = {"ref": "L0 N1 +", "n_passages": 1, "delta": 0.1, "control_deltas": [0.0], "p": 0.5, "n_controls": 1}
+    huge = "1" + "0" * 400
+    for field in ("rtol", "atol"):
+        raw = (
+            f'{{"a": {json.dumps(payload)}, "b": {json.dumps(payload)}, "{field}": {huge}}}'
+        ).encode()
+        status, data = post(server, "/api/compare", raw)
+        assert status == 400, (field, status, data)
+        assert data["ok"] is False and "overflows" in data["error"].lower()
+
+
 @pytest.mark.parametrize("verb,field,val", [
     ("transplant", "k_fracs", ",".join(["0.1"] * 257)),
     ("phase_curve", "scales", ",".join(["0.5"] * 257)),

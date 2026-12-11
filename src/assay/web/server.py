@@ -390,7 +390,7 @@ class _Handler(BaseHTTPRequestHandler):
         atol = body.get("atol", 1e-12)
         try:
             comp = compare_runs(data_a, data_b, label_a=labels[0], label_b=labels[1], rtol=rtol, atol=atol)
-        except (ValueError, TypeError, RecursionError) as e:
+        except (ValueError, TypeError, OverflowError, RecursionError) as e:
             self._error(400, str(e))
             return
         self._json(200, {"ok": True, "comparison": comp.to_dict()})
@@ -438,7 +438,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if fmt == "html"
                 else render_markdown_report(payload, title=title)
             )
-        except (ValueError, TypeError, RecursionError) as e:
+        except (ValueError, TypeError, OverflowError, RecursionError) as e:
             self._error(400, str(e))
             return
         stem = re.sub(r"[^A-Za-z0-9._-]+", "-", (title or default_name).strip()).strip("-")[:80] or "assay-report"

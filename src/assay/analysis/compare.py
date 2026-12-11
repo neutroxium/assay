@@ -247,7 +247,24 @@ def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
 
 
 def _is_finite_number(v: Any) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(v))
+    except OverflowError:
+        return False
+
+
+def _parse_nonneg_tol(name: str, value: Any) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
+    try:
+        out = float(value)
+    except OverflowError as e:
+        raise ValueError(f"{name} overflows float64: must be a finite number >= 0") from e
+    if not math.isfinite(out) or out < 0.0:
+        raise ValueError(f"{name} must be a finite number >= 0, got {value!r}")
+    return out
 
 
 def compare_runs(
@@ -263,11 +280,8 @@ def compare_runs(
 
     Raises ``ValueError`` if the two runs do not share a recognized assay kind or if ``rtol`` / ``atol`` are invalid.
     """
-    if isinstance(rtol, bool) or not (isinstance(rtol, (int, float)) and math.isfinite(rtol) and rtol >= 0.0):
-        raise ValueError(f"rtol must be a finite number >= 0, got {rtol!r}")
-    if isinstance(atol, bool) or not (isinstance(atol, (int, float)) and math.isfinite(atol) and atol >= 0.0):
-        raise ValueError(f"atol must be a finite number >= 0, got {atol!r}")
-    rtol_f, atol_f = float(rtol), float(atol)
+    rtol_f = _parse_nonneg_tol("rtol", rtol)
+    atol_f = _parse_nonneg_tol("atol", atol)
 
     da = load_result_json(run_a)
     db = load_result_json(run_b)
