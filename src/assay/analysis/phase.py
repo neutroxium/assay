@@ -69,9 +69,11 @@ __all__ = [
     "PHASE_REGIMES",
     "PAIR_CLASSES",
     "DosePhasePoint",
+    "PhasePoint",
     "DosePhaseResult",
     "PairPhaseCell",
     "PairPhaseLandscapeResult",
+    "PairLandscapeResult",
     "sweep_dose_phase",
     "sweep_pair_landscape",
     "classify_phase_regime",
@@ -572,6 +574,8 @@ class PairPhaseCell:
     rank_normalized_interaction: int
     p_normalized_interaction: float
     interaction_class: str  # "origin" | "single_axis" | "additive" | "indistinguishable_from_random" | ...
+    p_interaction_holm: float = 1.0  # Holm-Bonferroni adjusted across all off-axis grid cells
+    p_normalized_interaction_holm: float = 1.0  # Holm-Bonferroni adjusted across all off-axis grid cells
 
     @property
     def off_axis(self) -> bool:
@@ -629,8 +633,73 @@ class PairPhaseLandscapeResult:
     def off_axis_cells(self) -> list[PairPhaseCell]:
         return [c for row in self.cells for c in row if c.off_axis]
 
+    def to_csv_rows(self, *, off_axis_only: bool = True) -> list[dict[str, Any]]:
+        """Tabular rows suitable for ``csv.DictWriter`` or DataFrame construction."""
+        picked = self.off_axis_cells() if off_axis_only else [c for row in self.cells for c in row]
+        rows = [
+            {
+                "dose_a": c.dose_a,
+                "dose_b": c.dose_b,
+                "kl_a": c.kl_a,
+                "kl_b": c.kl_b,
+                "kl_ab": c.kl_ab,
+                "kl_interaction": c.kl_interaction,
+                "normalized_kl_interaction": c.normalized_kl_interaction,
+                "nonlinear_kl_gain": c.nonlinear_kl_gain,
+                "ppl_ratio": c.ppl_ratio,
+                "fluency_collapsed": c.fluency_collapsed,
+                "p_interaction": c.p_interaction,
+                "p_interaction_holm": c.p_interaction_holm,
+                "p_normalized_interaction": c.p_normalized_interaction,
+                "p_normalized_interaction_holm": c.p_normalized_interaction_holm,
+                "interaction_class": c.interaction_class,
+            }
+            for c in picked
+        ]
+        return json_safe(rows)
+
+    def format_markdown_table(self, *, off_axis_only: bool = True, float_digits: int = 4) -> str:
+        """Format grid cells as a GitHub-flavoured Markdown pipe table."""
+        if isinstance(float_digits, bool) or not isinstance(float_digits, int) or float_digits < 0:
+            raise ValueError(f"float_digits must be an integer >= 0, got {float_digits!r}")
+        rows = self.to_csv_rows(off_axis_only=off_axis_only)
+        if not rows:
+            return "_No cells._"
+        cols = [
+            "dose_a", "dose_b", "kl_interaction", "normalized_kl_interaction",
+            "p_interaction", "p_interaction_holm", "p_normalized_interaction_holm",
+            "ppl_ratio", "interaction_class",
+        ]
+
+        def _fmt(v: Any) -> str:
+            if isinstance(v, bool):
+                return "true" if v else "false"
+            if isinstance(v, float):
+                if v == 0.0:
+                    return f"{0.0:.{float_digits}f}"
+                if abs(v) < 1e-3 or abs(v) >= 1e4:
+                    return f"{v:.{float_digits}g}"
+                return f"{v:.{float_digits}f}"
+            return str(v).replace("|", r"\|")
+
+        str_rows = [[_fmt(r[c]) for c in cols] for r in rows]
+        widths = [max(len(c), *(len(sr[i]) for sr in str_rows)) for i, c in enumerate(cols)]
+        numeric = [c != "interaction_class" for c in cols]
+        header = "| " + " | ".join(c.ljust(w) for c, w in zip(cols, widths)) + " |"
+        sep = "| " + " | ".join((("-" * max(3, w - 1) + ":") if num else ("-" * max(3, w)))
+                                for w, num in zip(widths, numeric)) + " |"
+        body = [
+            "| " + " | ".join((cell.rjust(w) if num else cell.ljust(w)) for cell, w, num in zip(sr, widths, numeric))
+            + " |"
+            for sr in str_rows
+        ]
+        return "\n".join([header, sep, *body])
+
     def to_dict(self) -> dict[str, Any]:
         return json_safe(asdict(self))
+
+
+PairLandscapeResult = PairPhaseLandscapeResult
 
 
 def _axis_cell(dose_a: float, dose_b: float, kl: float, ppl: float, wall: float, n_controls: int) -> PairPhaseCell:
@@ -810,6 +879,19 @@ def sweep_pair_landscape(
         conds, tags = _pair_conditions(h, a.layer, a.neuron, b.layer, b.neuron, ga, gb, dose_cache)
         ppl_losses = {tag: _loss(torch.log_softmax(lg, -1), pnxt) for tag, lg in zip(tags, prun.run(conds))}
 
+    # Precompute raw per-cell p-values and Holm-Bonferroni adjustments across all off-axis cells
+    off_keys: list[tuple[float, float]] = [(dA, dB) for dB in gb_all for dA in ga_all if dA != 0.0 and dB != 0.0]
+    raw_cell_p: dict[tuple[float, float], tuple[int, float, int, float]] = {}
+    for dA, dB in off_keys:
+        st = target[(dA, dB)]
+        c_int = [c[(dA, dB)]["kl_interaction"] for c in ctrl]
+        c_norm = [c[(dA, dB)]["normalized_kl_interaction"] for c in ctrl]
+        rank, p = empirical_p_upper(st["kl_interaction"], c_int)
+        rank_n, p_n = empirical_p_upper(st["normalized_kl_interaction"], c_norm)
+        raw_cell_p[(dA, dB)] = (rank, p, rank_n, p_n)
+    p_int_holm_map = dict(zip(off_keys, holm_bonferroni([raw_cell_p[k][1] for k in off_keys])))
+    p_norm_holm_map = dict(zip(off_keys, holm_bonferroni([raw_cell_p[k][3] for k in off_keys])))
+
     cells: list[list[PairPhaseCell]] = []
     for dB in gb_all:
         row = []
@@ -822,10 +904,7 @@ def sweep_pair_landscape(
                 row.append(_axis_cell(0.0, dB, axis_kl[("B", dB)], ppl_of(("B", dB)), fluency_wall_ratio, n_controls))
             else:
                 st = target[(dA, dB)]
-                c_int = [c[(dA, dB)]["kl_interaction"] for c in ctrl]
-                c_norm = [c[(dA, dB)]["normalized_kl_interaction"] for c in ctrl]
-                rank, p = empirical_p_upper(st["kl_interaction"], c_int)
-                rank_n, p_n = empirical_p_upper(st["normalized_kl_interaction"], c_norm)
+                rank, p, rank_n, p_n = raw_cell_p[(dA, dB)]
                 ppl = ppl_of(("AB", dA, dB))
                 row.append(PairPhaseCell(
                     dose_a=dA, dose_b=dB, kl_a=st["kl_a"], kl_b=st["kl_b"], kl_ab=st["kl_ab"], kl_lin=st["kl_lin"],
@@ -835,7 +914,9 @@ def sweep_pair_landscape(
                     interaction_alignment=st["interaction_alignment"], ppl_ratio=ppl,
                     fluency_collapsed=bool(ppl > fluency_wall_ratio), rank_interaction=rank, p_interaction=p,
                     rank_normalized_interaction=rank_n, p_normalized_interaction=p_n,
-                    interaction_class=_classify(st, p, p_n, additive_kl_tol, alpha)))
+                    interaction_class=_classify(st, p, p_n, additive_kl_tol, alpha),
+                    p_interaction_holm=float(p_int_holm_map[(dA, dB)]),
+                    p_normalized_interaction_holm=float(p_norm_holm_map[(dA, dB)])))
         cells.append(row)
 
     off = [c for row in cells for c in row if c.off_axis]

@@ -773,3 +773,42 @@ def test_split_shared_vs_specific_synthetic_roles():
     other = PersonaDecompositionResult(**{**other.__dict__, "target_layer": 2})
     with pytest.raises(ValueError):
         split_shared_vs_specific({"pirate": pirate, "x": other})
+
+
+def test_pair_landscape_holm_p_values_and_tabular_export():
+    from assay.analysis.phase import PairLandscapeResult, sweep_pair_landscape
+    from assay.core.stats import holm_bonferroni
+
+    h = tiny_model("qwen3", dtype="float64", n_layers=3)
+    res = sweep_pair_landscape(
+        h,
+        "L0 N3 +1.0",
+        "L2 N7 -1.0",
+        TEXTS,
+        doses_a=(-0.5, 0.0, 0.5),
+        doses_b=(-0.5, 0.0, 0.5),
+        n_controls=5,
+        seed=2,
+    )
+    assert isinstance(res, PairLandscapeResult)
+    off = res.off_axis_cells()
+    assert len(off) == 4
+    exp_int = holm_bonferroni([c.p_interaction for c in off])
+    exp_norm = holm_bonferroni([c.p_normalized_interaction for c in off])
+    assert [c.p_interaction_holm for c in off] == pytest.approx(exp_int, abs=1e-12)
+    assert [c.p_normalized_interaction_holm for c in off] == pytest.approx(exp_norm, abs=1e-12)
+    for row in res.cells:
+        for c in row:
+            if not c.off_axis:
+                assert c.p_interaction_holm == 1.0 and c.p_normalized_interaction_holm == 1.0
+
+    rows_off = res.to_csv_rows(off_axis_only=True)
+    rows_all = res.to_csv_rows(off_axis_only=False)
+    assert len(rows_off) == 4 and len(rows_all) == 9
+    assert {"dose_a", "dose_b", "p_interaction", "p_interaction_holm", "p_normalized_interaction_holm"} <= set(rows_off[0])
+    json.dumps(rows_off, allow_nan=False)
+
+    md = res.format_markdown_table(off_axis_only=True)
+    lines = md.splitlines()
+    assert len(lines) == 2 + 4 and "p_interaction_holm" in lines[0]
+
