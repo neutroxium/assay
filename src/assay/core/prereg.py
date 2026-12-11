@@ -137,6 +137,12 @@ def _validate_thresholds(obj: Any, *, depth: int = 0) -> Any:
     if obj is None or isinstance(obj, bool):
         return obj
     if isinstance(obj, int):
+        try:
+            f = float(obj)
+        except OverflowError as e:
+            raise ValueError("thresholds integer overflows float64") from e
+        if not math.isfinite(f):
+            raise ValueError(f"thresholds values must be finite, got {obj!r}")
         return int(obj)
     if isinstance(obj, float):
         if not math.isfinite(obj):
@@ -597,8 +603,19 @@ def _extract_seed(result: Mapping[str, Any]) -> int | None:
 def _extract_n_controls(result: Mapping[str, Any], verb: str) -> int | None:
     if verb == "audit":
         rn = result.get("random_neuron_controls")
+        rm = result.get("rotated_mixture_controls")
+        settings = result.get("settings")
+        counts: list[int] = []
         if isinstance(rn, Mapping) and isinstance(rn.get("n_controls"), int) and not isinstance(rn["n_controls"], bool):
-            return int(rn["n_controls"])
+            counts.append(int(rn["n_controls"]))
+        elif isinstance(settings, Mapping) and isinstance(settings.get("n_controls"), int) and not isinstance(settings["n_controls"], bool):
+            counts.append(int(settings["n_controls"]))
+        if isinstance(rm, Mapping) and isinstance(rm.get("n_mixtures"), int) and not isinstance(rm["n_mixtures"], bool):
+            counts.append(int(rm["n_mixtures"]))
+        elif isinstance(settings, Mapping) and isinstance(settings.get("n_mixtures"), int) and not isinstance(settings["n_mixtures"], bool):
+            counts.append(int(settings["n_mixtures"]))
+        if counts:
+            return min(counts)
     if verb == "phase_curve":
         v = result.get("n_mixtures")
         if isinstance(v, int) and not isinstance(v, bool):
@@ -652,6 +669,66 @@ def _extract_prompts(result: Mapping[str, Any]) -> tuple[list[str] | None, int |
     if isinstance(result.get("n_passages"), int) and not isinstance(result["n_passages"], bool):
         return None, int(result["n_passages"])
     return None, None
+
+
+_VERIFY_SELECTOR_RE = re.compile(
+    r"^\s*L(?P<layer>\d+)\s*(?:[/:]\s*)?N(?P<neurons>\d+(?:-\d+)?(?:\s*[,;]\s*N?\d+(?:-\d+)?)*)\s*$",
+    re.ASCII,
+)
+
+
+def _parse_verify_selector(text: str) -> tuple[int, tuple[int, ...]] | None:
+    """Parse a single-layer verify neuron selector like ``'L1 N5'`` or ``'L1 N5,9-11'``."""
+    m = _VERIFY_SELECTOR_RE.match(text)
+    if m is None:
+        return None
+    layer = int(m.group("layer"))
+    neurons: set[int] = set()
+    for tok in re.split(r"[,;]", m.group("neurons")):
+        t = tok.strip()
+        if t.startswith("N"):
+            t = t[1:]
+        if "-" in t:
+            lo_s, hi_s = t.split("-", 1)
+            lo, hi = int(lo_s), int(hi_s)
+            if hi < lo or (hi - lo) > 65_536:
+                return None
+            neurons.update(range(lo, hi + 1))
+        else:
+            neurons.add(int(t))
+        if len(neurons) > 65_536:
+            return None
+    return layer, tuple(sorted(neurons))
+
+
+def _extract_verify_selector_from_result(res: Mapping[str, Any]) -> tuple[int, tuple[int, ...]] | None:
+    proc = res.get("procedure")
+    if isinstance(proc, str):
+        parts = proc.split()
+        if len(parts) >= 2:
+            parsed = _parse_verify_selector(f"{parts[0]} {parts[1]}")
+            if parsed is not None:
+                return parsed
+    ref = res.get("ref")
+    if isinstance(ref, str):
+        return _parse_verify_selector(ref)
+    return None
+
+
+def _extract_oscilloscope_ref(res: Mapping[str, Any]) -> str | None:
+    layer = res.get("layer")
+    neuron = res.get("neuron")
+    if (
+        isinstance(layer, int)
+        and not isinstance(layer, bool)
+        and isinstance(neuron, int)
+        and not isinstance(neuron, bool)
+    ):
+        pole = res.get("pole", "+")
+        if pole not in ("+", "-"):
+            pole = "+"
+        return f"L{layer} N{neuron} {pole}"
+    return None
 
 
 def verify_result_against_prereg(
@@ -736,10 +813,28 @@ def verify_result_against_prereg(
                     )
         else:
             raw_ref = rec_obj if isinstance(rec_obj, str) else (res.get("ref") or res.get("procedure"))
+            if (not isinstance(raw_ref, str) or not raw_ref.strip()) and inferred == "oscilloscope":
+                raw_ref = _extract_oscilloscope_ref(res)
             if not isinstance(raw_ref, str) or not raw_ref.strip():
                 checks["recipe_canonical"] = False
                 checks["recipe_sha256"] = False
                 deviations.append(f"result JSON has no recipe/ref field (pre-registration froze {spec.recipe!r})")
+            elif inferred == "verify":
+                exp_sel = _parse_verify_selector(spec.recipe)
+                proc_str = res.get("procedure")
+                if exp_sel is not None:
+                    act_sel = _extract_verify_selector_from_result(res)
+                    ok = act_sel is not None and act_sel == exp_sel
+                else:
+                    target_str = proc_str if isinstance(proc_str, str) and proc_str.strip() else raw_ref
+                    ok = " ".join(target_str.split()) == " ".join(spec.recipe.split())
+                checks["recipe_canonical"] = ok
+                checks["recipe_sha256"] = ok
+                if not ok:
+                    deviations.append(
+                        f"verify procedure/selector mismatch: result has {proc_str or raw_ref!r}, "
+                        f"pre-registration froze {spec.recipe!r}"
+                    )
             else:
                 exp_info = canonical_recipe_info(spec.recipe)
                 act_info = canonical_recipe_info(raw_ref)
@@ -831,12 +926,15 @@ def verify_result_against_prereg(
                 )
                 continue
             if isinstance(expected_val, (int, float)) and not isinstance(expected_val, bool):
-                if (
-                    isinstance(actual_val, bool)
-                    or not isinstance(actual_val, (int, float))
-                    or not math.isfinite(float(actual_val))
-                    or abs(float(actual_val) - float(expected_val)) > 1e-12
-                ):
+                num_ok = False
+                if not isinstance(actual_val, bool) and isinstance(actual_val, (int, float)):
+                    try:
+                        a_f = float(actual_val)
+                        e_f = float(expected_val)
+                        num_ok = math.isfinite(a_f) and math.isfinite(e_f) and abs(a_f - e_f) <= 1e-12
+                    except OverflowError:
+                        num_ok = False
+                if not num_ok:
                     thresh_ok = False
                     deviations.append(
                         f"threshold {k!r} mismatch: result used {actual_val!r}, pre-registration froze {expected_val!r}"

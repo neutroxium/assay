@@ -1,4 +1,4 @@
-"""Tests for cryptographic pre-registration lockbox (assay.core.prereg)."""
+"""Tests for pre-registration integrity digests and provenance receipts (assay.core.prereg)."""
 
 from __future__ import annotations
 
@@ -319,9 +319,9 @@ def test_prereg_all_14_verbs_pass_end_to_end_via_cli(capsys, tmp_path: Path):
         ("decompose", ["decompose", "--tiny", "--layer", "1", "--preset", "injection", "--k", "4",
                        "--n-rotations", "1", "--n-random", "1", "--gen-tokens", "2", "--seed", "0"],
          ["--n-controls", "1", "--seed", "0"]),
-        ("oscilloscope", ["oscilloscope", "L1 N5 +", "--tiny", "--max-tokens", "12"], []),
+        ("oscilloscope", ["oscilloscope", "L1 N5 +", "--tiny", "--max-tokens", "12"], ["--recipe", "L1 N5 +"]),
         ("verify", ["verify", "L1 N5", "--tiny", "--n-controls", "1", "--seed", "0"],
-         ["--n-controls", "1", "--seed", "0"]),
+         ["--recipe", "L1 N5", "--n-controls", "1", "--seed", "0"]),
         ("transplant", ["transplant", "--tiny", "--no-necessity", "--no-quartiles", "--no-neurons", "--no-recruitment",
                         "--n-controls", "1", "--seed", "0"], ["--n-controls", "1", "--seed", "0"]),
         ("scan", ["scan", "--tiny", "--mode", "contrastive", "--layer", "1", "--preset", "factual_vs_math",
@@ -332,14 +332,13 @@ def test_prereg_all_14_verbs_pass_end_to_end_via_cli(capsys, tmp_path: Path):
     ]
     assert {v for v, _, _ in cases} == set(PREREG_VERBS)
 
-    # Also test weight-space and outlier scan modes plus verify --n-controls 0
+    # Also test weight-space and outlier scan modes (default n_controls=0!) plus verify --n-controls 0 and full proc
     extra_cases = [
-        ("scan_weight", "scan", ["scan", "--tiny", "--mode", "weight", "--layer", "1", "--k", "3"],
-         ["--n-controls", "0", "--seed", "0"]),
+        ("scan_weight", "scan", ["scan", "--tiny", "--mode", "weight", "--layer", "1", "--k", "3"], []),
         ("scan_outliers", "scan", ["scan", "--tiny", "--mode", "outliers", "--layer", "1", "--k", "3",
-                                   "--text", "The quick brown fox jumps."], ["--n-controls", "0", "--seed", "0"]),
+                                   "--text", "The quick brown fox jumps."], []),
         ("verify_zero_ctl", "verify", ["verify", "L1 N5", "--tiny", "--n-controls", "0", "--seed", "0"],
-         ["--n-controls", "0", "--seed", "0"]),
+         ["--recipe", "L1 N5 add 1", "--n-controls", "0", "--seed", "0"]),
     ]
 
     for tag, verb, run_argv, pre_extra in [(v, v, a, e) for v, a, e in cases] + extra_cases:
@@ -366,6 +365,39 @@ def test_prereg_all_14_verbs_pass_end_to_end_via_cli(capsys, tmp_path: Path):
     capsys.readouterr()
     assert cli.main(["prereg", "check", str(bad_pre), str(traj_res)]) == 1
     capsys.readouterr()
+
+    # Oscilloscope and verify catch wrong neuron selectors cleanly
+    osc_wrong = tmp_path / "osc_wrong.json"
+    assert cli.main(["prereg", "create", "--verb", "oscilloscope", "--model", "tiny-qwen3-s0",
+                     "--recipe", "L1 N6 +", "--out", str(osc_wrong)]) == 0
+    capsys.readouterr()
+    assert cli.main(["prereg", "check", str(osc_wrong), str(tmp_path / "oscilloscope_res.json")]) == 1
+    capsys.readouterr()
+
+    ver_wrong = tmp_path / "ver_wrong.json"
+    assert cli.main(["prereg", "create", "--verb", "verify", "--model", "tiny-qwen3-s0",
+                     "--recipe", "L1 N6", "--n-controls", "1", "--seed", "0", "--out", str(ver_wrong)]) == 0
+    capsys.readouterr()
+    assert cli.main(["prereg", "check", str(ver_wrong), str(tmp_path / "verify_res.json")]) == 1
+    capsys.readouterr()
+
+    # Audit n_mixtures below frozen n_controls floor is caught as a deviation
+    audit_res_dict = json.loads((tmp_path / "audit_res.json").read_text(encoding="utf-8"))
+    audit_res_dict["random_neuron_controls"]["n_controls"] = 19
+    audit_res_dict["rotated_mixture_controls"]["n_mixtures"] = 1
+    audit_spec = PreregSpec(verb="audit", model=audit_res_dict["model"], recipe="L1 N5 +1.0", n_controls=19, seed=0)
+    chk_mix = verify_result_against_prereg(audit_res_dict, audit_spec)
+    assert chk_mix.passed is False and any("n_controls below" in d for d in chk_mix.deviations)
+
+    # 400-digit integer threshold in spec raises ValueError; in result JSON reports clean deviation (no OverflowError)
+    with pytest.raises(ValueError, match="overflows float64"):
+        PreregSpec(verb="audit", model="tiny-qwen3-s0", thresholds={"alpha": 10**400})
+    spec_ok = PreregSpec(verb="audit", model=audit_res_dict["model"], recipe="L1 N5 +1.0",
+                         n_controls=1, seed=0, thresholds={"alpha": 0.05})
+    audit_huge = json.loads((tmp_path / "audit_res.json").read_text(encoding="utf-8"))
+    audit_huge["alpha"] = 10**400
+    chk_huge = verify_result_against_prereg(audit_huge, spec_ok)
+    assert chk_huge.passed is False and any("threshold 'alpha' mismatch" in d for d in chk_huge.deviations)
 
 
 

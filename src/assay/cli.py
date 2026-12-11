@@ -640,6 +640,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         "equality": asdict(eq),
         "controls": None if pr is None else {**asdict(pr), "delta_loss": pr.delta_loss},
     }
+    if proc is not None:
+        payload["ref"] = args.ref
     if recipe_spec is not None:
         payload["recipe"] = recipe_spec.to_dict()
     _emit(args, payload, "\n".join(lines))
@@ -1537,7 +1539,8 @@ def _cmd_prereg(args: argparse.Namespace) -> int:
             norm_verb = _normalize_verb(args.verb)
         except ValueError as e:
             raise CLIError(str(e)) from None
-        n_controls = (0 if norm_verb in DETERMINISTIC_VERBS else 19) if args.n_controls is None else args.n_controls
+        default_zero_verbs = DETERMINISTIC_VERBS | {"scan"}
+        n_controls = (0 if norm_verb in default_zero_verbs else 19) if args.n_controls is None else args.n_controls
         try:
             spec = PreregSpec(
                 verb=norm_verb,
