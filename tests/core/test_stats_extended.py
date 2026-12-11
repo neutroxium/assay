@@ -6,6 +6,7 @@ import math
 
 import numpy as np
 import pytest
+import torch
 
 from assay.core.stats import (
     TIE_TOL,
@@ -15,12 +16,14 @@ from assay.core.stats import (
     bootstrap_diff_ci,
     cliffs_delta,
     cohens_d,
+    effective_rank,
     empirical_p_lower,
     empirical_p_two_sided,
     empirical_p_upper,
     holm_bonferroni,
     rankdata,
     spearman_rho,
+    stable_rank,
 )
 
 
@@ -259,3 +262,39 @@ def test_rankdata_and_spearman_rho_centralized_with_ties():
         rankdata([1.0, float("nan")])
     with pytest.raises(FloatingPointError):
         spearman_rho([1.0, 2.0, float("inf")], [1.0, 2.0, 3.0])
+
+
+def test_effective_rank_and_stable_rank_identities_and_guards():
+    # Zero spectrum -> 0.0
+    assert effective_rank([0.0, 0.0, 0.0]) == 0.0
+    assert stable_rank([0.0, 0.0, 0.0]) == 0.0
+    # Rank-1 and isotropic rank-k spectra
+    assert effective_rank([5.0, 0.0, 0.0]) == pytest.approx(1.0, abs=1e-15)
+    assert stable_rank([5.0, 0.0, 0.0]) == pytest.approx(1.0, abs=1e-15)
+    assert effective_rank([3.0, 3.0, 3.0, 3.0]) == pytest.approx(4.0, abs=1e-14)
+    assert effective_rank([3.0, 3.0, 3.0, 3.0], power=1.0) == pytest.approx(4.0, abs=1e-14)
+    assert stable_rank([3.0, 3.0, 3.0, 3.0]) == pytest.approx(4.0, abs=1e-14)
+    # Overflow / underflow safety and scale invariance
+    s = np.array([4.0, 2.0, 1.0, 0.5, 0.0])
+    assert effective_rank(s) == pytest.approx(effective_rank(s * 1e150), rel=1e-14)
+    assert effective_rank(s) == pytest.approx(effective_rank(s * 1e-150), rel=1e-14)
+    assert stable_rank(s) == pytest.approx((16 + 4 + 1 + 0.25) / 16.0, rel=0, abs=1e-15)
+    assert stable_rank(torch.tensor(s)) == pytest.approx(stable_rank(s), rel=0, abs=1e-15)
+    # Fundamental ordering: 1 <= stable_rank <= effective_rank(power=2) <= effective_rank(power=1) <= nnz
+    sr = stable_rank(s)
+    er2 = effective_rank(s, power=2.0)
+    er1 = effective_rank(s, power=1.0)
+    assert 1.0 <= sr <= er2 <= er1 <= 4.0
+    # Error handling
+    for fn in (effective_rank, stable_rank):
+        with pytest.raises(ValueError):
+            fn([])
+        with pytest.raises(ValueError):
+            fn([1.0, -1e-6])
+        with pytest.raises(FloatingPointError):
+            fn([1.0, float("nan")])
+        with pytest.raises(FloatingPointError):
+            fn([1.0, float("inf")])
+    for bad_p in (0.0, -1.0, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            effective_rank([1.0, 0.5], power=bad_p)  # type: ignore[arg-type]

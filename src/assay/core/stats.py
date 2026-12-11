@@ -29,6 +29,8 @@ __all__ = [
     "cliffs_delta",
     "rankdata",
     "spearman_rho",
+    "effective_rank",
+    "stable_rank",
     "loo_zscores",
     "robust_zscore",
     "wilson_ci",
@@ -337,6 +339,50 @@ def spearman_rho(x: Sequence[float] | np.ndarray, y: Sequence[float] | np.ndarra
     rx, ry = rx - rx.mean(), ry - ry.mean()
     den = math.sqrt(float((rx * rx).sum()) * float((ry * ry).sum()))
     return None if den == 0.0 else float(max(-1.0, min(1.0, (rx * ry).sum() / den)))
+
+
+def _singular_values_array(singular_values: Sequence[float] | np.ndarray | torch.Tensor) -> np.ndarray:
+    raw = singular_values.detach().cpu().numpy() if torch.is_tensor(singular_values) else singular_values
+    s = _finite_floats(list(raw) if not isinstance(raw, np.ndarray) else raw, "singular_values")
+    if s.size == 0:
+        raise ValueError("singular_values must be non-empty")
+    if (s < 0.0).any():
+        bad = s[s < 0.0][:3].tolist()
+        raise ValueError(f"singular_values must be non-negative, got {bad}")
+    return s
+
+
+def effective_rank(
+    singular_values: Sequence[float] | np.ndarray | torch.Tensor,
+    *,
+    power: float = 2.0,
+) -> float:
+    """Shannon-entropy effective rank ``exp(-sum(p_i * log p_i))`` with ``p_i = s_i^power / sum(s^power)``.
+
+    Defaults to ``power=2.0`` (spectral energy entropy, matching :mod:`assay.analysis.transplant`); pass ``power=1.0``
+    for Roy & Vetterli's singular-value entropy. Returns ``0.0`` for an all-zero spectrum and rejects negative or
+    non-finite singular values.
+    """
+    if isinstance(power, bool) or not (math.isfinite(power) and power > 0.0):
+        raise ValueError(f"power must be a positive finite number, got {power!r}")
+    s = _singular_values_array(singular_values)
+    s_max = float(s.max())
+    if s_max == 0.0:
+        return 0.0
+    w = (s / s_max) ** float(power)
+    p = w / float(w.sum())
+    nz = p[p > 0.0]
+    return float(math.exp(-float(np.sum(nz * np.log(nz)))))
+
+
+def stable_rank(singular_values: Sequence[float] | np.ndarray | torch.Tensor) -> float:
+    """Stable rank ``||s||_2^2 / s_max^2`` (``0.0`` when all singular values are zero)."""
+    s = _singular_values_array(singular_values)
+    s_max = float(s.max())
+    if s_max == 0.0:
+        return 0.0
+    scaled = s / s_max
+    return float(np.sum(scaled * scaled))
 
 
 def loo_zscores(values: np.ndarray | Sequence[float]) -> np.ndarray:

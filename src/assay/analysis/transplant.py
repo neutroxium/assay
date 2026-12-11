@@ -44,7 +44,7 @@ import torch
 from assay.core._passages import calibration_passages
 from assay.core.engine import UNEMBED_ROW_CHUNK, _check_chunk_rows, forward_selected_hidden, kl_rows, unembed_rows
 from assay.core.hooks import suspended
-from assay.core.stats import empirical_p_upper, json_safe, spearman_rho
+from assay.core.stats import effective_rank, empirical_p_upper, json_safe, spearman_rho
 from assay.core.stats import rankdata as _rankdata
 
 __all__ = [
@@ -246,8 +246,7 @@ def _spectral(delta: torch.Tensor, seed: int) -> dict[str, Any] | None:
     if min_dim <= EXACT_SVD_MAX_DIM:
         s = torch.linalg.svdvals(d)
         p = (s * s) / float((s * s).sum())
-        nz = p[p > 0]
-        eff = float(torch.exp(-(nz * nz.log()).sum()))
+        eff = effective_rank(s)
         method = "exact"
     else:
         q = min(min_dim, 40)  # 32 kept + 8 oversampling
