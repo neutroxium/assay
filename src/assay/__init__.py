@@ -93,6 +93,11 @@ _EXPORTS: dict[str, str] = {
     "full_weights_sha256": "assay.analysis.transplant",
     "TransplantAuditResult": "assay.analysis.transplant",
     "WeightDiffSummary": "assay.analysis.transplant",
+    # representation geometry
+    "fit_orthogonal_procrustes": "assay.analysis.procrustes",
+    "evaluate_procrustes": "assay.analysis.procrustes",
+    "layerwise_procrustes_profile": "assay.analysis.procrustes",
+    "ProcrustesProfile": "assay.analysis.procrustes",
 }
 
 __all__ = [
@@ -108,7 +113,8 @@ __all__ = [
     "find_coupled_pairs", "measure_pair_synergy", "decompose_persona_vector", "split_shared_vs_specific",
     "inspect_neuron_oscilloscope", "Procedure", "run_procedure", "compile_edit", "equality_check",
     "weights_fingerprint", "tiny_transplant_pair", "audit_transplant", "summarize_weight_diff", "patch_weights",
-    "full_weights_sha256", "TransplantAuditResult", "WeightDiffSummary",
+    "full_weights_sha256", "TransplantAuditResult", "WeightDiffSummary", "fit_orthogonal_procrustes",
+    "evaluate_procrustes", "layerwise_procrustes_profile", "ProcrustesProfile",
 ]
 
 assert set(__all__) == {"__version__", *_EXPORTS}
@@ -124,6 +130,12 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
     )
     from assay.analysis.oscilloscope import inspect_neuron_oscilloscope
     from assay.analysis.phase import sweep_dose_phase, sweep_pair_landscape
+    from assay.analysis.procrustes import (
+        ProcrustesProfile,
+        evaluate_procrustes,
+        fit_orthogonal_procrustes,
+        layerwise_procrustes_profile,
+    )
     from assay.analysis.transplant import (
         TransplantAuditResult,
         WeightDiffSummary,

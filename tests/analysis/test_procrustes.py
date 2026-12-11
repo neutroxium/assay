@@ -10,6 +10,7 @@ import pytest
 from assay.analysis.procrustes import (
     evaluate_procrustes,
     fit_orthogonal_procrustes,
+    layerwise_procrustes_profile,
 )
 
 
@@ -147,3 +148,36 @@ def test_procrustes_validation():
         fit_orthogonal_procrustes(np.array([[1.0, float("nan")]]), np.ones((1, 2)))
     with pytest.raises(ValueError, match="n_permutations"):
         evaluate_procrustes(x, x, x, x, n_permutations=-1)
+
+
+def test_layerwise_procrustes_profile_identical_and_perturbed_models():
+    from assay.core.testing import tiny_model, tiny_transplant_pair
+
+    tr = ["The quick brown fox jumps over the lazy dog.", "A quiet stream flows through green hills."]
+    te = ["Software engineers write deterministic tests.", "Prime numbers grow sparser along the line."]
+
+    # Identical models -> zero-diff None guard on every layer
+    b_same = tiny_model("qwen3", seed=0, n_layers=3, d_model=32, d_mlp=64, dtype="float64")
+    t_same = tiny_model("qwen3", seed=0, n_layers=3, d_model=32, d_mlp=64, dtype="float64")
+    p_same = layerwise_procrustes_profile(b_same, t_same, train_texts=tr, test_texts=te, n_permutations=4, seed=0)
+    assert len(p_same.layers) == 3
+    assert all(lp.eval.heldout_r_rot is None and lp.p_heldout_r_rot_holm is None for lp in p_same.layers)
+    assert json.loads(json.dumps(p_same.to_dict(), allow_nan=False)) == p_same.to_dict()
+
+    # Perturbed pair -> finite non-None metrics and valid Holm-adjusted p-values on moved layers
+    base, target = tiny_transplant_pair("qwen3", seed=0, n_layers=3, d_model=32, d_mlp=64, dtype="float64")
+    prof = layerwise_procrustes_profile(base, target, train_texts=tr, test_texts=te, n_permutations=5, seed=2)
+    assert len(prof.layers) == 3 and prof.n_train_tokens > 0 and prof.n_test_tokens > 0
+    # Layer 0 has no edits in tiny_transplant_pair (middle layer 1 is edited), so L0 is zero-diff, L1 & L2 differ!
+    assert prof.layers[0].eval.heldout_r_rot is None
+    for lp in prof.layers[1:]:
+        assert lp.eval.heldout_r_rot is not None
+        assert lp.eval.p_heldout_r_rot is not None and 0.0 < lp.eval.p_heldout_r_rot <= 1.0
+        assert lp.p_heldout_r_rot_holm is not None
+        assert lp.eval.p_heldout_r_rot <= lp.p_heldout_r_rot_holm <= 1.0
+    assert json.loads(json.dumps(prof.to_dict(), allow_nan=False)) == prof.to_dict()
+
+    # Mismatched architectures rejected
+    wrong = tiny_model("qwen3", seed=0, n_layers=2, d_model=32, d_mlp=64, dtype="float64")
+    with pytest.raises(ValueError, match="n_layers"):
+        layerwise_procrustes_profile(base, wrong, train_texts=tr, test_texts=te)

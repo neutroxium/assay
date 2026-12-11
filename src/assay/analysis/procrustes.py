@@ -18,19 +18,25 @@ time, and never materializes a ``d x d`` matrix during evaluation.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
 import numpy as np
 
-from assay.core.stats import empirical_p_upper, json_safe
+from assay.core._passages import calibration_passages, evaluation_passages
+from assay.core.hooks import record_residual
+from assay.core.stats import empirical_p_upper, holm_bonferroni, json_safe
 
 __all__ = [
     "ZERO_DIFF_FLOOR",
     "ProcrustesFit",
     "ProcrustesEval",
+    "LayerProcrustes",
+    "ProcrustesProfile",
     "fit_orthogonal_procrustes",
     "evaluate_procrustes",
+    "layerwise_procrustes_profile",
 ]
 
 ZERO_DIFF_FLOOR = 1e-12
@@ -349,4 +355,121 @@ def evaluate_procrustes(
         null_heldout_centered_r_rot=null_c,
         rank_heldout_centered_r_rot=rank_c,
         p_heldout_centered_r_rot=p_c,
+    )
+
+
+@dataclass
+class LayerProcrustes:
+    """Per-layer Procrustes alignment result with Holm-Bonferroni adjusted held-out p-values."""
+
+    layer: int
+    eval: ProcrustesEval
+    p_heldout_r_rot_holm: float | None = None
+    p_heldout_centered_r_rot_holm: float | None = None
+
+
+@dataclass
+class ProcrustesProfile:
+    """Layerwise Base -> Target residual-stream orthogonal Procrustes geometry profile."""
+
+    model_base: str
+    model_target: str
+    family: str
+    n_layers: int
+    d_model: int
+    n_train_passages: int
+    n_test_passages: int
+    n_train_tokens: int
+    n_test_tokens: int
+    skip_bos: bool
+    n_permutations: int
+    seed: int
+    layers: list[LayerProcrustes]
+
+    def to_dict(self) -> dict[str, Any]:
+        return json_safe(asdict(self))
+
+
+def layerwise_procrustes_profile(
+    h_base,
+    h_target,
+    *,
+    train_texts: Sequence[str] | None = None,
+    test_texts: Sequence[str] | None = None,
+    layers: Sequence[int] | None = None,
+    skip_bos: bool = True,
+    n_permutations: int = 19,
+    batch_size: int | None = None,
+    ut_step: int | None = None,
+    seed: int = 0,
+) -> ProcrustesProfile:
+    """Run :func:`~assay.core.hooks.record_residual` on disjoint train/test passages and compute per-layer
+    minimum-norm orthogonal Procrustes geometry (in-sample & held-out, uncentered & centered, with drift-permutation
+    nulls and Holm-Bonferroni adjustment across layers).
+    """
+    if h_base.n_layers != h_target.n_layers or h_base.d_model != h_target.d_model:
+        raise ValueError(
+            f"models must share n_layers and d_model: base=({h_base.n_layers}, {h_base.d_model}) vs "
+            f"target=({h_target.n_layers}, {h_target.d_model})"
+        )
+    tr_txts = calibration_passages(12) if train_texts is None else [t for t in train_texts if isinstance(t, str) and t.strip()]
+    te_txts = evaluation_passages(12) if test_texts is None else [t for t in test_texts if isinstance(t, str) and t.strip()]
+    if not tr_txts:
+        raise ValueError("train_texts holds no text")
+    if not te_txts:
+        raise ValueError("test_texts holds no text")
+    layer_list = list(range(h_base.n_layers)) if layers is None else list(dict.fromkeys(int(l) for l in layers))
+    if not layer_list:
+        raise ValueError("layers is empty")
+
+    # Tokenize once with Base tokenizer so both models see exact same token sequences
+    tr_batch = h_base.model_inputs(tr_txts)
+    te_batch = h_base.model_inputs(te_txts)
+    rec_kw = dict(layers=layer_list, skip_bos=skip_bos, batch_size=batch_size, ut_step=ut_step)
+    rb_tr = record_residual(h_base, tr_batch, **rec_kw)
+    rt_tr = record_residual(h_target, tr_batch, **rec_kw)
+    rb_te = record_residual(h_base, te_batch, **rec_kw)
+    rt_te = record_residual(h_target, te_batch, **rec_kw)
+    m_tr, m_te = rb_tr["mask"], rb_te["mask"]
+    if not bool(m_tr.any()) or not bool(m_te.any()):
+        raise ValueError("no non-masked tokens remain after skip_bos; supply longer passages or set skip_bos=False")
+
+    rows: list[LayerProcrustes] = []
+    for L in layer_list:
+        ev = evaluate_procrustes(
+            rb_tr[L][m_tr].double().numpy(),
+            rt_tr[L][m_tr].double().numpy(),
+            rb_te[L][m_te].double().numpy(),
+            rt_te[L][m_te].double().numpy(),
+            n_permutations=n_permutations,
+            seed=int(seed) + int(L),
+        )
+        rows.append(LayerProcrustes(layer=int(L), eval=ev))
+
+    # Apply Holm-Bonferroni across all layers with defined held-out p-values
+    u_idx = [i for i, r in enumerate(rows) if r.eval.p_heldout_r_rot is not None]
+    if u_idx:
+        adj_u = holm_bonferroni([rows[i].eval.p_heldout_r_rot for i in u_idx])  # type: ignore[misc]
+        for i, q in zip(u_idx, adj_u):
+            rows[i].p_heldout_r_rot_holm = q
+    c_idx = [i for i, r in enumerate(rows) if r.eval.p_heldout_centered_r_rot is not None]
+    if c_idx:
+        adj_c = holm_bonferroni([rows[i].eval.p_heldout_centered_r_rot for i in c_idx])  # type: ignore[misc]
+        for i, q in zip(c_idx, adj_c):
+            rows[i].p_heldout_centered_r_rot_holm = q
+
+    return ProcrustesProfile(
+        model_base=h_base.name,
+        model_target=h_target.name,
+        family=h_base.family,
+        n_layers=h_base.n_layers,
+        d_model=h_base.d_model,
+        n_train_passages=len(tr_txts),
+        n_test_passages=len(te_txts),
+        n_train_tokens=int(m_tr.sum()),
+        n_test_tokens=int(m_te.sum()),
+        skip_bos=skip_bos,
+        n_permutations=int(n_permutations),
+        seed=int(seed),
+        layers=rows,
     )
