@@ -104,6 +104,10 @@ _EXPORTS: dict[str, str] = {
     "evaluate_procrustes": "assay.analysis.procrustes",
     "layerwise_procrustes_profile": "assay.analysis.procrustes",
     "ProcrustesProfile": "assay.analysis.procrustes",
+    # neuron discovery scanner
+    "scan_weight_neurons": "assay.analysis.scan",
+    "scan_contrastive_neurons": "assay.analysis.scan",
+    "scan_activation_outliers": "assay.analysis.scan",
 }
 
 __all__ = [
@@ -123,6 +127,7 @@ __all__ = [
     "summarize_weight_diff", "patch_weights", "full_weights_sha256", "TransplantAuditResult",
     "TransplantChainResult", "WeightDiffSummary", "fit_orthogonal_procrustes",
     "evaluate_procrustes", "layerwise_procrustes_profile", "ProcrustesProfile",
+    "scan_weight_neurons", "scan_contrastive_neurons", "scan_activation_outliers",
 ]
 
 assert set(__all__) == {"__version__", *_EXPORTS}
@@ -143,6 +148,11 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
         evaluate_procrustes,
         fit_orthogonal_procrustes,
         layerwise_procrustes_profile,
+    )
+    from assay.analysis.scan import (
+        scan_activation_outliers,
+        scan_contrastive_neurons,
+        scan_weight_neurons,
     )
     from assay.analysis.transplant import (
         TransplantAuditResult,

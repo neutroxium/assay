@@ -237,4 +237,12 @@ def test_scan_activation_outliers_detects_sink_heavy_tail_and_dead_neurons():
     json.dumps(res.to_dict(), allow_nan=False)
 
 
+def test_scan_public_exports():
+    import assay
+
+    for name in ("scan_weight_neurons", "scan_contrastive_neurons", "scan_activation_outliers"):
+        assert name in assay.__all__ and getattr(assay, name) is not None
+
+
+
 
