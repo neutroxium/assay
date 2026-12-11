@@ -712,3 +712,32 @@ def test_dtype_mismatch_refused_and_bf16_norm_matched_reports_realised():
     assert nmc["channels"]["mlp_down"]["diff_frob"] == nmc["realised_diff_frob"]["mlp_down"]
     assert nmc["realised_diff_frob"]["mlp_down"] < nmc["f_min"] * 0.99
     assert any("realised post-cast" in w for w in rb.warnings)
+
+
+def test_clone_rounded_bf16_and_bf16_grid_diff_diagnostic():
+    base = tiny_model("qwen3", seed=0, n_layers=2, d_model=32, d_mlp=64, dtype="float32")
+    sha0 = T.full_weights_sha256(base)
+    assert base.adapter.tied
+
+    # Rounding-only control preserves tied storage and leaves Base immutable
+    rounded = T.clone_rounded_bf16(base)
+    assert T.full_weights_sha256(base) == sha0
+    assert rounded.adapter.tied and rounded.name == f"{base.name}#bf16_round"
+    assert rounded.adapter.lm_head().weight.data_ptr() == rounded.adapter.embed().weight.data_ptr()
+    assert rounded.dtype == torch.float32
+
+    # Diagnostic flags pure bf16 rounding accurately
+    diag_rnd = T.bf16_grid_diff_diagnostic(base, rounded)
+    assert json.loads(json.dumps(diag_rnd, allow_nan=False)) == diag_rnd
+    assert diag_rnd["diff_frob"] > 0.0
+    assert diag_rnd["bf16_rounded_diff_frob"] == pytest.approx(0.0, abs=1e-12)
+    assert diag_rnd["target_on_bf16_grid_frac"] == 1.0
+    assert diag_rnd["base_on_bf16_grid_frac"] < 0.5
+    assert diag_rnd["mostly_bf16_rounding"] is True
+
+    # Genuine large diff survives bf16 rounding cleanly
+    b2, t2 = tiny_transplant_pair("qwen3", seed=0, n_layers=2, d_model=32, d_mlp=64, dtype="float32")
+    diag_real = T.bf16_grid_diff_diagnostic(b2, t2)
+    assert diag_real["diff_surviving_bf16_ratio"] > 0.95
+    assert diag_real["mostly_bf16_rounding"] is False
+    assert "mlp_down" in diag_real["per_component"]

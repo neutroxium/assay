@@ -30,6 +30,7 @@ proves both checkpoints are restored bit for bit. Final hidden rows are unembedd
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import math
 import re
@@ -61,6 +62,8 @@ __all__ = [
     "LayerDiff",
     "patch_weights",
     "full_weights_sha256",
+    "clone_rounded_bf16",
+    "bf16_grid_diff_diagnostic",
     "TransplantScorer",
     "Sufficiency",
     "Necessity",
@@ -511,6 +514,123 @@ def full_weights_sha256(h) -> str:
         d.update(f"{name}|{p.dtype}|{tuple(p.shape)}|".encode())
         d.update(t.view(torch.uint8).numpy().tobytes())
     return d.hexdigest()
+
+
+@torch.no_grad()
+def clone_rounded_bf16(h):
+    """Deep-copy ``h`` with every unique floating-point weight rounded through ``bfloat16`` and cast back.
+
+    Preserves tied embedding / ``lm_head`` storage, clears any hooks on the clone, and never modifies ``h``. Useful as
+    a quantization-noise control when comparing a float32 Base checkpoint against a bfloat16-trained Target.
+    """
+    from assay.core.model import ModelHandle
+    from assay.core.registry import Adapter
+
+    model = copy.deepcopy(h.model)
+    for m in model.modules():
+        m._forward_pre_hooks.clear()
+        m._forward_hooks.clear()
+        if hasattr(m, "_forward_hooks_with_kwargs"):
+            m._forward_hooks_with_kwargs.clear()
+            m._forward_pre_hooks_with_kwargs.clear()
+    was_tied = h.adapter.tied
+    ctl = ModelHandle(
+        model=model,
+        tokenizer=h.tokenizer,
+        name=f"{h.name}#bf16_round",
+        adapter=Adapter(h.adapter.spec, model),
+        device=h.device,
+        dtype=h.dtype,
+        max_length=h.max_length,
+        meta={**h.meta, "bf16_round_control": {"of": h.name}},
+    )
+    seen: set[int] = set()
+    for p in ctl.model.parameters():
+        ptr = p.data_ptr()
+        if ptr in seen:
+            continue
+        seen.add(ptr)
+        if p.is_floating_point():
+            p.data.copy_(p.data.to(torch.bfloat16).to(p.dtype))
+    if was_tied:
+        ctl.adapter.ensure_tied(True)
+    return ctl
+
+
+@torch.no_grad()
+def bf16_grid_diff_diagnostic(h_base, h_target, *, allow_dtype_mismatch: bool = False) -> dict[str, Any]:
+    """Diagnose how much of ``W_target - W_base`` sits on the ``bfloat16`` grid vs genuine post-rounding drift.
+
+    Computes exact float64 norms streamed in chunks (no full-model float64 copy) and breaks them down per atomic
+    component bucket.
+    """
+    check_compatible(h_base, h_target, allow_dtype_mismatch=allow_dtype_mismatch)
+    buckets = classify_parameters(h_base)
+    pt = dict(_unique_params(h_target))
+
+    def _empty() -> dict[str, Any]:
+        return {"n_params": 0, "b_on": 0, "t_on": 0, "d2": 0.0, "rd2": 0.0, "b_rnd2": 0.0}
+
+    tot = _empty()
+    per_b: dict[str, dict[str, Any]] = {}
+    for name, pb in _unique_params(h_base):
+        bucket, _ = buckets[name]
+        acc = per_b.setdefault(bucket, _empty())
+        fb = pb.detach().reshape(-1)
+        ft = pt[name].detach().reshape(-1)
+        n = fb.numel()
+        tot["n_params"] += n
+        acc["n_params"] += n
+        for i in range(0, n, _ELEM_CHUNK):
+            xb_raw = fb[i : i + _ELEM_CHUNK]
+            xt_raw = ft[i : i + _ELEM_CHUNK]
+            xb = xb_raw.double()
+            xt = xt_raw.double()
+            xb_bf = xb_raw.to(torch.bfloat16).double()
+            xt_bf = xt_raw.to(torch.bfloat16).double()
+            b_on = int((xb == xb_bf).sum())
+            t_on = int((xt == xt_bf).sum())
+            d = xt - xb
+            rd = xt_bf - xb_bf
+            br = xb_bf - xb
+            d2 = float((d * d).sum())
+            rd2 = float((rd * rd).sum())
+            br2 = float((br * br).sum())
+            for dst in (tot, acc):
+                dst["b_on"] += b_on
+                dst["t_on"] += t_on
+                dst["d2"] += d2
+                dst["rd2"] += rd2
+                dst["b_rnd2"] += br2
+
+    def _finish(s: dict[str, Any]) -> dict[str, Any]:
+        np_ = max(int(s["n_params"]), 1)
+        df = math.sqrt(s["d2"])
+        rdf = math.sqrt(s["rd2"])
+        brf = math.sqrt(s["b_rnd2"])
+        surv = rdf / max(df, DEN_FLOOR) if df > 0.0 else 0.0
+        rnd_ratio = brf / max(df, DEN_FLOOR) if df > 0.0 else 0.0
+        b_frac = s["b_on"] / np_
+        t_frac = s["t_on"] / np_
+        mostly = bool(
+            df > DEN_FLOOR
+            and (rdf <= DEN_FLOOR or (t_frac >= 0.999 and b_frac < 0.999 and rnd_ratio >= 0.9))
+        )
+        return {
+            "n_params": int(s["n_params"]),
+            "base_on_bf16_grid_frac": b_frac,
+            "target_on_bf16_grid_frac": t_frac,
+            "diff_frob": df,
+            "bf16_rounded_diff_frob": rdf,
+            "base_bf16_rounding_frob": brf,
+            "diff_surviving_bf16_ratio": surv,
+            "rounding_to_diff_ratio": rnd_ratio,
+            "mostly_bf16_rounding": mostly,
+        }
+
+    out = _finish(tot)
+    out["per_component"] = {k: _finish(v) for k, v in sorted(per_b.items())}
+    return json_safe(out)
 
 
 # ============================================================================ scoring
