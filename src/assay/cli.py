@@ -552,30 +552,72 @@ _VERIFY_REF_RE = re.compile(r"^\s*L(?P<layer>\d+)\s*(?:[/:]\s*)?N(?P<neurons>.+?
 
 
 def _cmd_verify(args: argparse.Namespace) -> int:
-    from assay.analysis.verify import Procedure, check_range, equality_check, parse_neurons, run_procedure
+    from assay.analysis.audit import parse_recipe
+    from assay.analysis.verify import (
+        Procedure,
+        _prepare_recipe,
+        check_range,
+        equality_check,
+        parse_neurons,
+        recipe_equality_check,
+        run_procedure,
+        run_recipe_procedure,
+    )
 
     m = _VERIFY_REF_RE.match(args.ref)
-    if m is None:
-        raise CLIError(f"cannot parse {args.ref!r}; expected like 'L10 N5' or 'L10 N5,9,12-15'")
-    try:
-        neurons = parse_neurons(m.group("neurons"))
-    except ValueError as e:
-        raise CLIError(f"neurons: {e}") from None
-    if args.mode == "mean":
-        if args.value is not None:
-            raise CLIError("--mode mean replaces activations with their mean; drop --value")
-        value = None
-    else:
-        value = 1.0 if args.value is None else args.value
-    proc = Procedure(layer=int(m.group("layer")), neurons=neurons, mode=args.mode, value=value)
+    proc = None
+    recipe_spec = None
+    neuron_err: ValueError | None = None
+    if m is not None:
+        try:
+            neurons = parse_neurons(m.group("neurons"))
+            if args.mode == "mean":
+                if args.value is not None:
+                    raise CLIError("--mode mean replaces activations with their mean; drop --value")
+                value = None
+            else:
+                value = 1.0 if args.value is None else args.value
+            proc = Procedure(layer=int(m.group("layer")), neurons=neurons, mode=args.mode, value=value)
+        except ValueError as e:
+            neuron_err = e
+
+    if proc is None:
+        try:
+            recipe_spec = parse_recipe(args.ref)
+        except (ValueError, TypeError):
+            if neuron_err is not None:
+                raise CLIError(f"neurons: {neuron_err}") from None
+            raise CLIError(
+                f"cannot parse {args.ref!r}; expected like 'L10 N5', 'L10 N5,9,12-15', or 'L0 N3 +1 L2 N5 -0.5'"
+            ) from None
+        if args.mode != "add" or args.value is not None:
+            raise CLIError("multi-layer recipe syntax carries its own signed add doses; drop --mode and --value")
+
     texts = _texts(args)
     h = _load(args)
-    try:
-        check_range(h, proc)
-    except ValueError as e:
-        raise CLIError(str(e)) from None
-    eq = equality_check(h, proc, texts)
-    pr = run_procedure(h, proc, texts, n_controls=args.n_controls, seed=args.seed) if args.n_controls else None
+    if proc is not None:
+        try:
+            check_range(h, proc)
+        except ValueError as e:
+            raise CLIError(str(e)) from None
+        eq = equality_check(h, proc, texts)
+        pr = run_procedure(h, proc, texts, n_controls=args.n_controls, seed=args.seed) if args.n_controls else None
+        ctl_label = "random same-size same-layer edits"
+    else:
+        assert recipe_spec is not None
+        _warn_mismatch(args, recipe_spec.model, h)
+        try:
+            recipe_spec = _prepare_recipe(h, recipe_spec)
+        except ValueError as e:
+            raise CLIError(str(e)) from None
+        eq = recipe_equality_check(h, recipe_spec, texts)
+        pr = (
+            run_recipe_procedure(h, recipe_spec, texts, n_controls=args.n_controls, seed=args.seed)
+            if args.n_controls
+            else None
+        )
+        ctl_label = "random matched multi-layer edits"
+
     ok = bool(eq.equal and eq.restored)
     lines = [f"Verify {eq.procedure} on {_model_label(args, h)} ({eq.dtype})",
              f"  hook == compiled weights: {'YES' if eq.equal else 'NO'} (max |logit diff| {eq.max_abs_diff:.3e}, "
@@ -585,10 +627,16 @@ def _cmd_verify(args: argparse.Namespace) -> int:
              "  changed while compiled: " + "; ".join(eq.changed)]
     if pr is not None:
         lines.append(f"  edit KL {pr.kl:.4g}, delta loss {pr.delta_loss:+.4g}; rank {pr.rank} of {pr.n_controls + 1} "
-                     f"against random same-size same-layer edits, p = {pr.p:.3g}")
+                     f"against {ctl_label}, p = {pr.p:.3g}")
     lines += ["", eq.caveat()] + ([pr.caveat()] if pr is not None else [])
-    payload = {"procedure": eq.procedure, "verified": ok, "equality": asdict(eq),
-               "controls": None if pr is None else {**asdict(pr), "delta_loss": pr.delta_loss}}
+    payload: dict[str, Any] = {
+        "procedure": eq.procedure,
+        "verified": ok,
+        "equality": asdict(eq),
+        "controls": None if pr is None else {**asdict(pr), "delta_loss": pr.delta_loss},
+    }
+    if recipe_spec is not None:
+        payload["recipe"] = recipe_spec.to_dict()
     _emit(args, payload, "\n".join(lines))
     if not ok:
         print(f"assay verify: verification FAILED ({'logits differ' if not eq.equal else 'weights not restored'})",
@@ -1366,7 +1414,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     vf = sub.add_parser("verify", help="compile a neuron procedure into down_proj; prove hook == weights and "
                                        "bit-for-bit SHA-256 restoration")
-    vf.add_argument("ref", help='layer and neurons, e.g. "L10 N5" or "L10 N5,9,12-15"')
+    vf.add_argument("ref", help='layer and neurons ("L10 N5", "L10 N5,9,12-15") or a multi-layer recipe '
+                                '("L0 N3 +1 L2 N5 -0.5")')
     vf.add_argument("--mode", choices=["add", "mul", "clamp", "mean"], default="add")
     vf.add_argument("--value", type=_finite_float, default=None,
                     help="add: dose in residual-norm units; mul: factor; clamp: raw activation (default 1; none for "

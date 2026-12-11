@@ -328,6 +328,33 @@ def test_trajectory_cli_clean_steered_and_token_grid(capsys):
     _fails(capsys, ["trajectory", "--recipe", "garbage", "--tiny"], "cannot parse", code=2)
 
 
+def test_verify_cli_multi_layer_recipe_and_backwards_compatibility(capsys):
+    # Multi-layer recipe string compiles all touched layers and runs matched multi-layer controls
+    d = _json(
+        capsys,
+        [
+            "verify", "L0 N3 +1 L2 N5 -0.5", "--n-controls", "3",
+            "--text", "The river rose over its banks today.", "--tiny", "--json",
+        ],
+    )
+    assert d["verified"] is True
+    assert d["procedure"] == "L0N3+1 L2N5-0.5"
+    assert d["recipe"]["canonical"] == "L0N3+1 L2N5-0.5"
+    assert d["equality"]["equal"] is True and d["equality"]["restored"] is True
+    assert d["controls"]["n_controls"] == 3 if "n_controls" in d["controls"] else len(d["controls"]["control_kl"]) == 3
+
+    # Reject conflicting --mode / --value with multi-layer recipe
+    _fails(capsys, ["verify", "L0 N3 +1 L2 N5 -0.5", "--mode", "mul", "--tiny"], "signed add doses", code=2)
+    _fails(capsys, ["verify", "L0 N3 +1 L2 N5 -0.5", "--value", "2.0", "--tiny"], "signed add doses", code=2)
+
+    # Classic single-layer selector syntax remains 100% compatible
+    ds = _json(
+        capsys,
+        ["verify", "L1 N5,9", "--mode", "add", "--value", "0.5", "--n-controls", "0", "--tiny", "--json"],
+    )
+    assert ds["verified"] is True and ds["controls"] is None and "recipe" not in ds
+
+
 def test_version_is_in_sync_everywhere():
     import tomllib
     from pathlib import Path
