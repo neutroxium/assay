@@ -56,6 +56,7 @@ post-intervention activations, whatever the nesting order.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
@@ -71,6 +72,7 @@ __all__ = [
     "NeuronRef",
     "Intervention",
     "ResidAdd",
+    "ResidProjectOut",
     "record",
     "intervene",
     "neuron_dose_scale",
@@ -237,6 +239,24 @@ class ResidAdd:
     def __post_init__(self) -> None:
         if self.units not in ("resid", "raw"):
             raise ValueError("units must be 'resid' or 'raw'")
+
+
+@dataclass
+class ResidProjectOut:
+    """Project a direction ``u = direction / ||direction||`` out of the residual stream after ``layer``.
+
+    Applies ``x <- x - strength * (x . u) * u`` (``strength=1.0`` erases the component along ``u`` so ``x . u == 0``;
+    ``strength=2.0`` reflects across the orthogonal hyperplane). Supports ``positions`` including :class:`PositionGate`.
+    """
+
+    layer: int
+    direction: torch.Tensor | np.ndarray | Sequence[float]
+    positions: Any = None
+    strength: float = 1.0
+
+    def __post_init__(self) -> None:
+        if isinstance(self.strength, bool) or not (isinstance(self.strength, (int, float)) and math.isfinite(self.strength)):
+            raise ValueError(f"strength must be a finite number, got {self.strength!r}")
 
 
 # ----------------------------------------------------------------------- helpers
@@ -421,7 +441,7 @@ def _apply(x: torch.Tensor, prep: _Prepared, pm: torch.Tensor | None) -> torch.T
 
 
 def _norm_items(items: Any) -> list:
-    if isinstance(items, (Intervention, ResidAdd, NeuronRef)):
+    if isinstance(items, (Intervention, ResidAdd, ResidProjectOut, NeuronRef)):
         items = [items]
     out = []
     for it in items:
@@ -429,17 +449,17 @@ def _norm_items(items: Any) -> list:
             it = it.intervention()
         if isinstance(it, str):
             it = NeuronRef.parse(it).intervention()
-        if not isinstance(it, (Intervention, ResidAdd)):
-            raise TypeError(f"intervene() takes Intervention / ResidAdd / NeuronRef, got {type(it)}")
+        if not isinstance(it, (Intervention, ResidAdd, ResidProjectOut)):
+            raise TypeError(f"intervene() takes Intervention / ResidAdd / ResidProjectOut / NeuronRef, got {type(it)}")
         out.append(it)
     return out
 
 
 @contextmanager
 def intervene(h: ModelHandle, interventions: Any, store: Any = None) -> Iterator[ModelHandle]:
-    """Context manager applying neuron interventions and residual additions.
+    """Context manager applying neuron interventions and residual-stream edits.
 
-    ``interventions``: an Intervention / ResidAdd / NeuronRef (or "L10 N7757 +1.3"
+    ``interventions``: an Intervention / ResidAdd / ResidProjectOut / NeuronRef (or "L10 N7757 +1.3"
     string, treated as an ``add`` of its value), or a list of them; any number of
     layers and neurons. ``store``: ActivationStore (or ``{layer: means}``) for
     ``mode="mean"`` without an explicit value. Yields ``h``.
@@ -447,21 +467,41 @@ def intervene(h: ModelHandle, interventions: Any, store: Any = None) -> Iterator
     items = _norm_items(interventions)
     p = next(h.model.parameters())
     by_layer: dict[int, list[_Prepared]] = {}
-    resid: dict[int, list[tuple[torch.Tensor, Any]]] = {}
+    resid: dict[int, list[tuple[str, Any, Any]]] = {}
     from .norms import residual_unit
 
     # everything that may run a calibration forward happens BEFORE hooks exist
     for it in items:
         if isinstance(it, Intervention):
             by_layer.setdefault(it.layer, []).append(_prepare(h, it, store))
-        else:
+        elif isinstance(it, ResidAdd):
+            if not 0 <= it.layer < h.n_layers:
+                raise IndexError(f"ResidAdd layer {it.layer} out of range [0, {h.n_layers})")
             v = torch.as_tensor(np.asarray(it.vector) if not torch.is_tensor(it.vector) else it.vector)
             v = v.detach().to(device=p.device, dtype=p.dtype)
             if v.shape[-1] != h.d_model:
                 raise ValueError(f"ResidAdd vector has dim {v.shape[-1]}, expected d_model={h.d_model}")
             if it.units == "resid":
                 v = (_hp(v) / _hp(v).norm().clamp_min(1e-12) * residual_unit(h, it.layer)).to(v.dtype)
-            resid.setdefault(it.layer, []).append((v * it.scale, it.positions))
+            resid.setdefault(it.layer, []).append(("add", v * it.scale, it.positions))
+        else:  # ResidProjectOut
+            if not 0 <= it.layer < h.n_layers:
+                raise IndexError(f"ResidProjectOut layer {it.layer} out of range [0, {h.n_layers})")
+            raw_u = torch.as_tensor(
+                np.asarray(it.direction, dtype=np.float64) if not torch.is_tensor(it.direction) else it.direction
+            ).detach()
+            if raw_u.dim() != 1 or raw_u.shape[0] != h.d_model:
+                raise ValueError(
+                    f"ResidProjectOut direction must be 1-D of length d_model={h.d_model}, got {tuple(raw_u.shape)}"
+                )
+            u_hp = _hp(raw_u.to(device=p.device, dtype=p.dtype))
+            if not bool(torch.isfinite(u_hp).all()):
+                raise ValueError("ResidProjectOut direction must be finite")
+            norm = float(u_hp.norm())
+            if norm <= 1e-12:
+                raise ValueError("ResidProjectOut direction must have non-zero norm")
+            u = u_hp / norm
+            resid.setdefault(it.layer, []).append(("project_out", (u, float(it.strength)), it.positions))
 
     handles = []
 
@@ -481,16 +521,24 @@ def intervene(h: ModelHandle, interventions: Any, store: Any = None) -> Iterator
 
         return pre_hook
 
-    def make_post(adds: list[tuple[torch.Tensor, Any]]):
+    def make_post(ops: list[tuple[str, Any, Any]]):
         def post_hook(module, args, output):
             if _is_suspended(h):
                 return None
             hs = output[0] if isinstance(output, tuple) else output
             B, T = hs.shape[0], hs.shape[1]
-            for vec, positions in adds:
-                d = vec.to(dtype=hs.dtype, device=hs.device)
+            for kind, payload, positions in ops:
                 pm = position_mask(h, positions, B, T, hs.device)
-                hs = hs + (d if pm is None else d * pm[..., None].to(hs.dtype))
+                if kind == "add":
+                    d = payload.to(dtype=hs.dtype, device=hs.device)
+                    hs = hs + (d if pm is None else d * pm[..., None].to(hs.dtype))
+                else:  # project_out
+                    u_hp, strength = payload
+                    hs_hp = _hp(hs)
+                    u = u_hp.to(dtype=hs_hp.dtype, device=hs.device)
+                    proj = (hs_hp @ u)[..., None] * u
+                    new = (hs_hp - strength * proj).to(hs.dtype)
+                    hs = new if pm is None else torch.where(pm[..., None], new, hs)
             if isinstance(output, tuple):
                 return (hs,) + tuple(output[1:])
             return hs
@@ -500,8 +548,8 @@ def intervene(h: ModelHandle, interventions: Any, store: Any = None) -> Iterator
     try:
         for layer, preps in by_layer.items():
             handles.append(h.adapter.down_proj(layer).register_forward_pre_hook(make_pre(preps), prepend=True))
-        for layer, adds in resid.items():
-            handles.append(h.adapter.layer(layer).register_forward_hook(make_post(adds), prepend=True))
+        for layer, ops in resid.items():
+            handles.append(h.adapter.layer(layer).register_forward_hook(make_post(ops), prepend=True))
         yield h
     finally:
         for hd in handles:

@@ -18,6 +18,7 @@ _EXPORTS = {
     "intervene": "hooks",
     "Intervention": "hooks",
     "ResidAdd": "hooks",
+    "ResidProjectOut": "hooks",
     "NeuronRef": "hooks",
     "PositionGate": "hooks",
     "ConditionRunner": "engine",

@@ -4,7 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from assay.core.hooks import Intervention, ResidAdd, intervene, neuron_dose_scale, record
+from assay.core.hooks import Intervention, PositionGate, ResidAdd, ResidProjectOut, intervene, neuron_dose_scale, record
 from assay.core.norms import residual_unit
 from assay.core.testing import TINY_FAMILIES
 
@@ -208,3 +208,68 @@ def test_post_mlp_norm_detection(make_tiny):
     assert make_tiny("gemma2").adapter.has_post_mlp_norm
     assert make_tiny("olmo").adapter.has_post_mlp_norm  # tiny olmo is OLMo2
     assert not make_tiny("qwen3").adapter.has_post_mlp_norm
+
+
+@pytest.mark.parametrize("family", CORE)
+def test_resid_project_out_orthogonality_idempotence_and_position_gate(make_tiny, family):
+    h = make_tiny(family)
+    L = 0
+    g = torch.Generator().manual_seed(17)
+    d = torch.randn(h.d_model, generator=g, dtype=torch.float64) * 3.5  # intentionally unnormalized
+    u = d / d.norm()
+
+    # Baseline residual has non-trivial projection onto u
+    base_res = record(h, TEXTS, layers=[], resid=[L])
+    m = base_res["mask"]
+    base_proj = (base_res["resid"][L][m].double() @ u)
+    assert float(base_proj.abs().max()) > 1e-2
+
+    # Project out removes u component cleanly and matches exact formula x - (x.u)u
+    with intervene(h, ResidProjectOut(L, d)):
+        erased = record(h, TEXTS, layers=[], resid=[L])
+        logits_once = h.forward(TEXTS)
+    erased_proj = (erased["resid"][L][m].double() @ u)
+    assert float(erased_proj.abs().max()) < 1e-5  # record() casts to float32
+    want_r = base_res["resid"][L][m].double() - base_proj[:, None] * u
+    torch.testing.assert_close(erased["resid"][L][m].double(), want_r, atol=1e-5, rtol=1e-5)
+
+    # Idempotence & scale invariance: applying twice or with unit u yields identical logits in float64
+    with intervene(h, [ResidProjectOut(L, u), ResidProjectOut(L, d)]):
+        logits_twice = h.forward(TEXTS)
+    torch.testing.assert_close(_real(logits_once, h), _real(logits_twice, h), atol=1e-11, rtol=1e-11)
+
+    # strength=0 is a no-op; strength=2 reflects across orthogonal hyperplane
+    clean_logits = h.forward(TEXTS)
+    with intervene(h, ResidProjectOut(L, u, strength=0.0)):
+        logits_s0 = h.forward(TEXTS)
+    torch.testing.assert_close(_real(logits_s0, h), _real(clean_logits, h), atol=1e-12, rtol=0)
+    with intervene(h, ResidProjectOut(L, u, strength=2.0)):
+        refl = record(h, TEXTS, layers=[], resid=[L])
+    torch.testing.assert_close(refl["resid"][L][m].double() @ u, -base_proj, atol=1e-5, rtol=1e-5)
+
+    # PositionGate restricts erasure to gated positions only
+    gate = PositionGate("prefix_only", prompt_lens=2, skip_bos=True)
+    with intervene(h, ResidProjectOut(L, u, positions=gate)):
+        gated = record(h, TEXTS, layers=[], resid=[L])
+    # Position 0 (BOS) and positions >= 2 untouched; position 1 erased
+    torch.testing.assert_close(gated["resid"][L][:, 0], base_res["resid"][L][:, 0], atol=1e-6, rtol=0)
+    assert float((gated["resid"][L][:, 1].double() @ u).abs().max()) < 1e-5
+    torch.testing.assert_close(gated["resid"][L][:, 2:], base_res["resid"][L][:, 2:], atol=1e-6, rtol=0)
+
+
+def test_resid_project_out_validation(make_tiny):
+    h = make_tiny("qwen3")
+    with pytest.raises(ValueError, match="non-zero"):
+        with intervene(h, ResidProjectOut(0, torch.zeros(h.d_model))):
+            pass
+    with pytest.raises(ValueError, match="finite"):
+        with intervene(h, ResidProjectOut(0, [float("nan")] + [0.0] * (h.d_model - 1))):
+            pass
+    with pytest.raises(ValueError, match="1-D"):
+        with intervene(h, ResidProjectOut(0, torch.ones(h.d_model + 1))):
+            pass
+    with pytest.raises(IndexError):
+        with intervene(h, ResidProjectOut(h.n_layers, torch.ones(h.d_model))):
+            pass
+    with pytest.raises(ValueError, match="strength"):
+        ResidProjectOut(0, torch.ones(h.d_model), strength=float("inf"))

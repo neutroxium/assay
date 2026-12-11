@@ -29,6 +29,7 @@ _EXPORTS: dict[str, str] = {
     "intervene": "assay.core.hooks",
     "Intervention": "assay.core.hooks",
     "ResidAdd": "assay.core.hooks",
+    "ResidProjectOut": "assay.core.hooks",
     "PositionGate": "assay.core.hooks",
     "NeuronRef": "assay.core.hooks",
     "residual_unit": "assay.core.norms",
@@ -94,7 +95,7 @@ _EXPORTS: dict[str, str] = {
 
 __all__ = [
     "__version__", "load_model", "wrap_model", "apply_lora_adapter", "ModelHandle", "tiny_model", "make_control", "record", "intervene", "Intervention",
-    "ResidAdd", "PositionGate", "NeuronRef", "residual_unit", "residual_norms", "Corpus", "ActivationStore",
+    "ResidAdd", "ResidProjectOut", "PositionGate", "NeuronRef", "residual_unit", "residual_norms", "Corpus", "ActivationStore",
     "ConditionRunner", "kl_rows", "entropy_rows", "jensen_shannon_rows", "tv_distance_rows", "topk_overlap_rows",
     "rank_shift_rows", "top1_flip_rows", "empirical_p_upper", "empirical_p_lower", "empirical_p_two_sided",
     "holm_bonferroni", "benjamini_hochberg", "bootstrap_ci", "bootstrap_diff_ci", "cohens_d", "cliffs_delta",
@@ -141,7 +142,15 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
         topk_overlap_rows,
         tv_distance_rows,
     )
-    from assay.core.hooks import Intervention, NeuronRef, PositionGate, ResidAdd, intervene, record
+    from assay.core.hooks import (
+        Intervention,
+        NeuronRef,
+        PositionGate,
+        ResidAdd,
+        ResidProjectOut,
+        intervene,
+        record,
+    )
     from assay.core.model import ModelHandle, apply_lora_adapter, load_model, wrap_model
     from assay.core.norms import residual_norms, residual_unit
     from assay.core.stats import (
