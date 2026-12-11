@@ -64,8 +64,8 @@ saved result file opened, compared, or exported through the page.
   derived fields (`PreregSpec`; tamper-evident when `spec_sha256` is recorded externally). `assay cache clear` requires
   explicit `--yes`, preflights every known cache subdirectory (`resid_norms`, `corpus`) atomically before deletion,
   and refuses symlinks, Windows junctions, filesystem roots, and `$HOME`. Markdown reports collapse newlines and
-  neutralize raw HTML tag openers (`<`), Markdown link/image openers (`](`), and leading block markers in interpolated
-  payload fields, titles, warnings, and caveats; standalone HTML reports (`assay report --format html` and
+  neutralize raw HTML tag openers (`<`), Markdown link/image brackets (`[` and `]`), and leading block/list markers in
+  interpolated payload fields, titles, warnings, and caveats; standalone HTML reports (`assay report --format html` and
   `/api/report`) escape every data string via `html.escape(..., quote=True)`, include a strict
   `Content-Security-Policy` `<meta>` tag, and emit zero `<script>` tags and zero external URLs.
 - **No telemetry.** Assay sends nothing anywhere. It uses the network only when Hugging Face libraries download a

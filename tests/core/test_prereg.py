@@ -374,12 +374,28 @@ def test_prereg_all_14_verbs_pass_end_to_end_via_cli(capsys, tmp_path: Path):
     assert cli.main(["prereg", "check", str(osc_wrong), str(tmp_path / "oscilloscope_res.json")]) == 1
     capsys.readouterr()
 
+    # Oscilloscope missing or invalid pole must fail instead of defaulting to '+'
+    osc_data = json.loads((tmp_path / "oscilloscope_res.json").read_text(encoding="utf-8"))
+    osc_spec = PreregSpec(verb="oscilloscope", model=osc_data["model"], recipe="L1 N5 +", n_controls=0, seed=0)
+    for bad_pole in (None, "neg"):
+        bad_osc = dict(osc_data)
+        if bad_pole is None:
+            bad_osc.pop("pole", None)
+        else:
+            bad_osc["pole"] = bad_pole
+        assert verify_result_against_prereg(bad_osc, osc_spec).passed is False
+
     ver_wrong = tmp_path / "ver_wrong.json"
     assert cli.main(["prereg", "create", "--verb", "verify", "--model", "tiny-qwen3-s0",
                      "--recipe", "L1 N6", "--n-controls", "1", "--seed", "0", "--out", str(ver_wrong)]) == 0
     capsys.readouterr()
     assert cli.main(["prereg", "check", str(ver_wrong), str(tmp_path / "verify_res.json")]) == 1
     capsys.readouterr()
+
+    # Full verify procedure normalizes float formatting ('1.0' == '1')
+    ver_data = json.loads((tmp_path / "verify_res.json").read_text(encoding="utf-8"))
+    ver_float_spec = PreregSpec(verb="verify", model=ver_data["model"], recipe="L1 N5 add 1.0", n_controls=1, seed=0)
+    assert verify_result_against_prereg(ver_data, ver_float_spec).passed is True
 
     # Audit n_mixtures below frozen n_controls floor is caught as a deviation
     audit_res_dict = json.loads((tmp_path / "audit_res.json").read_text(encoding="utf-8"))

@@ -300,13 +300,63 @@ def compare_runs(
     fa = _flatten(da)
     fb = _flatten(db)
     all_keys = sorted(set(fa) | set(fb))
-    shared_keys = sorted(set(fa) & set(fb))
 
     setting_diffs: list[FieldDiff] = []
     verdict_changes: list[FieldDiff] = []
     metric_diffs: list[MetricDiff] = []
 
+    def _compare_scalar_pair(name: str, a_val: Any, b_val: Any) -> None:
+        num_a, num_b = _is_numeric_scalar(a_val), _is_numeric_scalar(b_val)
+        if num_a and not num_b:
+            _strict_finite_float(a_val, name)
+            setting_diffs.append(FieldDiff(field=name, a=a_val, b=b_val))
+            return
+        if num_b and not num_a:
+            _strict_finite_float(b_val, name)
+            setting_diffs.append(FieldDiff(field=name, a=a_val, b=b_val))
+            return
+        if not (num_a and num_b):
+            if a_val != b_val:
+                setting_diffs.append(FieldDiff(field=name, a=a_val, b=b_val))
+            return
+        a_f = _strict_finite_float(a_val, name)
+        b_f = _strict_finite_float(b_val, name)
+        delta = b_f - a_f
+        abs_d = abs(delta)
+        denom = max(abs(a_f), abs(b_f), 1e-12)
+        rel_d = 0.0 if abs_d == 0.0 else abs_d / denom
+        if not (math.isfinite(delta) and math.isfinite(rel_d)):
+            raise ValueError(f"metric {name!r} difference overflows float64 ({a_f!r} vs {b_f!r})")
+        within = abs_d <= atol_f + rtol_f * max(abs(a_f), abs(b_f))
+        sign_flip = bool((a_f > atol_f and b_f < -atol_f) or (a_f < -atol_f and b_f > atol_f))
+        metric_diffs.append(
+            MetricDiff(
+                name=name,
+                a=a_f,
+                b=b_f,
+                delta=delta,
+                rel_delta=rel_d,
+                sign_changed=sign_flip,
+                within_tol=within,
+            )
+        )
+
+    def _validate_numeric_value(name: str, val: Any) -> bool:
+        """Validate all numeric leaves (scalar or list) against overflow; return True if any numeric leaf exists."""
+        if _is_numeric_scalar(val):
+            _strict_finite_float(val, name)
+            return True
+        if isinstance(val, list):
+            has_num = False
+            for idx, item in enumerate(val):
+                if _validate_numeric_value(f"{name}[{idx}]", item):
+                    has_num = True
+            return has_num
+        return False
+
     for k in all_keys:
+        in_a = k in fa
+        in_b = k in fb
         va = fa.get(k)
         vb = fb.get(k)
         if k in _SETTING_KEYS or k.startswith("settings."):
@@ -316,53 +366,43 @@ def compare_runs(
         if (
             k in _VERDICT_KEYS
             or k.startswith(("verdict_flags.", "privilege_gate_checks."))
-            or (k in fa and k in fb and isinstance(va, bool) and isinstance(vb, bool))
+            or (in_a and in_b and isinstance(va, bool) and isinstance(vb, bool))
         ):
             if va != vb:
                 verdict_changes.append(FieldDiff(field=k, a=va, b=vb))
-            continue
-
-    for k in shared_keys:
-        if k in _SETTING_KEYS or k in _VERDICT_KEYS:
             continue
         if any(k == p or k.startswith(p) for p in _SKIP_METRIC_PREFIXES):
             continue
         leaf = k.rsplit(".", 1)[-1]
         if leaf in _SKIP_METRIC_LEAF_NAMES:
             continue
-        va, vb = fa[k], fb[k]
-        num_a, num_b = _is_numeric_scalar(va), _is_numeric_scalar(vb)
-        if not (num_a or num_b):
+
+        if not (in_a and in_b):
+            present = va if in_a else vb
+            if _validate_numeric_value(k, present):
+                setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
             continue
-        if num_a and not num_b:
-            _strict_finite_float(va, k)
-            setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
+
+        if isinstance(va, list) and isinstance(vb, list):
+            has_a = _validate_numeric_value(k, va)
+            has_b = _validate_numeric_value(k, vb)
+            if not (has_a or has_b):
+                continue
+            if len(va) != len(vb):
+                setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
+                continue
+            for idx, (ea, eb) in enumerate(zip(va, vb)):
+                _compare_scalar_pair(f"{k}[{idx}]", ea, eb)
             continue
-        if num_b and not num_a:
-            _strict_finite_float(vb, k)
-            setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
+
+        if isinstance(va, list) or isinstance(vb, list):
+            has_num = _validate_numeric_value(k, va) or _validate_numeric_value(k, vb)
+            if has_num:
+                setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
             continue
-        a_f = _strict_finite_float(va, k)
-        b_f = _strict_finite_float(vb, k)
-        delta = b_f - a_f
-        abs_d = abs(delta)
-        denom = max(abs(a_f), abs(b_f), 1e-12)
-        rel_d = 0.0 if abs_d == 0.0 else abs_d / denom
-        if not (math.isfinite(delta) and math.isfinite(rel_d)):
-            raise ValueError(f"metric {k!r} difference overflows float64 ({a_f!r} vs {b_f!r})")
-        within = abs_d <= atol_f + rtol_f * max(abs(a_f), abs(b_f))
-        sign_flip = bool((a_f > atol_f and b_f < -atol_f) or (a_f < -atol_f and b_f > atol_f))
-        metric_diffs.append(
-            MetricDiff(
-                name=k,
-                a=a_f,
-                b=b_f,
-                delta=delta,
-                rel_delta=rel_d,
-                sign_changed=sign_flip,
-                within_tol=within,
-            )
-        )
+
+        if _is_numeric_scalar(va) or _is_numeric_scalar(vb):
+            _compare_scalar_pair(k, va, vb)
 
     metric_diffs.sort(key=lambda m: (m.within_tol, -abs(m.delta), m.name))
     max_abs = max((abs(m.delta) for m in metric_diffs), default=0.0)

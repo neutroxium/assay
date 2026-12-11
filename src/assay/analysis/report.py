@@ -85,7 +85,8 @@ def detect_report_kind(data: Mapping[str, Any]) -> str:
     return inferred if inferred is not None else "unknown"
 
 
-_BLOCK_PREFIX_RE = re.compile(r"^([ \t]*)([#>*+\-|`])")
+_BLOCK_PREFIX_RE = re.compile(r"^([ \t]*)([#>*+\-|`~_=])")
+_ORDERED_LIST_RE = re.compile(r"^([ \t]*)(\d+)([.)])")
 
 
 class _RenderCtx:
@@ -94,31 +95,39 @@ class _RenderCtx:
     def __init__(self, *, escape_html: bool) -> None:
         self.escape_html = escape_html
 
-    def _clean(self, s: str) -> str:
+    def _clean(self, s: str, *, escape_brackets: bool = True) -> str:
         s = re.sub(r"[\r\n]+", " ", s)
         if self.escape_html:
-            # Escaping every '<' makes raw HTML tag open impossible under CommonMark/GFM/HTML5 while keeping
-            # ASCII arrows ('->') and inequalities ('>=') readable in plain Markdown; neutralize Markdown links '](',
-            # and escape line-leading '>'.
-            s = s.replace("<", "&lt;").replace("](", r"]\(")
+            # Escaping '<' blocks raw HTML tag openers under CommonMark/GFM/HTML5; escaping '[' and ']' blocks
+            # inline and reference-style Markdown links/images ('[x](url)', '[r]: url', '![x][r]') while keeping
+            # ASCII arrows ('->') and inequalities ('>=') readable in plain Markdown.
+            s = s.replace("<", "&lt;")
+            if escape_brackets:
+                s = s.replace("\\", "\\\\").replace("[", r"\[").replace("]", r"\]")
+            else:
+                s = s.replace("](", r"]\(")
             s = re.sub(r"(?m)^([ \t]*)>", r"\1&gt;", s)
         return s
 
     def text(self, v: Any) -> str:
-        return self._clean(str(v))
+        return self._clean(str(v), escape_brackets=True)
 
     def block(self, v: Any) -> str:
-        s = self._clean(str(v)).strip()
+        s = self._clean(str(v), escape_brackets=True).strip()
         if self.escape_html and s:
             m = _BLOCK_PREFIX_RE.match(s)
             if m:
                 lead, ch = m.group(1), m.group(2)
                 repl = "&gt;" if ch == ">" else ("'" if ch == "`" else f"\\{ch}")
                 s = f"{lead}{repl}{s[m.end():]}"
+            else:
+                om = _ORDERED_LIST_RE.match(s)
+                if om:
+                    s = f"{om.group(1)}{om.group(2)}\\{om.group(3)}{s[om.end():]}"
         return s
 
     def code(self, v: Any) -> str:
-        s = self._clean(str(v)).replace("`", "'")
+        s = self._clean(str(v), escape_brackets=False).replace("`", "'")
         return f"`{s}`"
 
     def fmt(self, v: Any, digits: int = 4) -> str:
@@ -134,7 +143,7 @@ class _RenderCtx:
             if abs(v) < 1e-3 or abs(v) >= 1e4:
                 return f"{v:.{digits}g}"
             return f"{v:.{digits}f}"
-        return self._clean(str(v)).replace("|", r"\|")
+        return self._clean(str(v), escape_brackets=True).replace("|", r"\|")
 
     def table(self, headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> str:
         if not rows:
@@ -153,7 +162,7 @@ def _append_warnings_caveat(ctx: _RenderCtx, lines: list[str], data: Mapping[str
     if isinstance(warns, list) and warns:
         lines += ["", "## Warnings", ""]
         for w in warns:
-            lines.append(f"- {ctx.text(w)}")
+            lines.append(f"- {ctx.block(w)}")
     cav = data.get("caveat")
     if isinstance(cav, str) and cav.strip():
         lines += ["", "## Caveat", "", ctx.block(cav.strip())]

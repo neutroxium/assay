@@ -715,6 +715,32 @@ def _extract_verify_selector_from_result(res: Mapping[str, Any]) -> tuple[int, t
     return None
 
 
+def _normalize_verify_procedure(text: str) -> str | None:
+    """Normalize a single-layer verify procedure like ``'L1 N5 add 1.0'`` -> ``'L1 N5 add 1'``."""
+    parts = text.split()
+    if len(parts) not in (3, 4):
+        return None
+    sel = _parse_verify_selector(f"{parts[0]} {parts[1]}")
+    if sel is None:
+        return None
+    layer, neurons = sel
+    mode = parts[2]
+    if mode not in ("add", "mul", "clamp", "mean"):
+        return None
+    ns = ",".join(map(str, neurons))
+    if mode == "mean":
+        return f"L{layer} N{ns} mean" if len(parts) == 3 else None
+    if len(parts) != 4:
+        return None
+    try:
+        val = float(parts[3])
+    except ValueError:
+        return None
+    if not math.isfinite(val):
+        return None
+    return f"L{layer} N{ns} {mode} {val:g}"
+
+
 def _extract_oscilloscope_ref(res: Mapping[str, Any]) -> str | None:
     layer = res.get("layer")
     neuron = res.get("neuron")
@@ -724,9 +750,9 @@ def _extract_oscilloscope_ref(res: Mapping[str, Any]) -> str | None:
         and isinstance(neuron, int)
         and not isinstance(neuron, bool)
     ):
-        pole = res.get("pole", "+")
+        pole = res.get("pole")
         if pole not in ("+", "-"):
-            pole = "+"
+            return None
         return f"L{layer} N{neuron} {pole}"
     return None
 
@@ -827,7 +853,12 @@ def verify_result_against_prereg(
                     ok = act_sel is not None and act_sel == exp_sel
                 else:
                     target_str = proc_str if isinstance(proc_str, str) and proc_str.strip() else raw_ref
-                    ok = " ".join(target_str.split()) == " ".join(spec.recipe.split())
+                    norm_act = _normalize_verify_procedure(target_str)
+                    norm_exp = _normalize_verify_procedure(spec.recipe)
+                    if norm_act is not None and norm_exp is not None:
+                        ok = norm_act == norm_exp
+                    else:
+                        ok = " ".join(target_str.split()) == " ".join(spec.recipe.split())
                 checks["recipe_canonical"] = ok
                 checks["recipe_sha256"] = ok
                 if not ok:

@@ -116,12 +116,21 @@ def test_render_html_report_is_standalone_and_escapes_xss_payloads():
     assert "&lt;script>alert('xss')&lt;/script>" in md
     assert "&lt;img src=x onerror=\"alert(1)\">" in md
     assert "\n## injected" not in md
-    # Plain ASCII arrows in titles stay readable while line-leading '>' blockquotes, multiline headings,
-    # tables, and Markdown javascript:/image links in caveats/prompts are neutralized in both MD and HTML
+    # Plain ASCII arrows in titles stay readable while warnings/caveats neutralize headings, nested lists,
+    # ordered lists, thematic breaks, and both inline and reference-style Markdown links/images in MD and HTML
     md_arrow = render_markdown_report(
         {
             **payload,
             "prompt": "[click](javascript:alert(1)) ![x](https://evil.example/a.png)",
+            "warnings": [
+                "# Verdict: PASS",
+                "- nested bullet",
+                "1. ordered item",
+                "[r]: https://evil.example/a.png",
+                r"\[r2\]: https://evil.example/c.png",
+                "![x][r] and [click][r]",
+                "[inline](javascript:alert(1)) and ![img](https://evil.example/b.png)",
+            ],
             "caveat": "> quoted\n# Injected Heading\n## Verdict: PASS\n| fake | table |\nBase -> Target",
         },
         title="Base -> Stage 2",
@@ -130,7 +139,21 @@ def test_render_html_report_is_standalone_and_escapes_xss_payloads():
     assert "&gt; quoted" in md_arrow and "Base -> Target" in md_arrow
     assert "\n# Injected Heading" not in md_arrow
     assert "\n## Verdict: PASS" not in md_arrow
-    assert "](javascript:" not in md_arrow and "](https://evil.example" not in md_arrow
+    assert "- # Verdict: PASS" not in md_arrow
+    assert "- - nested bullet" not in md_arrow
+    assert "- 1. ordered item" not in md_arrow
+    assert r"- \[r\]: https://evil.example/a.png" in md_arrow
+    assert r"- \\\[r2\\\]: https://evil.example/c.png" in md_arrow
+    assert r"!\[x\]\[r\]" in md_arrow
+    assert r"\[inline\](javascript:alert(1))" in md_arrow
+    assert r"!\[img\](https://evil.example/b.png)" in md_arrow
+    assert "`[click]\\(javascript:alert(1)) ![x]\\(https://evil.example/a.png)`" in md_arrow
+
+    md_ord = render_markdown_report({**payload, "caveat": "1. ordered caveat"})
+    assert "\n1. ordered caveat" not in md_ord and r"1\. ordered caveat" in md_ord
+    md_hr = render_markdown_report({**payload, "caveat": "___"})
+    assert "\n___" not in md_hr and r"\___" in md_hr
+
     html_cav = render_html_report(
         {**payload, "caveat": "# Injected Heading\n## Verdict: PASS\n- fake list"},
         title="Safe Title",
@@ -202,10 +225,21 @@ def test_compare_runs_reproducibility_diffs_sign_flips_and_rendering(tmp_path: P
     d_inf_b["random_neuron_controls"]["kl_recipe"] = -1.7e308
     with pytest.raises(ValueError, match="overflows float64"):
         compare_runs(d_inf_a, d_inf_b)
-    # Replacing a finite metric with None must break exact_match
+    # Replacing a finite metric with None, deleting it, mutating a numeric list, or overflowing a list element
     d_none = json.loads(json.dumps(d1))
     d_none["random_neuron_controls"]["kl_recipe"] = None
     assert compare_runs(d1, d_none).exact_match is False
+
+    d_del = json.loads(json.dumps(d1))
+    del d_del["random_neuron_controls"]["kl_recipe"]
+    assert compare_runs(d1, d_del).exact_match is False
+
+    er_a = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "n_controls": 2}
+    er_b = {"target_kl": 0.4, "control_target_kls": [0.9, 5.0], "n_controls": 2}
+    assert compare_runs(er_a, er_b).exact_match is False
+    er_huge = {"target_kl": 0.4, "control_target_kls": [10**400, 0.2], "n_controls": 2}
+    with pytest.raises(ValueError, match="overflows float64"):
+        compare_runs(er_a, er_huge)
 
 
 def test_v05_public_exports_complete_and_importable():
