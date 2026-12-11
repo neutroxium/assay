@@ -42,3 +42,14 @@ def test_example_02_transplant_procrustes_chain(tmp_path, capsys):
     assert len(data["cumulative"]["procrustes"]["layers"]) == 4
     md = (tmp_path / "cumulative_report.md").read_text(encoding="utf-8")
     assert "# Base -> Stage 2 Cumulative Transplant Report" in md and "## Components" in md
+
+
+def test_example_03_scan_and_erase(tmp_path, capsys):
+    mod = _load_example("03_scan_and_erase.py")
+    code = mod.main(["--out-dir", str(tmp_path), "--n-controls", "3", "--seed", "0"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "Emitted recipe:" in out and "equal=YES" in out and "restored=YES" in out
+    data = json.loads((tmp_path / "scan_and_erase.json").read_text(encoding="utf-8"))
+    assert len(data["emitted_recipe"]["terms"]) == 3
+    assert data["compile_check"]["equal"] is True and data["compile_check"]["restored"] is True
