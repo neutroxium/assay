@@ -1134,6 +1134,135 @@
     return out;
   }
 
+  // ------------------------------------------------------------------ logit-lens trajectory
+  function trajectoryView(d) {
+    const mode = text(d.trajectory_mode || "clean");
+    const rec = isObj(d.recipe) ? d.recipe : null;
+
+    if (mode === "steered") {
+      const pts = arr(d.layer_stats);
+      const xs = pts.map((p) => num(p.layer));
+      const minL = num(d.min_edited_layer);
+      const barrier = Number.isFinite(minL) ? [{ v: minL, label: `edit L${minL}`, cls: "wall-line" }] : [];
+      const last = pts.length ? obj(pts[pts.length - 1]) : {};
+      return [
+        section(null,
+          h("h2", { text: `Steered logit-lens trajectory: ${text(rec ? rec.canonical : "")}` }),
+          h("p", { class: "subtitle", text: `${text(d.model)} · ${text(d.family)} · ${fmt(d.n_layers)} layers · `
+            + `${fmt(d.n_passages)} passage(s) (${fmt(d.n_positions)} positions)` }),
+          h("div", { class: "badges" },
+            check(d.causality_barrier_ok === true,
+              `causality barrier (< L${text(d.min_edited_layer)}) holds`,
+              `causality barrier (< L${text(d.min_edited_layer)}) FAILED`)),
+          tiles(
+            tile("First edited layer", "L" + text(d.min_edited_layer)),
+            tile("Max pre-edit KL", fmt(d.max_pre_edit_kl), `max ‖Δr‖ ${fmt(d.max_pre_edit_resid_diff)}`),
+            tile("Final-layer KL", fmt(last.kl_clean_to_steered), `JS ${fmt(last.js_clean_to_steered)}`),
+            tile("Final top-1 flip rate", pct(last.top1_flip_rate), `ΔNLL ${fmt(last.delta_nll)}`)),
+          h("div", { class: "chart-grid" },
+            lineChart({ compact: true, title: "Clean → steered divergence by layer",
+              subtitle: "Dashed vertical line marks min(recipe.layers); pre-edit layers must stay at 0.",
+              xs, xLabel: "layer", vlines: barrier,
+              series: [
+                { label: "KL(clean ‖ steered)", cls: "stroke-s1", dot: "fill-s1",
+                  values: pts.map((p) => num(p.kl_clean_to_steered)) },
+                { label: "JS(clean, steered)", cls: "stroke-s2", dot: "fill-s2",
+                  values: pts.map((p) => num(p.js_clean_to_steered)) }],
+              readout: (i) => { const p = pts[i]; return `L${text(p.layer)}: KL ${fmt(p.kl_clean_to_steered)} · `
+                + `JS ${fmt(p.js_clean_to_steered)} · flip ${pct(p.top1_flip_rate)} · ‖Δr‖ ${fmt(p.resid_l2_diff)}`; } }),
+            lineChart({ compact: true, title: "Residual shift ‖r_steered − r_clean‖₂",
+              subtitle: "L2 shift across decoder layers.", xs, xLabel: "layer", vlines: barrier,
+              series: [{ label: "‖Δr‖₂", cls: "stroke-s3", dot: "fill-s3",
+                values: pts.map((p) => num(p.resid_l2_diff)) }] })),
+          h("div", { class: "chart-grid" },
+            lineChart({ compact: true, title: "Logit-lens ΔNLL & ΔEntropy", xs, xLabel: "layer", vlines: barrier,
+              series: [
+                { label: "ΔNLL", cls: "stroke-s1", dot: "fill-s1", values: pts.map((p) => num(p.delta_nll)) },
+                { label: "ΔH", cls: "stroke-s2", dot: "fill-s2", values: pts.map((p) => num(p.delta_entropy)) }] }),
+            lineChart({ compact: true, title: "Top-1 flip rate by layer", xs, xLabel: "layer", vlines: barrier,
+              include: [0, 1],
+              series: [{ label: "top-1 flip", cls: "stroke-neutral", dot: "fill-neutral",
+                values: pts.map((p) => num(p.top1_flip_rate)) }] }))),
+        caveat(d.caveat),
+      ];
+    }
+
+    if (mode === "token_grid") {
+      const tokens = arr(d.tokens);
+      const grid = arr(d.grid);
+      const shownTokens = tokens.slice(0, 24);
+      const xs = grid.map((row, idx) => (arr(row).length ? num(row[0].layer) : idx));
+      const meanProb = grid.map((row) => {
+        const vals = arr(row).map((c) => num(c.top1_prob)).filter(Number.isFinite);
+        return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : NaN;
+      });
+      const meanEnt = grid.map((row) => {
+        const vals = arr(row).map((c) => num(c.entropy)).filter(Number.isFinite);
+        return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : NaN;
+      });
+      const headers = ["layer", ...shownTokens.map((t, i) => `${i}: ${clip(shown(t), 10)}`)];
+      const rows = grid.map((row, idx) => {
+        const r = arr(row);
+        const layerLabel = r.length ? `L${text(r[0].layer)}` : `L${idx}`;
+        return [layerLabel, ...r.slice(0, shownTokens.length).map((c) =>
+          `${clip(shown(c.top1_token), 10)} (${pct(c.top1_prob, 0)})`)];
+      });
+      return [
+        section(null,
+          h("h2", { text: "Per-token logit-lens grid" + (rec && rec.canonical ? ` (${rec.canonical})` : "") }),
+          h("p", { class: "subtitle", text: `${text(d.model)} · ${text(d.family)} · ${fmt(d.n_layers)} layers × `
+            + `${fmt(d.n_tokens)} tokens` }),
+          h("div", { class: "chart-grid" },
+            lineChart({ compact: true, title: "Mean top-1 probability by layer", xs, xLabel: "layer", include: [0, 1],
+              series: [{ label: "mean top-1 p", cls: "stroke-s1", dot: "fill-s1", values: meanProb }] }),
+            lineChart({ compact: true, title: "Mean entropy by layer", xs, xLabel: "layer",
+              series: [{ label: "mean H (nats)", cls: "stroke-s2", dot: "fill-s2", values: meanEnt }] }))),
+        section("Top-1 predictions per (layer, token)",
+          tokens.length > shownTokens.length
+            ? h("p", { class: "hint", text: `Showing first ${shownTokens.length} of ${tokens.length} tokens.` }) : null,
+          table(headers, rows)),
+        caveat(d.caveat),
+      ];
+    }
+
+    // clean trajectory
+    const pts = arr(d.layer_stats);
+    const xs = pts.map((p) => num(p.layer));
+    const last = pts.length ? obj(pts[pts.length - 1]) : {};
+    return [
+      section(null,
+        h("h2", { text: "Logit-lens trajectory (clean)" }),
+        h("p", { class: "subtitle", text: `${text(d.model)} · ${text(d.family)} · ${fmt(d.n_layers)} layers · `
+          + `${fmt(d.n_passages)} passage(s) (${fmt(d.n_positions)} positions)` }),
+        tiles(
+          tile("Final NLL", fmt(last.nll), `entropy ${fmt(last.entropy)} nats`),
+          tile("Initial KL → final", pts.length ? fmt(pts[0].kl_to_final) : "n/a",
+            pts.length ? `JS ${fmt(pts[0].js_to_final)}` : null),
+          tile("Final median ‖r‖₂", fmt(last.median_resid_norm)),
+          tile("Positions scored", fmt(d.n_positions), `${fmt(d.n_passages)} passage(s)`)),
+        h("div", { class: "chart-grid" },
+          lineChart({ compact: true, title: "Layerwise NLL & entropy", xs, xLabel: "layer",
+            series: [
+              { label: "NLL", cls: "stroke-s1", dot: "fill-s1", values: pts.map((p) => num(p.nll)) },
+              { label: "Entropy H", cls: "stroke-s2", dot: "fill-s2", values: pts.map((p) => num(p.entropy)) }] }),
+          lineChart({ compact: true, title: "Divergence to final layer", xs, xLabel: "layer",
+            series: [
+              { label: "KL(P_final ‖ P_L)", cls: "stroke-s1", dot: "fill-s1",
+                values: pts.map((p) => num(p.kl_to_final)) },
+              { label: "JS(P_final, P_L)", cls: "stroke-s2", dot: "fill-s2",
+                values: pts.map((p) => num(p.js_to_final)) }] })),
+        h("div", { class: "chart-grid" },
+          lineChart({ compact: true, title: "Residual norm growth", subtitle: "Median ‖r^(L)‖₂ across scored positions.",
+            xs, xLabel: "layer",
+            series: [{ label: "median ‖r‖₂", cls: "stroke-s3", dot: "fill-s3",
+              values: pts.map((p) => num(p.median_resid_norm)) }] }),
+          lineChart({ compact: true, title: "Top-1 agreement with final layer", xs, xLabel: "layer", include: [0, 1],
+            series: [{ label: "top-1 agreement", cls: "stroke-neutral", dot: "fill-neutral",
+              values: pts.map((p) => num(p.top1_agreement_with_final)) }] }))),
+      caveat(d.caveat),
+    ];
+  }
+
   // ------------------------------------------------------------------ dispatch
   function tree(value, depth = 0, budget = { n: 4000 }) {
     if (budget.n-- <= 0) return h("span", { text: "…" });
@@ -1153,7 +1282,7 @@
     phase_landscape: landscapeView, ablate: ablateView, steer: steerView, verify: verifyView,
     oscilloscope: oscilloscopeView, interactions_coupled: coupledView, interactions_synergy: synergyView,
     decompose: decomposeView, decompose_roles: rolesView, benchmark: benchmarkView, scan: scanView,
-    erasure: erasureView,
+    erasure: erasureView, trajectory: trajectoryView,
   };
 
   function detectKind(d) {
@@ -1161,6 +1290,7 @@
     const has = (...keys) => keys.every((k) => d[k] !== undefined && d[k] !== null);
     if (d.kind === "scan" || has("scan_mode", "layers")) return "scan";
     if (d.kind === "erasure" || has("projection_drop_fraction", "control_target_kls")) return "erasure";
+    if (d.kind === "trajectory" || has("trajectory_mode")) return "trajectory";
     if (isObj(d.models) && Object.values(d.models).some((m) => isObj(m) && isObj(m.audit))) return "transplant_study";
     if (has("components", "weight_diff", "integrity")) return "transplant";
     if (has("dose_audit", "random_neuron_controls")) return "audit";
