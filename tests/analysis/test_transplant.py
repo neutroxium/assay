@@ -765,3 +765,30 @@ def test_per_prompt_kl_vectors_and_bootstrap_ci95():
     r0 = T.audit_transplant(b0, t0, **{**FAST, "run_neuron_transplant": False, "run_depth_quartiles": False})
     assert r0.components["mlp_all"].sufficiency.kl_recovery_ci95 is None
     assert json.loads(json.dumps(r.to_dict(), allow_nan=False)) == r.to_dict()
+
+
+def test_neuron_transplants_holm_bonferroni_adjusted_p_values():
+    from assay.core.stats import holm_bonferroni
+
+    b, t = _pair()
+    r = T.audit_transplant(
+        b,
+        t,
+        target_prompts=PROMPTS,
+        base_texts=TEXTS,
+        k_fracs=(0.01, 0.05, 0.25),
+        n_controls=3,
+        run_necessity=False,
+        run_depth_quartiles=False,
+        run_recruitment=False,
+    )
+    nts = r.neuron_transplants
+    assert len(nts) == 3
+    want_rnd = holm_bonferroni([nt.p_random_subset for nt in nts])
+    want_perm = holm_bonferroni([nt.p_permuted_index for nt in nts])
+    assert [nt.p_random_subset_holm for nt in nts] == pytest.approx(want_rnd, abs=1e-15)
+    assert [nt.p_permuted_index_holm for nt in nts] == pytest.approx(want_perm, abs=1e-15)
+    for nt in nts:
+        assert nt.p_random_subset <= nt.p_random_subset_holm <= 1.0
+        assert nt.p_permuted_index <= nt.p_permuted_index_holm <= 1.0
+    assert json.loads(json.dumps(r.to_dict(), allow_nan=False)) == r.to_dict()

@@ -45,7 +45,7 @@ import torch
 from assay.core._passages import calibration_passages
 from assay.core.engine import UNEMBED_ROW_CHUNK, _check_chunk_rows, forward_selected_hidden, kl_rows, unembed_rows
 from assay.core.hooks import suspended
-from assay.core.stats import effective_rank, empirical_p_upper, json_safe, spearman_rho
+from assay.core.stats import effective_rank, empirical_p_upper, holm_bonferroni, json_safe, spearman_rho
 from assay.core.stats import rankdata as _rankdata
 
 __all__ = [
@@ -942,6 +942,8 @@ class NeuronTransplant:
     rank_permuted_index: int
     p_permuted_index: float
     n_controls: int
+    p_random_subset_holm: float | None = None
+    p_permuted_index_holm: float | None = None
 
 
 @dataclass
@@ -1362,4 +1364,10 @@ def _neuron_transplants(h_base, h_target, wd: WeightDiffSummary, sc: TransplantS
             collateral_kl_base=s_real.collateral_kl_base, top1_match_target=s_real.top1_match_target,
             random_subset_kl_recovery=rnd, permuted_index_kl_recovery=perm, rank_random_subset=r1, p_random_subset=p1,
             rank_permuted_index=r2, p_permuted_index=p2, n_controls=n_controls))
+    if out:
+        adj_rnd = holm_bonferroni([nt.p_random_subset for nt in out])
+        adj_perm = holm_bonferroni([nt.p_permuted_index for nt in out])
+        for nt, q_rnd, q_perm in zip(out, adj_rnd, adj_perm):
+            nt.p_random_subset_holm = q_rnd
+            nt.p_permuted_index_holm = q_perm
     return out
