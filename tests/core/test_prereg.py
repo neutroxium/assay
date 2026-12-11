@@ -297,5 +297,76 @@ def test_prereg_public_exports():
         assert name in assay.core.__all__ and getattr(assay.core, name) is not None
 
 
+def test_prereg_all_14_verbs_pass_end_to_end_via_cli(capsys, tmp_path: Path):
+    """Every one of the 14 PREREG_VERBS passes prereg create + prereg check on an honest CLI run."""
+    from assay import cli
+    from assay.core.prereg import PREREG_VERBS
+
+    cases: list[tuple[str, list[str], list[str]]] = [
+        ("audit", ["audit", "L1 N5 +1.0", "--tiny", "--no-position-split", "--n-controls", "1", "--n-mixtures", "1",
+                   "--seed", "0"], ["--recipe", "L1 N5 +1.0", "--n-controls", "1", "--seed", "0"]),
+        ("ablate", ["ablate", "L1 N5 +", "--tiny", "--n-controls", "1", "--seed", "0"],
+         ["--n-controls", "1", "--seed", "0"]),
+        ("steer", ["steer", "L1 N5 +1.0", "--tiny", "--max-new-tokens", "2"], []),
+        ("phase_curve", ["phase", "curve", "L1 N5 +1.0", "--tiny", "--scales", "0,1", "--n-mixtures", "1",
+                         "--seed", "0"], ["--recipe", "L1 N5 +1.0", "--n-controls", "1", "--seed", "0"]),
+        ("phase_landscape", ["phase", "landscape", "L0 N1 +1", "L1 N2 -1", "--tiny", "--doses-a", "0,1",
+                             "--doses-b", "0,1", "--n-controls", "1", "--seed", "0"],
+         ["--n-controls", "1", "--seed", "0"]),
+        ("interactions_coupled", ["interactions", "coupled", "--tiny", "--src-layer", "0", "--k", "3"], []),
+        ("interactions_synergy", ["interactions", "synergy", "L0 N1 +1", "L1 N2 -1", "--tiny", "--n-controls", "1",
+                                  "--seed", "0"], ["--n-controls", "1", "--seed", "0"]),
+        ("decompose", ["decompose", "--tiny", "--layer", "1", "--preset", "injection", "--k", "4",
+                       "--n-rotations", "1", "--n-random", "1", "--gen-tokens", "2", "--seed", "0"],
+         ["--n-controls", "1", "--seed", "0"]),
+        ("oscilloscope", ["oscilloscope", "L1 N5 +", "--tiny", "--max-tokens", "12"], []),
+        ("verify", ["verify", "L1 N5", "--tiny", "--n-controls", "1", "--seed", "0"],
+         ["--n-controls", "1", "--seed", "0"]),
+        ("transplant", ["transplant", "--tiny", "--no-necessity", "--no-quartiles", "--no-neurons", "--no-recruitment",
+                        "--n-controls", "1", "--seed", "0"], ["--n-controls", "1", "--seed", "0"]),
+        ("scan", ["scan", "--tiny", "--mode", "contrastive", "--layer", "1", "--preset", "factual_vs_math",
+                  "--k", "3", "--n-perm", "1", "--seed", "0"], ["--n-controls", "1", "--seed", "0"]),
+        ("erasure", ["erase", "--tiny", "--layer", "1", "--preset", "factual_vs_math", "--n-controls", "1",
+                     "--seed", "0"], ["--n-controls", "1", "--seed", "0"]),
+        ("trajectory", ["trajectory", "--tiny", "--text", "The cat sat on the mat."], []),
+    ]
+    assert {v for v, _, _ in cases} == set(PREREG_VERBS)
+
+    # Also test weight-space and outlier scan modes plus verify --n-controls 0
+    extra_cases = [
+        ("scan_weight", "scan", ["scan", "--tiny", "--mode", "weight", "--layer", "1", "--k", "3"],
+         ["--n-controls", "0", "--seed", "0"]),
+        ("scan_outliers", "scan", ["scan", "--tiny", "--mode", "outliers", "--layer", "1", "--k", "3",
+                                   "--text", "The quick brown fox jumps."], ["--n-controls", "0", "--seed", "0"]),
+        ("verify_zero_ctl", "verify", ["verify", "L1 N5", "--tiny", "--n-controls", "0", "--seed", "0"],
+         ["--n-controls", "0", "--seed", "0"]),
+    ]
+
+    for tag, verb, run_argv, pre_extra in [(v, v, a, e) for v, a, e in cases] + extra_cases:
+        res_p = tmp_path / f"{tag}_res.json"
+        pre_p = tmp_path / f"{tag}_pre.json"
+        assert cli.main([*run_argv, "--json", "--out", str(res_p)]) == 0, tag
+        capsys.readouterr()
+        data = json.loads(res_p.read_text(encoding="utf-8"))
+        model = data.get("model") or data.get("model_base")
+        assert isinstance(model, str) and model, (tag, list(data.keys()))
+        assert cli.main(["prereg", "create", "--verb", verb, "--model", model, *pre_extra, "--out", str(pre_p)]) == 0
+        capsys.readouterr()
+        rc = cli.main(["prereg", "check", str(pre_p), str(res_p), "--json"])
+        out_txt = capsys.readouterr()
+        assert rc == 0, (tag, out_txt.out, out_txt.err)
+        rec = json.loads(out_txt.out)
+        assert rec["passed"] is True and rec["deviations"] == [], (tag, rec)
+
+    # Demanding n_controls > 0 on a deterministic null-free verb still fails cleanly (exit 1)
+    bad_pre = tmp_path / "traj_bad_pre.json"
+    traj_res = tmp_path / "trajectory_res.json"
+    assert cli.main(["prereg", "create", "--verb", "trajectory", "--model", "tiny-qwen3-s0",
+                     "--n-controls", "5", "--out", str(bad_pre)]) == 0
+    capsys.readouterr()
+    assert cli.main(["prereg", "check", str(bad_pre), str(traj_res)]) == 1
+    capsys.readouterr()
+
+
 
 

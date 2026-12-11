@@ -303,8 +303,8 @@ def _cmd_ablate(args: argparse.Namespace) -> None:
                      f"max {cs[-1]:.6g}")
     lines += ["", f"Exploratory: {len(texts)} passage(s), one seed; a claim needs fresh passages and a frozen "
                   "pre-registration."]
-    _emit(args, {"ref": str(ref), "n_passages": len(texts), **asdict(r), "n_controls": r.n_controls},
-          "\n".join(lines))
+    _emit(args, {"model": h.name, "ref": str(ref), "n_passages": len(texts), **asdict(r), "n_controls": r.n_controls,
+                 "seed": args.seed}, "\n".join(lines))
 
 
 # ============================================================================ 3. steer
@@ -336,7 +336,8 @@ def _cmd_steer(args: argparse.Namespace) -> None:
         lines += [f"dose {row['dose']:+g}: next-token top {top}", f"    {row['text']!r}"]
     lines += ["", "Exploratory: one prompt, greedy decoding; compare against `assay audit` before reading meaning "
                   "into a shift."]
-    _emit(args, {"ref": str(base), "prompt": args.prompt, "dose": dose, "rows": rows}, "\n".join(lines))
+    _emit(args, {"model": h.name, "ref": str(base), "prompt": args.prompt, "dose": dose, "rows": rows},
+          "\n".join(lines))
 
 
 # ============================================================================ 4. phase
@@ -396,15 +397,16 @@ def _cmd_interactions(args: argparse.Namespace) -> None:
             except ValueError as e:
                 raise CLIError(f"--src-neurons: {e}") from None
         dst = args.src_layer + 1 if args.dst_layer is None else args.dst_layer
-        pairs = IX.find_coupled_pairs(_load(args), args.src_layer, dst, src_neurons=neurons, src_pole=args.pole,
+        h = _load(args)
+        pairs = IX.find_coupled_pairs(h, args.src_layer, dst, src_neurons=neurons, src_pole=args.pole,
                                       k=args.k, metric=args.metric)
         rows = [{**asdict(p), "source": p.source, "target": p.target} for p in pairs]
         text = "\n".join([f"Top {len(pairs)} weight-coupled pairs L{args.src_layer} ({args.pole}) -> L{dst} by "
                           f"robust-z-scored |{args.metric}| (weight-only leads, not circuits):"]
                          + [f"  {p.source:<12} -> {p.target:<10} cos {p.cos_score:+.4f}  z {p.z_score:.2f}  "
                             f"{p.effect_type}" for p in pairs])
-        _emit(args, {"src_layer": args.src_layer, "dst_layer": dst, "metric": args.metric, "pole": args.pole,
-                     "pairs": rows}, text)
+        _emit(args, {"model": h.name, "src_layer": args.src_layer, "dst_layer": dst, "metric": args.metric,
+                     "pole": args.pole, "pairs": rows}, text)
         return
     na, nb = _single_term(args.neuron_a, "neuron_a"), _single_term(args.neuron_b, "neuron_b")
     r = IX.measure_pair_synergy(_load(args), na, nb, focus=args.focus,
@@ -630,8 +632,11 @@ def _cmd_verify(args: argparse.Namespace) -> int:
                      f"against {ctl_label}, p = {pr.p:.3g}")
     lines += ["", eq.caveat()] + ([pr.caveat()] if pr is not None else [])
     payload: dict[str, Any] = {
+        "model": h.name,
         "procedure": eq.procedure,
         "verified": ok,
+        "seed": args.seed,
+        "n_controls": args.n_controls,
         "equality": asdict(eq),
         "controls": None if pr is None else {**asdict(pr), "delta_loss": pr.delta_loss},
     }
@@ -1502,15 +1507,22 @@ def _cmd_prereg(args: argparse.Namespace) -> int:
         for item in args.threshold or []:
             k, v = _parse_threshold_item(item)
             thresholds[k] = v
+        from assay.core.prereg import DETERMINISTIC_VERBS, _normalize_verb
+
+        try:
+            norm_verb = _normalize_verb(args.verb)
+        except ValueError as e:
+            raise CLIError(str(e)) from None
+        n_controls = (0 if norm_verb in DETERMINISTIC_VERBS else 19) if args.n_controls is None else args.n_controls
         try:
             spec = PreregSpec(
-                verb=args.verb,
+                verb=norm_verb,
                 model=args.model,
                 model_revision=args.revision,
                 recipe=args.recipe,
                 prompts=tuple(prompts),
                 thresholds=thresholds,
-                n_controls=args.n_controls,
+                n_controls=n_controls,
                 seed=args.seed,
                 notes=args.notes,
                 created_utc=args.created_utc,
@@ -1819,7 +1831,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help="let workbench jobs load pickled .bin/.pt weights (off by default)")
     sv.set_defaults(func=_cmd_serve)
 
-    pr = sub.add_parser("prereg", help="freeze a cryptographic pre-registration spec and verify saved results")
+    pr = sub.add_parser("prereg", help="freeze a SHA-256-sealed pre-registration spec and verify saved results")
     prs = pr.add_subparsers(dest="subaction", required=True, metavar="<create|check>")
     prc = prs.add_parser("create", help="freeze experiment parameters into a SHA-256-sealed pre-registration JSON")
     prc.add_argument("--verb", required=True, help="assay verb (e.g. audit, phase_curve, erasure, scan, trajectory)")
@@ -1831,7 +1843,8 @@ def build_parser() -> argparse.ArgumentParser:
     prc.add_argument("--threshold", action="append", metavar="KEY=VALUE",
                      help="frozen numeric/string threshold (repeatable, e.g. alpha=0.05)")
     prc.add_argument("--thresholds-json", default=None, help='JSON object of frozen thresholds, e.g. \'{"alpha":0.05}\'')
-    prc.add_argument("--n-controls", type=_int_in(0, 100_000), default=19, help="minimum control count (default 19)")
+    prc.add_argument("--n-controls", type=_int_in(0, 100_000), default=None,
+                     help="minimum control count (default 19 for null-calibrated verbs, 0 for deterministic verbs)")
     prc.add_argument("--seed", type=int, default=0, help="frozen random seed (default 0)")
     prc.add_argument("--notes", default="", help="free-text pre-registration notes")
     prc.add_argument("--created-utc", default="", help="explicit ISO-8601 UTC timestamp (default: now)")

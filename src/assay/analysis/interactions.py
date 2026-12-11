@@ -306,6 +306,7 @@ class PairSynergyResult:
     warnings: list[str] = field(default_factory=list)
     focus: str = "all"  # "all" | "last"
     dtype: str = ""  # the model's weight dtype ("" for results saved before v0.3.0)
+    model: str = ""  # model name ("" for results saved before v0.5.0)
 
     def to_dict(self) -> dict[str, Any]:
         return json_safe(asdict(self))
@@ -544,7 +545,8 @@ def measure_pair_synergy(
         n_controls=n_controls, seed=seed, control_pairs=c_names, control_kl_interactions=c_int,
         control_nonlinear_gains=c_gain, rank_interaction=rank, p_interaction=p, classification=cls, caveat=caveat,
         control_normalized_kl_interactions=c_norm, rank_normalized_interaction=rank_n, p_normalized_interaction=p_n,
-        saturated_regime=saturated, warnings=warns, focus=focus, dtype=str(h.dtype).replace("torch.", ""), **st,
+        saturated_regime=saturated, warnings=warns, focus=focus, dtype=str(h.dtype).replace("torch.", ""),
+        model=h.name, **st,
     )
 
 

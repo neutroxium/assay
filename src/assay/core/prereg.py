@@ -60,6 +60,13 @@ PREREG_VERBS: tuple[str, ...] = (
     "trajectory",
 )
 
+DETERMINISTIC_VERBS: frozenset[str] = frozenset({
+    "steer",
+    "interactions_coupled",
+    "oscilloscope",
+    "trajectory",
+})
+
 _VERB_ALIASES: dict[str, str] = {
     "phase curve": "phase_curve",
     "phase-curve": "phase_curve",
@@ -232,7 +239,7 @@ class PreregSpec:
     prompts: tuple[str, ...] = ()
     thresholds: dict[str, Any] = field(default_factory=dict)
     n_controls: int = 19
-    seed: int = 0
+    seed: int | None = 0
     notes: str = ""
     created_utc: str = ""
 
@@ -272,9 +279,10 @@ class PreregSpec:
             raise ValueError(f"n_controls must be an integer >= 0, got {self.n_controls!r}")
         object.__setattr__(self, "n_controls", int(self.n_controls))
 
-        if isinstance(self.seed, bool) or not isinstance(self.seed, int):
-            raise ValueError(f"seed must be an integer, got {self.seed!r}")
-        object.__setattr__(self, "seed", int(self.seed))
+        if self.seed is not None:
+            if isinstance(self.seed, bool) or not isinstance(self.seed, int):
+                raise ValueError(f"seed must be an integer or None, got {self.seed!r}")
+            object.__setattr__(self, "seed", int(self.seed))
 
         notes = _check_clean_str(self.notes, "notes", allow_empty=True, max_len=16_384)
         object.__setattr__(self, "notes", notes)
@@ -518,13 +526,19 @@ def infer_result_kind(result: Mapping[str, Any]) -> str | None:
         return "verify"
     if "weight_diff" in result and "components" in result and "integrity" in result:
         return "transplant"
-    if "scan_mode" in result and "candidates" in result:
+    if "scan_mode" in result and any(k in result for k in ("candidates", "entropy_null_candidates", "pos0_sinks")):
         return "scan"
     if "target_kl" in result and "control_target_kls" in result:
         return "erasure"
-    if "layer_stats" in result and "trajectory_mode" in result:
+    if "trajectory_mode" in result and ("layer_stats" in result or "grid" in result):
         return "trajectory"
     return None
+
+
+def _is_deterministic_result(verb: str, result: Mapping[str, Any]) -> bool:
+    if verb in DETERMINISTIC_VERBS:
+        return True
+    return verb == "scan" and result.get("scan_mode") in ("weight", "outliers")
 
 
 def _norm_model_name(name: str) -> str:
@@ -532,7 +546,7 @@ def _norm_model_name(name: str) -> str:
 
 
 def _extract_model(result: Mapping[str, Any]) -> str | None:
-    for key in ("model", "base_model"):
+    for key in ("model", "model_base", "base_model"):
         v = result.get(key)
         if isinstance(v, str) and v.strip():
             return v
@@ -615,6 +629,10 @@ def _extract_n_controls(result: Mapping[str, Any], verb: str) -> int | None:
             ckl = m.get("control_kl")
             if isinstance(ckl, list):
                 return len(ckl)
+    if verb == "verify" and "controls" in result and result["controls"] is None:
+        return 0
+    if _is_deterministic_result(verb, result):
+        return 0
     return None
 
 
@@ -742,16 +760,21 @@ def verify_result_against_prereg(
                             f"recipe/ref mismatch: result has {raw_ref!r}, pre-registration froze {spec.recipe!r}"
                         )
 
-    # 4. Seed match
+    # 4. Seed match (deterministic verbs have no RNG; stochastic verbs must record and match seed)
     actual_seed = _extract_seed(res)
-    if actual_seed is None:
+    if spec.seed is None:
+        checks["seed"] = True
+    elif actual_seed is not None:
+        if actual_seed != spec.seed:
+            checks["seed"] = False
+            deviations.append(f"seed mismatch: result used {actual_seed}, pre-registration froze {spec.seed}")
+        else:
+            checks["seed"] = True
+    elif _is_deterministic_result(spec.verb, res):
+        checks["seed"] = True
+    else:
         checks["seed"] = False
         deviations.append(f"result JSON does not record seed (pre-registration froze {spec.seed})")
-    elif actual_seed != spec.seed:
-        checks["seed"] = False
-        deviations.append(f"seed mismatch: result used {actual_seed}, pre-registration froze {spec.seed}")
-    else:
-        checks["seed"] = True
 
     # 5. Control budget (n_controls >= prereg.n_controls)
     if spec.n_controls > 0:
