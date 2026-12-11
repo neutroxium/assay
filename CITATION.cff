@@ -3,7 +3,7 @@ message: "If you use Assay in your research, please cite it using these metadata
 title: "Assay: falsification-first mechanistic interpretability and neuron-level auditing for open-weight LLMs"
 type: software
 authors:
-  - name: "neutrox"
+  - name: "neutroxium"
 repository-code: "https://github.com/neutroxium/assay"
 version: 0.4.0
 date-released: "2026-11-26"
