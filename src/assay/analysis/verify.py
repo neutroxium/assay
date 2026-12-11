@@ -29,10 +29,12 @@ from torch import nn
 from assay.core.hooks import Intervention, intervene, neuron_dose_scale, record
 from assay.core.stats import empirical_p_upper
 
+from .audit import RecipeSpec, _merge, parse_recipe
 from .causal import _next_logprobs
 
 __all__ = ["MODES", "Procedure", "ProcedureResult", "EqualityResult", "parse_neurons", "resolve", "as_interventions",
-           "check_range", "run_procedure", "weights_fingerprint", "compile_edit", "tolerance", "equality_check"]
+           "check_range", "run_procedure", "run_recipe_procedure", "weights_fingerprint", "compile_edit",
+           "compile_recipe", "tolerance", "equality_check", "recipe_equality_check"]
 
 MODES = ("add", "mul", "clamp", "mean")
 
@@ -326,3 +328,185 @@ def equality_check(h, proc: Procedure, texts: Sequence[str] | str) -> EqualityRe
     after = weights_fingerprint(h, [proc.layer])
     return EqualityResult(str(proc), diff, tol, diff <= tol, float((live - base).abs().max()), after == before,
                           info["changed"], str(h.dtype), fingerprint_before=before, fingerprint_after=after)
+
+
+# ----------------------------------------------------------------------------- multi-layer recipes
+def _prepare_recipe(h, recipe: RecipeSpec | str) -> RecipeSpec:
+    spec = parse_recipe(recipe) if isinstance(recipe, str) else recipe
+    if not isinstance(spec, RecipeSpec):
+        raise TypeError("recipe must be a RecipeSpec or a recipe string")
+    if not spec.terms:
+        raise ValueError("empty recipe")
+    keys = [(t.layer, t.neuron) for t in spec.terms]
+    if len(set(keys)) < len(keys):
+        spec = RecipeSpec(terms=tuple(_merge(list(spec.terms))), units=spec.units, model=spec.model,
+                          name=spec.name, prompt=spec.prompt)
+    for t in spec.terms:
+        if not 0 <= t.layer < h.n_layers:
+            raise ValueError(f"layer must be in 0..{h.n_layers - 1} (got {t.layer})")
+        if not 0 <= t.neuron < h.d_mlp:
+            raise ValueError(f"neurons must be in 0..{h.d_mlp - 1} (got {t.neuron})")
+    return spec
+
+
+@contextmanager
+def compile_recipe(h, recipe: RecipeSpec | str) -> Iterator[dict]:
+    """Compile an entire multi-layer :class:`RecipeSpec` into ``down_proj`` biases across every touched layer.
+
+    Undoes every added or modified bias bit-for-bit in ``finally:``. Yields a summary of changed layers and biases.
+    """
+    spec = _prepare_recipe(h, recipe)
+    by_layer: dict[int, list[tuple[int, float]]] = {}
+    for t in spec.terms:
+        by_layer.setdefault(t.layer, []).append((t.neuron, float(t.dose)))
+    layers = sorted(by_layer)
+
+    # Pre-compute dose scales BEFORE mutating any weight so calibration forwards see clean weights.
+    scales_by_layer: dict[int, torch.Tensor | None] = {}
+    for L in layers:
+        ns = [n for n, _ in by_layer[L]]
+        scales_by_layer[L] = neuron_dose_scale(h, L, ns) if spec.units == "resid" else None
+
+    saved: list[tuple[nn.Module, bool, torch.Tensor | None]] = []
+    changed: list[str] = []
+    biases_added: list[int] = []
+    try:
+        with torch.no_grad():
+            for L in layers:
+                mod = h.adapter.down_proj(L)
+                W = h.w_out(L)  # [d_model, d_mlp] view
+                had_bias = getattr(mod, "bias", None) is not None
+                saved_bias = mod.bias.detach().clone() if had_bias else None
+                saved.append((mod, had_bias, saved_bias))
+                if not had_bias:
+                    mod.bias = nn.Parameter(torch.zeros(W.shape[0], dtype=W.dtype, device=W.device))
+                    biases_added.append(L)
+                pairs = by_layer[L]
+                sc = scales_by_layer[L]
+                for idx_i, (n, dose) in enumerate(pairs):
+                    if sc is not None:
+                        step = float(dose) * sc[idx_i].to(device=W.device, dtype=W.dtype)
+                    else:
+                        step = torch.tensor(dose, device=W.device, dtype=W.dtype)
+                    mod.bias.add_(step * W[:, n])
+                ns = [n for n, _ in pairs]
+                changed.append(
+                    f"layer {L} output bias ({'edited' if had_bias else 'added'}; "
+                    f"neurons {ns[:8]}{'...' if len(ns) > 8 else ''})"
+                )
+        yield {
+            "recipe": spec.canonical_str,
+            "layers": layers,
+            "changed": changed,
+            "biases_added": biases_added,
+        }
+    finally:
+        with torch.no_grad():
+            for mod, had_bias, saved_bias in saved:
+                if had_bias and saved_bias is not None:
+                    mod.bias.copy_(saved_bias)
+                elif getattr(mod, "bias", None) is not None:
+                    mod.bias = None
+
+
+def recipe_equality_check(h, recipe: RecipeSpec | str, texts: Sequence[str] | str) -> EqualityResult:
+    """Hooked vs multi-layer weight-compiled logits on every real token of ``texts``, plus SHA-256 restoration."""
+    texts = [texts] if isinstance(texts, str) else [t for t in texts if t.strip()]
+    if not texts:
+        raise ValueError("give at least one passage")
+    spec = _prepare_recipe(h, recipe)
+    layers = list(spec.layers)
+    before = weights_fingerprint(h, layers)
+    mask = h.tokenize(texts)["attention_mask"].bool()
+    with torch.no_grad():
+        base = h.forward(texts)[mask].double()
+        with intervene(h, spec.to_interventions()):
+            live = h.forward(texts)[mask].double()
+        with compile_recipe(h, spec) as info:
+            compiled = h.forward(texts)[mask].double()
+    diff = float((live - compiled).abs().max())
+    tol = tolerance(h.dtype)
+    after = weights_fingerprint(h, layers)
+    return EqualityResult(
+        spec.canonical_str,
+        diff,
+        tol,
+        diff <= tol,
+        float((live - base).abs().max()),
+        after == before,
+        info["changed"],
+        str(h.dtype),
+        fingerprint_before=before,
+        fingerprint_after=after,
+    )
+
+
+def run_recipe_procedure(
+    h,
+    recipe: RecipeSpec | str,
+    texts: Sequence[str] | str,
+    n_controls: int = 19,
+    seed: int = 0,
+) -> ProcedureResult:
+    """Loss and KL of a multi-layer recipe against ``n_controls`` random same-layer-profile neuron sets."""
+    texts = [texts] if isinstance(texts, str) else [t for t in texts if t.strip()]
+    if not texts:
+        raise ValueError("give at least one passage")
+    spec = _prepare_recipe(h, recipe)
+    base_lp, valid = _next_logprobs(h, texts)
+    ids = h.model_inputs(texts)["input_ids"].to(base_lp.device)
+    ids_next = torch.zeros_like(ids)
+    ids_next[:, :-1] = ids[:, 1:]
+    sel = valid.clone()
+    sel[:, -1] = False
+    sel &= torch.roll(valid, -1, 1)
+    if not bool(sel.any()):
+        raise ValueError("the passages are too short: no token has a next token to predict")
+    loss_before = float((-base_lp.gather(-1, ids_next[..., None])[..., 0])[sel].mean())
+
+    with intervene(h, spec.to_interventions()):
+        loss_after, kl = _loss_kl(h, texts, base_lp, valid, ids_next, sel)
+
+    by_layer: dict[int, list[tuple[int, float]]] = {}
+    for t in spec.terms:
+        by_layer.setdefault(t.layer, []).append((t.neuron, float(t.dose)))
+
+    rng = np.random.default_rng(seed)
+    ctl_n: list[list[int]] = []
+    ctl_dl: list[float] = []
+    ctl_kl: list[float] = []
+    for _ in range(n_controls):
+        ivs: list[Intervention] = []
+        picked_flat: list[int] = []
+        for L in sorted(by_layer):
+            used = [n for n, _ in by_layer[L]]
+            doses = [d for _, d in by_layer[L]]
+            pool = np.setdiff1d(np.arange(h.d_mlp), used)
+            k_L = len(used)
+            src_pool = pool if len(pool) >= k_L else np.arange(h.d_mlp)
+            ns = [int(x) for x in rng.choice(src_pool, size=k_L, replace=False)]
+            picked_flat.extend(ns)
+            ivs.append(Intervention(L, ns, "add", doses, units=spec.units))
+        with intervene(h, ivs):
+            l2, k2 = _loss_kl(h, texts, base_lp, valid, ids_next, sel)
+        ctl_n.append(picked_flat)
+        ctl_dl.append(l2 - loss_before)
+        ctl_kl.append(k2)
+    vals = [kl, loss_after, *ctl_kl, *ctl_dl]
+    if not all(np.isfinite(v) for v in vals):
+        raise FloatingPointError("non-finite loss or KL (the dose is probably far too large)")
+    rank, p = empirical_p_upper(kl, ctl_kl)
+    return ProcedureResult(
+        spec.canonical_str,
+        len(texts),
+        int(sel.sum()),
+        loss_before,
+        loss_after,
+        kl,
+        ctl_dl,
+        ctl_kl,
+        ctl_n,
+        rank=rank,
+        p=p,
+    )
+

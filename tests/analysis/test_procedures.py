@@ -119,3 +119,31 @@ def test_float32_tolerance():
     h = tiny_model("qwen3", seed=0, dtype="float32")
     r = PR.equality_check(h, PR.Procedure(1, (4,), "add", 2.0), TEXTS)
     assert r.equal and r.tolerance == PR.tolerance(torch.float32)
+
+
+@pytest.mark.parametrize("family", ["qwen3", "llama", "gpt2", "gemma2", "olmo"])
+def test_compile_recipe_and_recipe_equality_check_multi_layer_float64(family):
+    # Equal-length strings so Gemma2 eager float64 has no padding rows
+    texts = ["the river rose over its banks", "a small creek feeds the lakes", "def f(x): return x * x + 1000"]
+    h = tiny_model(family, seed=0, dtype="float64", n_layers=3)
+    before_all = PR.weights_fingerprint(h)
+    rec = "L0 N3 +1.2 L0 N7 -0.6 L2 N5 +0.9"
+    eq = PR.recipe_equality_check(h, rec, texts)
+    assert eq.equal is True, (family, eq.max_abs_diff)
+    assert eq.max_abs_diff < 1e-10
+    assert eq.edit_effect > 1e-6
+    assert eq.restored is True and eq.fingerprint_before == eq.fingerprint_after
+    assert PR.weights_fingerprint(h) == before_all
+    assert len(eq.changed) == 2  # layers 0 and 2
+
+    # Exception inside compile_recipe restores every touched layer bit-for-bit
+    with pytest.raises(RuntimeError, match="abort"):
+        with PR.compile_recipe(h, rec):
+            assert PR.weights_fingerprint(h) != before_all
+            raise RuntimeError("abort")
+    assert PR.weights_fingerprint(h) == before_all
+
+    # Matched multi-layer controls
+    pr = PR.run_recipe_procedure(h, rec, texts, n_controls=3, seed=2)
+    assert pr.n_controls == 3 and pr.kl > 0.0 and 1 <= pr.rank <= 4
+
