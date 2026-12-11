@@ -169,6 +169,42 @@ def test_parser_defaults():
         assert p.parse_args(["verify", "L1 N2", "--dtype", dt]).dtype == dt
     with pytest.raises(SystemExit):
         p.parse_args(["verify", "L1 N2", "--dtype", "int8"])
+    t_def = p.parse_args(["transplant", "--tiny"])
+    assert not t_def.layer_profile and not t_def.procrustes and not t_def.synergy
+    t_all = p.parse_args(["transplant", "--tiny", "--layer-profile", "--procrustes", "--synergy"])
+    assert t_all.layer_profile and t_all.procrustes and t_all.synergy
+
+
+def test_transplant_cli_extended_flags(capsys):
+    d = _json(
+        capsys,
+        [
+            "transplant", "--tiny", "--json", "--layer-profile", "--procrustes", "--synergy",
+            "--no-neurons", "--no-quartiles", "--no-recruitment", "--n-controls", "2",
+        ],
+    )
+    assert d["settings"]["run_layer_profile"] is True
+    assert d["settings"]["run_procrustes"] is True
+    assert d["settings"]["run_component_synergy"] is True
+    assert d["settings"]["procrustes_permutations"] == 2
+    assert len(d["layer_profile"]) == d["n_layers"]
+    assert d["component_synergy"]["joint_components"] == ["attn_all", "mlp_all"]
+    assert len(d["procrustes"]["layers"]) == d["n_layers"]
+    assert d["integrity"]["base_restored_bit_for_bit"] and d["integrity"]["target_restored_bit_for_bit"]
+
+    assert (
+        cli.main(
+            [
+                "transplant", "--tiny", "--layer-profile", "--procrustes", "--synergy",
+                "--no-necessity", "--no-neurons", "--no-quartiles", "--no-recruitment", "--n-controls", "2",
+            ]
+        )
+        == 0
+    )
+    text = capsys.readouterr().out
+    assert "Component synergy (attn_all + mlp_all)" in text
+    assert "Per-layer transplant profile" in text
+    assert "Procrustes residual geometry" in text
 
 
 def test_version_is_in_sync_everywhere():

@@ -706,6 +706,25 @@ def _transplant_text(r, label_b: str, label_t: str) -> str:
             lines.append(f"  {q.quartile} {span:<9} rel_frob {q.rel_frob:.3g}  suff kl_rec "
                          f"{q.sufficiency.kl_recovery:+.4f}  collateral {_f(q.sufficiency.collateral_kl_base, '.4g')}  "
                          f"nec knockout {_f(q.necessity.kl_knockout if q.necessity else None)}")
+    syn = r.component_synergy
+    if syn is not None:
+        lines += [
+            "",
+            f"Component synergy (attn_all + mlp_all): joint kl_rec {syn.joint_sufficiency.kl_recovery:+.4f}, "
+            f"additive sum {syn.additive_sum_kl_recovery:+.4f} "
+            f"(attn {syn.attn_kl_recovery:+.4f} + mlp {syn.mlp_kl_recovery:+.4f}), "
+            f"gap {syn.synergy_gap:+.4f}, ratio {_f(syn.synergy_ratio, '.3f')}",
+        ]
+    if r.layer_profile:
+        lines += ["", "Per-layer transplant profile"]
+        for lp in r.layer_profile:
+            lines.append(
+                f"  L{lp.layer:<3} rel_frob {lp.rel_frob:8.3g}  suff kl_rec {lp.sufficiency.kl_recovery:+.4f}  "
+                f"top1 {lp.sufficiency.top1_match_target:5.1%}  "
+                f"collateral {_f(lp.sufficiency.collateral_kl_base, '.4g')}  "
+                f"nec knockout {_f(lp.necessity.kl_knockout if lp.necessity else None)}"
+                f"{'  (no diff)' if lp.zero_diff else ''}"
+            )
     if r.neuron_transplants:
         n_c = r.neuron_transplants[0].n_controls
         lines += ["", f"Top-k% neuron transplants ({n_c} draws per null; smallest p {1 / (1 + n_c):.3g})"]
@@ -720,6 +739,21 @@ def _transplant_text(r, label_b: str, label_t: str) -> str:
                       f"|a|, neuron diff norm) {_f(rec.spearman_rho, '+.3f')} ({qs}); median within-layer Base-peak "
                       f"percentile of the top-1% moved {_f(rec.median_base_peak_percentile_top1pct, '.1f')}, top-5% "
                       f"{_f(rec.median_base_peak_percentile_top5pct, '.1f')}"]
+    proc = r.procrustes
+    if proc is not None:
+        lines += [
+            "",
+            f"Procrustes residual geometry ({proc.n_train_tokens} train / {proc.n_test_tokens} test tokens, "
+            f"{proc.n_permutations} permutations):",
+        ]
+        for lp in proc.layers:
+            ev = lp.eval
+            lines.append(
+                f"  L{lp.layer:<3} heldout R_rot {_f(ev.heldout_r_rot, '+.4f')} "
+                f"(p {_f(ev.p_heldout_r_rot, '.3g')}, holm {_f(lp.p_heldout_r_rot_holm, '.3g')})  "
+                f"centered {_f(ev.heldout_centered_r_rot, '+.4f')} "
+                f"(p {_f(ev.p_heldout_centered_r_rot, '.3g')}, holm {_f(lp.p_heldout_centered_r_rot_holm, '.3g')})"
+            )
     ig = r.integrity
     lines += ["", f"Weights restored bit for bit: base {'YES' if ig['base_restored_bit_for_bit'] else 'NO'}, target "
                   f"{'YES' if ig['target_restored_bit_for_bit'] else 'NO'} (sha256 {ig['base_sha256_after'][:16]} / "
@@ -749,6 +783,8 @@ def _cmd_transplant(args: argparse.Namespace) -> int:
     r = audit_transplant(h_base, h_target, target_prompts=prompts or list(DEFAULT_TARGET_PROMPTS),
                          base_texts=base_texts, k_fracs=fracs, n_controls=args.n_controls,
                          run_necessity=not args.no_necessity, run_depth_quartiles=not args.no_quartiles,
+                         run_layer_profile=args.layer_profile, run_component_synergy=args.synergy,
+                         run_procrustes=args.procrustes, procrustes_permutations=args.n_controls,
                          run_neuron_transplant=not args.no_neurons, run_recruitment=not args.no_recruitment,
                          chunk_rows=args.chunk_rows, ut_step=args.ut_step, seed=args.seed)
     lb = "tiny-qwen3 (random weights)" if args.tiny else h_base.name
@@ -972,6 +1008,12 @@ def build_parser() -> argparse.ArgumentParser:
     tp.add_argument("--no-neurons", action="store_true", help="skip the top-k%% neuron transplants")
     tp.add_argument("--no-quartiles", action="store_true", help="skip the depth quartiles")
     tp.add_argument("--no-recruitment", action="store_true", help="skip the dormant-vs-active recruitment analysis")
+    tp.add_argument("--layer-profile", action="store_true",
+                    help="score per-layer sufficiency (and necessity) for every decoder layer")
+    tp.add_argument("--procrustes", action="store_true",
+                    help="compute held-out layerwise orthogonal Procrustes geometry on residual streams")
+    tp.add_argument("--synergy", action="store_true",
+                    help="measure joint attn_all + mlp_all transplant synergy against the additive sum")
     tp.add_argument("--chunk-rows", type=_int_in(1, 1_000_000), default=64, help=chunk_help)
     tp.add_argument("--ut-step", type=_int_in(1, 128), default=None,
                     help="recurrent pass to score on looped transformers (1..total_ut_steps; default: final pass)")

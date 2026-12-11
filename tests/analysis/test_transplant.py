@@ -465,6 +465,31 @@ def test_cli_tiny_json_and_text(capsys, tmp_path):
         assert s in text, s
     text = _run(capsys, ["transplant", "--tiny", "--no-neurons", "--no-quartiles", *CLI_FAST]).out
     assert "Recruitment" in text and "Top-k%" not in text and "Depth quartiles" not in text
+    # Optional --layer-profile, --procrustes, and --synergy flags
+    d_ext = json.loads(
+        _run(
+            capsys,
+            [
+                "transplant", "--tiny", "--json", "--layer-profile", "--procrustes", "--synergy",
+                "--no-neurons", "--no-quartiles", "--no-recruitment", *CLI_FAST,
+            ],
+        ).out
+    )
+    assert len(d_ext["layer_profile"]) == d_ext["n_layers"]
+    assert d_ext["component_synergy"]["joint_components"] == ["attn_all", "mlp_all"]
+    assert len(d_ext["procrustes"]["layers"]) == d_ext["n_layers"]
+    assert d_ext["settings"]["run_layer_profile"] and d_ext["settings"]["run_procrustes"]
+    assert d_ext["settings"]["run_component_synergy"]
+    assert d_ext["integrity"]["base_restored_bit_for_bit"] and d_ext["integrity"]["target_restored_bit_for_bit"]
+    text_ext = _run(
+        capsys,
+        [
+            "transplant", "--tiny", "--layer-profile", "--procrustes", "--synergy",
+            "--no-necessity", "--no-neurons", "--no-quartiles", "--no-recruitment", *CLI_FAST,
+        ],
+    ).out
+    for heading in ("Component synergy", "Per-layer transplant profile", "Procrustes residual geometry"):
+        assert heading in text_ext, heading
 
 
 def test_cli_target_and_adapter_checkpoints(capsys, tmp_path):
