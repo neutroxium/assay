@@ -550,13 +550,14 @@ class ConditionRunner:
         chunks = self._chunks(chunk_rows)
         for hs in self.run_hidden(conditions):
             k = hs.shape[0]
-            kl = ent = top = loss = None
+            kl = js = ent = top = loss = None
             for r0, r1 in chunks:
                 lp0 = torch.log_softmax(unembed_rows(self.h, self.clean_hs[r0:r1]), -1)
                 if kl is None:
                     kl = torch.empty(k, self.n_sel, dtype=lp0.dtype)
                     loss = torch.empty(k, self.n_sel, dtype=lp0.dtype) if nxt is not None else None
                     if want_ent_top:
+                        js = torch.empty(k, self.n_sel, dtype=lp0.dtype)
                         ent = torch.empty(k, self.n_sel, dtype=lp0.dtype)
                         top = torch.empty(k, self.n_sel, dtype=torch.long)
                 for j in range(k):
@@ -565,6 +566,7 @@ class ConditionRunner:
                     if loss is not None:
                         loss[j, r0:r1] = -lp.gather(-1, nxt[r0:r1, None])[:, 0]
                     if want_ent_top:
+                        js[j, r0:r1] = jensen_shannon_rows(lp0, lp)
                         ent[j, r0:r1] = entropy_rows(lp)
                         top[j, r0:r1] = lp.argmax(-1)
                     del lp
@@ -575,7 +577,8 @@ class ConditionRunner:
                 if want_kl_rows:
                     out["kl_rows"] = kl[j].clone()
                 if want_ent_top:
-                    out.update(entropy=float(ent[j].mean()), entropy_rows=ent[j].clone(), top1_ids=top[j].clone())
+                    out.update(js=float(js[j].mean()), entropy=float(ent[j].mean()), entropy_rows=ent[j].clone(),
+                               top1_ids=top[j].clone())
                 yield out
 
     def score_kl_loss(self, conditions: Sequence[dict[int, torch.Tensor]], nxt_ids: torch.Tensor | None = None, *,

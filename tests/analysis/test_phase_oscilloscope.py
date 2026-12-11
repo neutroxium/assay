@@ -568,3 +568,37 @@ def test_phase_regime_at_unit_scale_pole_ood_and_max_stat_p(h64):
                                 n_controls=4, seed=2)
     assert 1 / 5 - 1e-12 <= ls.p_grid <= 1.0 and 1 <= ls.rank_grid <= 5
     assert P.grid_max_stat([], [[]] * 4) == (5, 1.0)
+
+
+def test_dose_phase_holm_p_values_and_prompt_js_float64_parity(h64):
+    from assay.core.engine import jensen_shannon_rows, last_token_sel
+    from assay.core.stats import holm_bonferroni
+
+    h = h64
+    rec = "L2 N5 +1.0"
+    prompts = ["Who are you, really?", "Tell me about rivers"]
+    r = P.sweep_dose_phase(h, rec, scales=(-1.0, 0.5, 1.5), prompts=prompts, n_mixtures=9, seed=4, chunk_rows=64)
+    r_ch = P.sweep_dose_phase(h, rec, scales=(-1.0, 0.5, 1.5), prompts=prompts, n_mixtures=9, seed=4, chunk_rows=1)
+
+    assert r.point_at(0.0).prompt_js == 0.0 and r.point_at(0.0).p_rotated_prompt_holm == 1.0
+    nz = [p for p in r.points if p.scale != 0.0]
+    exp_holm = holm_bonferroni([p.p_rotated_prompt for p in nz])
+    assert [p.p_rotated_prompt_holm for p in nz] == pytest.approx(exp_holm, abs=1e-12)
+    for p, q in zip(r.points, r_ch.points):
+        assert abs(p.prompt_js - q.prompt_js) < 1e-12
+        assert p.p_rotated_prompt_holm == q.p_rotated_prompt_holm
+
+    # Exact float64 parity of prompt_js against naive intervene() forward
+    base = recipe_delta_acts(h, parse_recipe(rec))
+    batch = h.model_inputs(prompts)
+    sel = last_token_sel(batch["attention_mask"])
+    with torch.no_grad():
+        lp0 = torch.log_softmax(h.model(**batch, use_cache=False).logits[sel].double().cpu(), dim=-1)
+    for p in nz:
+        ivs = [Intervention(L, list(range(h.d_mlp)), "add", p.scale * base[L], units="raw") for L in sorted(base)]
+        with intervene(h, ivs), torch.no_grad():
+            lp = torch.log_softmax(h.model(**batch, use_cache=False).logits[sel].double().cpu(), dim=-1)
+        ref_js = float(jensen_shannon_rows(lp0, lp).mean())
+        assert 0.0 <= p.prompt_js <= math.log(2.0) + 1e-12
+        assert abs(p.prompt_js - ref_js) < 1e-11
+

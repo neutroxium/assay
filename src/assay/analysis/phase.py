@@ -42,7 +42,7 @@ from assay.core.engine import (
 )
 from assay.core.hooks import NeuronRef, neuron_dose_scale
 from assay.core.model import ModelHandle
-from assay.core.stats import empirical_p_upper, json_safe
+from assay.core.stats import empirical_p_upper, holm_bonferroni, json_safe
 from assay.core.store import ActivationStore
 
 from .audit import (
@@ -152,6 +152,11 @@ class DosePhasePoint:
     rank_rotated_prompt: int
     p_rotated_prompt: float
     breaks_out: bool  # p_rotated_prompt <= sig_alpha and prompt_kl >= kl_floor
+    p_rotated_prompt_holm: float = 1.0  # Holm-Bonferroni adjusted across non-zero doses
+    prompt_js: float = 0.0  # mean Jensen-Shannon divergence JS(P_0, P_alpha) at the last prompt token (nats)
+
+
+PhasePoint = DosePhasePoint
 
 
 @dataclass(frozen=True)
@@ -439,9 +444,9 @@ def sweep_dose_phase(
         top = r["top1_ids"]
         flip = float((top != top0).double().mean())
         mk = [next(it)["kl"] for _ in range(M)]
-        _check_finite(r["kl"], r["entropy"], *mk)
-        per_dose[a] = {"prompt_kl": r["kl"], "entropy": r["entropy"], "flip": flip, "tok": dec([int(top[0])]),
-                       "mix": mk}
+        _check_finite(r["kl"], r["js"], r["entropy"], *mk)
+        per_dose[a] = {"prompt_kl": r["kl"], "prompt_js": r["js"], "entropy": r["entropy"], "flip": flip,
+                       "tok": dec([int(top[0])]), "mix": mk}
 
     # ---- held-out eval texts: recipe and mixtures at every non-zero dose (all next-token predictions)
     ebatch = h.model_inputs(list(eval_texts))
@@ -460,6 +465,12 @@ def sweep_dose_phase(
         _check_finite(ekl, dl)
         per_dose[a].update(eval_kl=ekl, delta_loss=dl, mix_ppl=mppl)
 
+    # Precompute raw per-dose p-values and Holm-Bonferroni adjustments across non-zero doses
+    rank_p_by_dose: dict[float, tuple[int, float]] = {}
+    for a in nz:
+        rank_p_by_dose[a] = empirical_p_upper(per_dose[a]["prompt_kl"], per_dose[a]["mix"])
+    holm_by_dose = dict(zip(nz, holm_bonferroni([rank_p_by_dose[a][1] for a in nz])))
+
     points: list[DosePhasePoint] = []
     for a in alphas:
         rho = 0.0 if a == 0.0 else abs(a) * rho1  # rho(0) = 0: never 0 * inf on dead neurons
@@ -472,11 +483,11 @@ def sweep_dose_phase(
                 null_ppl_q75=1.0, prompt_entropy=H0m, prompt_delta_entropy=0.0, top1_flip_rate=0.0,
                 top1_token_sample=clean_tok, mixture_prompt_kls=[0.0] * M, null_min=0.0, null_q25=0.0,
                 null_median=0.0, null_q75=0.0, null_max=0.0, rank_rotated_prompt=M + 1, p_rotated_prompt=1.0,
-                breaks_out=False))
+                breaks_out=False, p_rotated_prompt_holm=1.0, prompt_js=0.0))
             continue
         r = per_dose[a]
         mk = np.asarray(r["mix"], dtype=np.float64)
-        rank, p = empirical_p_upper(r["prompt_kl"], r["mix"])
+        rank, p = rank_p_by_dose[a]
         ppl = _ppl(r["delta_loss"])
         mp = np.asarray(r["mix_ppl"], dtype=np.float64)
         points.append(DosePhasePoint(
@@ -489,7 +500,8 @@ def sweep_dose_phase(
             mixture_prompt_kls=[float(x) for x in mk], null_min=float(mk.min()),
             null_q25=float(np.quantile(mk, 0.25)), null_median=float(np.quantile(mk, 0.5)),
             null_q75=float(np.quantile(mk, 0.75)), null_max=float(mk.max()), rank_rotated_prompt=rank,
-            p_rotated_prompt=float(p), breaks_out=bool(p <= sig_alpha and r["prompt_kl"] >= kl_floor)))
+            p_rotated_prompt=float(p), breaks_out=bool(p <= sig_alpha and r["prompt_kl"] >= kl_floor),
+            p_rotated_prompt_holm=float(holm_by_dose[a]), prompt_js=float(r["prompt_js"])))
 
     reg_pt = regime_point(points, 1.0)
     regime = point_regime(reg_pt, kl_floor)
