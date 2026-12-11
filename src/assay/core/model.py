@@ -200,6 +200,45 @@ class ModelHandle:
             f"d_model={self.d_model}, d_mlp={self.d_mlp}, device={self.device}, dtype={self.dtype})"
         )
 
+    def summary(self) -> dict[str, Any]:
+        """Strict JSON-safe metadata and memory-footprint inspector (tied storage counted once)."""
+        from .stats import json_safe
+
+        seen: set[int] = set()
+        n_params = 0
+        param_bytes = 0
+        for p in self.model.parameters():
+            ptr = p.data_ptr()
+            if ptr in seen:
+                continue
+            seen.add(ptr)
+            n = int(p.numel())
+            n_params += n
+            param_bytes += n * int(p.element_size())
+        return json_safe(
+            {
+                "name": self.name,
+                "family": self.family,
+                "n_layers": self.n_layers,
+                "d_model": self.d_model,
+                "d_mlp": self.d_mlp,
+                "vocab_size": self.vocab_size,
+                "gated": self.adapter.gated,
+                "tied_embeddings": self.adapter.tied,
+                "has_post_mlp_norm": self.adapter.has_post_mlp_norm,
+                "parallel_residual": self.adapter.parallel_residual,
+                "loop_steps": self.adapter.loop_steps,
+                "truncated": self.truncated,
+                "dtype": str(self.dtype).replace("torch.", ""),
+                "device": str(self.device),
+                "max_length": self.max_length,
+                "n_params": n_params,
+                "param_bytes": param_bytes,
+                "ram_mb": param_bytes / (1024.0 * 1024.0),
+                "ram_gb": param_bytes / 1e9,
+            }
+        )
+
     # ------------------------------------------------------------- forward state
     def _capture_state(self, module: nn.Module, args: tuple, kwargs: dict) -> None:
         ids = kwargs.get("input_ids")

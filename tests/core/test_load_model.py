@@ -95,3 +95,32 @@ def test_record_stop_at_layer(family):
         assert h.forward(texts).shape[0] == 2
     finally:
         hd.remove()
+
+
+def test_model_handle_summary_metadata_and_memory_footprint():
+    import json
+
+    from assay.core.testing import tiny_looped_model
+
+    h_tied = tiny_model("qwen3", n_layers=2, d_model=64, d_mlp=128, dtype="float32", tie=True)
+    h_untied = tiny_model("qwen3", n_layers=2, d_model=64, d_mlp=128, dtype="float32", tie=False)
+    s_tied = h_tied.summary()
+    s_untied = h_untied.summary()
+    # Strict JSON-safe
+    assert json.loads(json.dumps(s_tied, allow_nan=False)) == s_tied
+    assert s_tied["family"] == "qwen3" and s_tied["n_layers"] == 2
+    assert s_tied["d_model"] == 64 and s_tied["d_mlp"] == 128 and s_tied["vocab_size"] == 260
+    assert s_tied["tied_embeddings"] is True and s_untied["tied_embeddings"] is False
+    assert s_tied["has_post_mlp_norm"] is False and s_tied["loop_steps"] == 1 and s_tied["dtype"] == "float32"
+    # Untied model has exactly one extra vocab_size * d_model embedding/head table
+    assert s_untied["n_params"] - s_tied["n_params"] == h_tied.vocab_size * h_tied.d_model
+    assert s_tied["param_bytes"] == s_tied["n_params"] * 4
+    assert s_tied["ram_gb"] == pytest.approx(s_tied["param_bytes"] / 1e9, rel=0, abs=1e-15)
+    assert s_tied["ram_mb"] == pytest.approx(s_tied["param_bytes"] / (1024.0 * 1024.0), rel=0, abs=1e-15)
+    # float64 doubles byte footprint vs float32
+    h_f64 = tiny_model("qwen3", n_layers=2, d_model=64, d_mlp=128, dtype="float64", tie=True)
+    assert h_f64.summary()["param_bytes"] == 2 * s_tied["param_bytes"]
+    # Post-MLP norm and looped model flags
+    assert tiny_model("gemma2").summary()["has_post_mlp_norm"] is True
+    s_loop = tiny_looped_model(total_ut_steps=4).summary()
+    assert s_loop["family"] == "ouro" and s_loop["loop_steps"] == 4 and s_loop["has_post_mlp_norm"] is True
