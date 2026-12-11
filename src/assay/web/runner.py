@@ -85,8 +85,14 @@ VERBS: dict[str, tuple[tuple[str, ...], tuple[str, ...], dict[str, str], tuple[s
     "verify": (("verify",), ("_",), {
         **_COMMON, **_SEED, "ref": "ref", "mode": "mode", "value": "value", "texts": "text",
         "n_controls": "n_controls"}, ("ref",)),
+    "scan": (("scan",), (), {
+        **_COMMON, **_SEED, "mode": "mode", "layers": "layer", "preset": "preset", "texts": "text", "k": "k",
+        "n_perm": "n_perm", "train_frac": "train_frac", "position": "position", "emit_recipe": "emit_recipe",
+        "recipe_k": "recipe_k", "recipe_dose": "recipe_dose"}, ()),
 }
 _DECOMPOSE_TEXT_FIELDS = ("pos_texts", "neg_texts", "roles")  # inline replacements for --pos-file / --roles-json
+_CONTRAST_TEXT_FIELDS = ("pos_texts", "neg_texts")  # inline replacements for --pos-file / --neg-file
+_CONTRAST_VERBS = frozenset({"scan"})
 _NUMBER_LIST_FIELDS = ("k_fracs", "scales", "doses_a", "doses_b")
 
 
@@ -150,6 +156,28 @@ def _convert(action: argparse.Action, value: Any, name: str) -> Any:
             raise cli.CLIError(f"{name} must be true or false")
         return value
     if isinstance(action, argparse._AppendAction):
+        if action.type is not None:
+            if isinstance(value, str):
+                raw_items: list[Any] = [p for p in re.split(r"[,;\s]+", value.strip()) if p]
+            elif isinstance(value, list):
+                raw_items = value
+            else:
+                raise cli.CLIError(f"{name} must be a list of numbers or comma-separated string")
+            if len(raw_items) > MAX_LIST_ITEMS:
+                raise cli.CLIError(f"{name} holds more than {MAX_LIST_ITEMS} entries")
+            out_list = []
+            for item in raw_items:
+                if isinstance(item, bool) or not isinstance(item, (int, float, str)):
+                    raise cli.CLIError(f"{name} entries must be numbers")
+                if isinstance(item, str) and len(item) > 64:
+                    raise cli.CLIError(f"{name}: number is too long")
+                try:
+                    out_list.append(action.type(str(item)))
+                except argparse.ArgumentTypeError as e:
+                    raise cli.CLIError(f"{name}: {e}") from None
+                except (ValueError, TypeError, OverflowError):
+                    raise cli.CLIError(f"{name}: not a valid number: {item!r}") from None
+            return out_list or None
         return _text_list(value, name) or None
     if name in _NUMBER_LIST_FIELDS and isinstance(value, list):
         if len(value) > MAX_LIST_ITEMS or any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in value):
@@ -253,6 +281,9 @@ def _validate(ns: argparse.Namespace, verb: str) -> None:
             parse_neurons(ns.src_neurons)
         except ValueError as e:
             raise cli.CLIError(f"src_neurons: {e}") from None
+    elif verb == "scan" and ns.mode == "contrastive":
+        if not (0.0 < ns.train_frac < 1.0):
+            raise cli.CLIError(f"train_frac must lie strictly in (0, 1), got {ns.train_frac!r}")
     if verb.startswith("phase"):
         if ns.fluency_wall <= 1.0:
             raise cli.CLIError("fluency_wall must be > 1")
@@ -285,6 +316,25 @@ def _inline_roles(params: Mapping[str, Any], ns: argparse.Namespace) -> None:
         ns.inline_roles = ({"contrast": (pos, neg)}, False)
 
 
+def _inline_contrast(params: Mapping[str, Any], ns: argparse.Namespace, *, required: bool) -> None:
+    preset = params.get("preset") is not None
+    pair = params.get("pos_texts") is not None or params.get("neg_texts") is not None
+    if not required:
+        if preset or pair:
+            raise cli.CLIError("preset, pos_texts and neg_texts are only valid in contrastive mode")
+        return
+    if preset and pair:
+        raise cli.CLIError("give either preset or pos_texts + neg_texts, not both")
+    if not preset and not pair:
+        raise cli.CLIError("give either preset or pos_texts + neg_texts")
+    if pair:
+        pos = _text_list(params.get("pos_texts"), "pos_texts")
+        neg = _text_list(params.get("neg_texts"), "neg_texts")
+        if len(pos) < 2 or len(neg) < 2:
+            raise cli.CLIError("pos_texts and neg_texts both need at least 2 non-empty prompts")
+        ns.inline_contrast = (pos, neg)
+
+
 def build_namespace(verb: str, params: Mapping[str, Any], *, trust_remote_code: bool = False,
                     allow_pickle: bool = False) -> argparse.Namespace:
     """A validated CLI namespace for ``verb``; raises :class:`assay.cli.CLIError` on anything unexpected."""
@@ -293,7 +343,11 @@ def build_namespace(verb: str, params: Mapping[str, Any], *, trust_remote_code: 
     if not isinstance(params, Mapping):
         raise cli.CLIError("params must be an object")
     path, dummy, fields, required = VERBS[verb]
-    allowed = set(fields) | (set(_DECOMPOSE_TEXT_FIELDS) if verb == "decompose" else set())
+    inline_fields = (
+        set(_DECOMPOSE_TEXT_FIELDS) if verb == "decompose"
+        else (set(_CONTRAST_TEXT_FIELDS) if verb in _CONTRAST_VERBS else set())
+    )
+    allowed = set(fields) | inline_fields
     unknown = sorted(set(params) - allowed)
     if unknown:
         raise cli.CLIError(f"unknown parameter(s) for {verb}: {', '.join(map(repr, unknown[:5]))}")
@@ -304,7 +358,7 @@ def build_namespace(verb: str, params: Mapping[str, Any], *, trust_remote_code: 
     ns = parser.parse_args([*path, *dummy])
     actions = {a.dest: a for a in _leaf_parser(parser, path)._actions}
     for name, value in params.items():
-        if value is None or name in _DECOMPOSE_TEXT_FIELDS:
+        if value is None or name in inline_fields:
             continue
         dest = fields[name]
         if dest.startswith("!"):
@@ -317,6 +371,8 @@ def build_namespace(verb: str, params: Mapping[str, Any], *, trust_remote_code: 
     ns.device, ns.out, ns.json = "cpu", None, True
     if verb == "decompose":
         _inline_roles(params, ns)
+    elif verb == "scan":
+        _inline_contrast(params, ns, required=(ns.mode == "contrastive"))
     _validate(ns, verb)
     return ns
 

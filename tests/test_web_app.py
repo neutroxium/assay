@@ -416,6 +416,8 @@ JOBS = {
                              {"kl_interaction", "control_kl_interactions"}),
     "decompose": ({"tiny": True, "layer": 1, "preset": "injection", "k": 4, "n_rotations": 2, "n_random": 2,
                    "gen_tokens": 2}, {"conditions", "top_neurons"}),
+    "scan": ({"tiny": True, "mode": "weight", "layers": [0, 1], "k": 5, "emit_recipe": True},
+             {"kind", "scan_mode", "entropy_null_candidates", "emitted_recipe"}),
 }
 
 
@@ -430,7 +432,7 @@ def test_job_runs_end_to_end(shared, verb):
     assert job["status"] == "done" and job["exit_code"] == 0, job["error"]
     assert keys <= set(job["result"])
     assert job["name"].startswith(verb.replace("_", " ")) and job["name"].endswith("tiny")
-    assert job["forwards"] > 0 or verb == "interactions_coupled"
+    assert job["forwards"] > 0 or verb in ("interactions_coupled", "scan")
     json.dumps(job["result"], allow_nan=False)
     if verb == "transplant":
         integrity = job["result"]["integrity"]
@@ -468,6 +470,37 @@ def test_transplant_extended_options(shared):
     assert res["component_synergy"]["joint_components"] == ["attn_all", "mlp_all"]
     assert len(res["procrustes"]["layers"]) == res["n_layers"]
     assert res["integrity"]["base_restored_bit_for_bit"] and res["integrity"]["target_restored_bit_for_bit"]
+
+
+def test_scan_modes_inline_contrast_and_security(shared):
+    # File path parameters are never accepted over HTTP
+    for bad in ("pos_file", "neg_file"):
+        status, payload = run(shared, "scan", {"tiny": True, "mode": "contrastive", bad: "C:/secret.txt"})
+        assert status == 400 and "unknown parameter" in payload["error"]
+    # Missing or conflicting contrastive inputs
+    assert run(shared, "scan", {"tiny": True, "mode": "contrastive"})[0] == 400
+    assert run(shared, "scan", {"tiny": True, "mode": "contrastive", "preset": "injection",
+                                "pos_texts": ["a", "b"], "neg_texts": ["c", "d"]})[0] == 400
+    assert run(shared, "scan", {"tiny": True, "mode": "contrastive", "pos_texts": ["only one"],
+                                "neg_texts": ["c", "d"]})[0] == 400
+    assert run(shared, "scan", {"tiny": True, "mode": "weight", "preset": "injection"})[0] == 400
+    assert run(shared, "scan", {"tiny": True, "mode": "weight", "layers": list(range(257))})[0] == 400
+
+    # Inline pos_texts/neg_texts contrastive scan runs end-to-end
+    job = finished(shared, "scan", {
+        "tiny": True, "mode": "contrastive", "layers": "0, 1", "k": 4, "n_perm": 3, "emit_recipe": True,
+        "recipe_k": 2, "pos_texts": ["alpha one", "alpha two", "alpha three", "alpha four"],
+        "neg_texts": ["beta one", "beta two", "beta three", "beta four"],
+    })
+    assert job["status"] == "done" and job["exit_code"] == 0, job["error"]
+    assert job["result"]["scan_mode"] == "contrastive" and job["result"]["preset"] == "custom"
+    assert job["result"]["layers"] == [0, 1] and len(job["result"]["candidates"]) == 4
+    assert len(job["result"]["emitted_recipe"]["terms"]) == 2
+
+    # Outliers mode
+    out_job = finished(shared, "scan", {"tiny": True, "mode": "outliers", "layers": [0], "k": 3,
+                                        "texts": ["The river rose over its banks today."]})
+    assert out_job["status"] == "done" and out_job["result"]["scan_mode"] == "outliers"
 
 
 def test_the_model_is_loaded_once_and_reused(shared):
@@ -621,7 +654,7 @@ def test_every_form_field_is_one_the_api_accepts():
     shared_fields = {"tiny", "model", "dtype"}  # the model row cloned into each form
     for verb, block in re.findall(r'<form [^>]*data-verb="(\w+)".*?>(.*?)</form>', page, re.S):
         names = set(re.findall(r'data-param="(\w+)"', block))
-        accepted = set(runner_mod.VERBS[verb][2]) | ({"pos_texts", "neg_texts"} if verb == "decompose" else set())
+        accepted = set(runner_mod.VERBS[verb][2]) | ({"pos_texts", "neg_texts"} if verb in ("decompose", "scan") else set())
         assert names <= accepted, (verb, names - accepted)
         assert set(runner_mod.VERBS[verb][3]) <= names, verb
         if 'class="model-row"' in block:

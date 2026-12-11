@@ -121,6 +121,7 @@
       <button type="button" role="tab" data-sub="phase_curve">Phase curve</button>
       <button type="button" role="tab" data-sub="phase_landscape">Phase landscape</button>
       <button type="button" role="tab" data-sub="ablate">Ablate</button>
+      <button type="button" role="tab" data-sub="scan">Scan</button>
     </div>
 
     <form class="panel" data-verb="audit" data-panel="audit" autocomplete="off">
@@ -200,6 +201,53 @@
       </details>
       <div class="model-row"></div>
       <div class="actions"><button type="submit">Run ablation</button></div>
+    </form>
+
+    <form class="panel" data-verb="scan" data-panel="scan" autocomplete="off" hidden>
+      <div class="fields">
+        <label>Mode
+          <select data-param="mode">
+            <option value="">weight</option><option>contrastive</option><option>outliers</option>
+          </select>
+        </label>
+        <label>Layers <input data-param="layers" placeholder="all (e.g. 0,1,2)"></label>
+        <label>Top-k <input data-param="k" inputmode="numeric" placeholder="20"></label>
+        <label>Contrastive preset
+          <select data-param="preset">
+            <option value="">none / inline prompts</option>
+            <option>injection</option>
+            <option>factual_vs_math</option>
+            <option>formal_vs_casual</option>
+          </select>
+        </label>
+        <label>Position
+          <select data-param="position"><option value="">last</option><option>mean</option></select>
+        </label>
+        <label>Permutations <input data-param="n_perm" inputmode="numeric" placeholder="19"></label>
+        <label>Train fraction <input data-param="train_frac" inputmode="decimal" placeholder="0.5"></label>
+        <label>Recipe k <input data-param="recipe_k" inputmode="numeric" placeholder="5"></label>
+        <label>Recipe dose <input data-param="recipe_dose" inputmode="decimal" placeholder="1.0"></label>
+        <label>Seed <input data-param="seed" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" data-param="emit_recipe" data-kind="flag"> Emit recipe</label>
+      </div>
+      <details><summary>Contrastive inline prompts (contrastive mode without preset)</summary>
+        <div class="fields fields-wide">
+          <label>Positive prompts, one per line (at least 2)
+            <textarea data-param="pos_texts" data-kind="lines" rows="3"></textarea>
+          </label>
+          <label>Negative prompts, one per line (at least 2)
+            <textarea data-param="neg_texts" data-kind="lines" rows="3"></textarea>
+          </label>
+        </div>
+      </details>
+      <details><summary>Passages (outliers mode)</summary>
+        <div class="fields fields-wide"><label>One per line (default: held-out passages)
+          <textarea data-param="texts" data-kind="lines" rows="3"></textarea></label></div>
+      </details>
+      <div class="model-row"></div>
+      <div class="actions"><button type="submit">Run neuron scan</button></div>
     </form>
     <div class="results" data-results="audit" aria-live="polite"></div>
   </section>

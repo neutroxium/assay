@@ -850,12 +850,14 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     from assay.analysis import scan as SC
 
     layers = args.layer or None
+    inline = getattr(args, "inline_contrast", None)  # (pos, neg): workbench sends prompts, never file paths
     if args.mode == "contrastive":
         if not (0.0 < args.train_frac < 1.0):
             raise CLIError(f"--train-frac must lie strictly in (0, 1), got {args.train_frac!r}")
         has_preset = bool(args.preset)
         has_files = bool(args.pos_file or args.neg_file)
-        if has_preset == has_files:
+        has_inline = inline is not None
+        if sum((has_preset, has_files, has_inline)) != 1:
             raise CLIError("--mode contrastive requires either --preset or --pos-file/--neg-file")
         if has_files and not (args.pos_file and args.neg_file):
             raise CLIError("--pos-file and --neg-file go together")
@@ -872,8 +874,8 @@ def _cmd_scan(args: argparse.Namespace) -> int:
                 preset=args.preset,
             )
         else:
-            pos = _read_lines(args.pos_file, "--pos-file")
-            neg = _read_lines(args.neg_file, "--neg-file")
+            pos, neg = inline if has_inline else (_read_lines(args.pos_file, "--pos-file"),
+                                                  _read_lines(args.neg_file, "--neg-file"))
             r = SC.scan_contrastive_neurons(
                 h,
                 pos,
@@ -904,7 +906,7 @@ def _cmd_scan(args: argparse.Namespace) -> int:
         _emit(args, payload, "\n".join(lines))
         return 0
 
-    if args.preset or args.pos_file or args.neg_file:
+    if args.preset or args.pos_file or args.neg_file or inline is not None:
         raise CLIError(f"--preset / --pos-file / --neg-file are only valid with --mode contrastive (got {args.mode})")
 
     h = _load(args)
