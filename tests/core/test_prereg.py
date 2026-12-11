@@ -8,14 +8,18 @@ from pathlib import Path
 
 import pytest
 
-from assay.analysis.audit import parse_recipe
+from assay.analysis.audit import audit_recipe, parse_recipe
 from assay.core.prereg import (
     PREREG_SCHEMA_VERSION,
     PreregSpec,
+    PreregVerification,
     canonical_recipe_info,
+    infer_result_kind,
     load_prereg,
     save_prereg,
+    verify_result_against_prereg,
 )
+from assay.core.testing import tiny_model
 
 
 def _sample_spec(**overrides) -> PreregSpec:
@@ -137,3 +141,61 @@ def test_prereg_core_does_not_import_analysis():
                 assert not alias.name.startswith("assay.analysis")
         elif isinstance(node, ast.ImportFrom):
             assert not (node.module or "").startswith("assay.analysis")
+
+
+def test_verify_result_against_prereg_passes_and_catches_every_deviation(tmp_path: Path):
+    h = tiny_model("qwen3", n_layers=3, d_model=32, d_mlp=64, dtype="float32")
+    prompts = ("Who are you?", "Explain a compass.")
+    res = audit_recipe(
+        h,
+        "L0 N3 +1.0 L2 N7 -0.5",
+        prompts=prompts,
+        n_controls=5,
+        n_mixtures=5,
+        run_position_split=False,
+        seed=4,
+    ).to_dict()
+    assert infer_result_kind(res) == "audit"
+
+    spec = PreregSpec(
+        verb="audit",
+        model=h.name,
+        recipe="L2 N7 -0.5 L0 N3 +1.0",  # different input order, same canonical recipe & sha256
+        prompts=prompts,
+        thresholds={"ood_warn_ratio": 1.0},
+        n_controls=4,  # result ran 5 >= 4
+        seed=4,
+        created_utc="2026-11-26T12:00:00Z",
+    )
+    prereg_path = save_prereg(spec, tmp_path / "prereg.json")
+    result_path = tmp_path / "result.json"
+    result_path.write_text(json.dumps(res, allow_nan=False), encoding="utf-8")
+
+    v = verify_result_against_prereg(result_path, prereg_path)
+    assert isinstance(v, PreregVerification)
+    assert v.passed is True
+    assert v.deviations == []
+    assert v.spec_sha256 == spec.spec_sha256()
+    assert v.checks["verb_kind"] and v.checks["model"] and v.checks["recipe_canonical"]
+    assert v.checks["recipe_sha256"] and v.checks["seed"] and v.checks["n_controls"]
+    assert v.checks["prompt_count"] and v.checks["prompts_exact"] and v.checks["thresholds"]
+
+    # Every individual tamper / deviation is caught cleanly
+    cases = [
+        ("verb", lambda d: d.pop("dose_audit"), "verb"),
+        ("model", lambda d: d.__setitem__("model", "other-model"), "model mismatch"),
+        ("recipe_canon", lambda d: d["recipe"].__setitem__("canonical", "L0N3+2"), "recipe canonical mismatch"),
+        ("recipe_sha", lambda d: d["recipe"].__setitem__("sha256", "0" * 64), "recipe sha256 mismatch"),
+        ("seed", lambda d: d["settings"].__setitem__("seed", 99) or d["random_neuron_controls"].__setitem__("seed", 99), "seed mismatch"),
+        ("n_controls", lambda d: d["random_neuron_controls"].__setitem__("n_controls", 2), "n_controls below"),
+        ("prompt_count", lambda d: d["settings"].__setitem__("prompts", ["Who are you?"]), "prompt count mismatch"),
+        ("prompt_text", lambda d: d["settings"].__setitem__("prompts", ["Who are you?", "Different prompt."]), "prompt texts differ"),
+        ("threshold", lambda d: d["settings"].__setitem__("ood_warn_ratio", 2.5), "threshold 'ood_warn_ratio' mismatch"),
+    ]
+    for label, mutator, expected_msg in cases:
+        tampered = json.loads(json.dumps(res))
+        mutator(tampered)
+        vt = verify_result_against_prereg(tampered, spec)
+        assert vt.passed is False, label
+        assert any(expected_msg in msg for msg in vt.deviations), (label, vt.deviations)
+

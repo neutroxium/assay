@@ -22,13 +22,17 @@ from pathlib import Path
 from typing import Any
 
 from .norms import _atomic_write_text
+from .stats import json_safe
 
 __all__ = [
     "PREREG_SCHEMA_VERSION",
     "PREREG_VERBS",
     "MAX_PREREG_BYTES",
     "PreregSpec",
+    "PreregVerification",
     "canonical_recipe_info",
+    "infer_result_kind",
+    "verify_result_against_prereg",
     "save_prereg",
     "load_prereg",
 ]
@@ -392,3 +396,399 @@ def save_prereg(spec: PreregSpec, path: str | Path) -> Path:
 def load_prereg(path: str | Path) -> PreregSpec:
     """Load and verify a :class:`PreregSpec` JSON file."""
     return PreregSpec.load(path)
+
+
+# ============================================================================ verification
+@dataclass(frozen=True)
+class PreregVerification:
+    """Result of verifying a saved ``assay --json`` payload against a frozen :class:`PreregSpec`."""
+
+    passed: bool
+    spec_sha256: str
+    checks: dict[str, bool]
+    deviations: list[str]
+    inferred_verb: str | None = None
+    prereg_verb: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return json_safe(
+            {
+                "passed": self.passed,
+                "spec_sha256": self.spec_sha256,
+                "prereg_verb": self.prereg_verb,
+                "inferred_verb": self.inferred_verb,
+                "checks": dict(self.checks),
+                "deviations": list(self.deviations),
+            }
+        )
+
+
+def _load_json_dict(source: Mapping[str, Any] | str | Path, what: str) -> dict[str, Any]:
+    if isinstance(source, Mapping):
+        return dict(source)
+    p = Path(source)
+    if not p.is_file():
+        raise FileNotFoundError(f"{what} file not found: {p}")
+    size = p.stat().st_size
+    if size > MAX_PREREG_BYTES * 8:  # allow larger result payloads (up to 16 MiB)
+        raise ValueError(f"{what} file is {size} bytes, over the {MAX_PREREG_BYTES * 8}-byte limit")
+    try:
+        text = p.read_bytes().decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        raise ValueError(f"{what} file is not valid UTF-8") from e
+    try:
+        data = json.loads(text, parse_constant=_reject_constant)
+    except json.JSONDecodeError as e:
+        raise ValueError(f"{what} file is not valid JSON: {e}") from e
+    if not isinstance(data, dict):
+        raise ValueError(f"{what} JSON must be an object, got {type(data).__name__}")
+    return data
+
+
+def infer_result_kind(result: Mapping[str, Any]) -> str | None:
+    """Infer the assay verb that produced a saved ``assay --json`` result dictionary."""
+    if not isinstance(result, Mapping):
+        return None
+    explicit = result.get("kind") or result.get("verb")
+    if isinstance(explicit, str) and explicit.strip():
+        try:
+            return _normalize_verb(explicit)
+        except ValueError:
+            pass
+    if "dose_audit" in result and "random_neuron_controls" in result and "rotated_mixture_controls" in result:
+        return "audit"
+    if "points" in result and "phase_regime" in result and "p_sweep" in result:
+        return "phase_curve"
+    if "cells" in result and "p_grid" in result and "doses_a" in result:
+        return "phase_landscape"
+    if "control_deltas" in result and "focus_mode" in result and "layer" in result and "neuron" in result:
+        return "ablate"
+    if "rows" in result and "ref" in result and "prompt" in result and "dose" in result:
+        return "steer"
+    if "pairs" in result and "src_layer" in result and "dst_layer" in result:
+        return "interactions_coupled"
+    if "kl_interaction" in result and "normalized_kl_interaction" in result and "neuron_a" in result:
+        return "interactions_synergy"
+    if ("privileged_basis_gap" in result and "top_neurons" in result and "conditions" in result) or (
+        isinstance(result.get("roles"), Mapping) and "split" in result
+    ):
+        return "decompose"
+    if "unembed_meter" in result and "channel_selectivity" in result and "activation" in result:
+        return "oscilloscope"
+    if "equality" in result and "verified" in result:
+        return "verify"
+    if "weight_diff" in result and "components" in result and "integrity" in result:
+        return "transplant"
+    if "scan_mode" in result and "candidates" in result:
+        return "scan"
+    if "target_kl" in result and "control_target_kls" in result:
+        return "erasure"
+    if "layer_stats" in result and "trajectory_mode" in result:
+        return "trajectory"
+    return None
+
+
+def _norm_model_name(name: str) -> str:
+    return name.strip().replace("\\", "/")
+
+
+def _extract_model(result: Mapping[str, Any]) -> str | None:
+    for key in ("model", "base_model"):
+        v = result.get(key)
+        if isinstance(v, str) and v.strip():
+            return v
+    settings = result.get("settings")
+    if isinstance(settings, Mapping):
+        v = settings.get("model")
+        if isinstance(v, str) and v.strip():
+            return v
+    roles = result.get("roles")
+    if isinstance(roles, Mapping) and roles:
+        first = next(iter(roles.values()))
+        if isinstance(first, Mapping) and isinstance(first.get("model"), str):
+            return first["model"]
+    return None
+
+
+def _extract_revision(result: Mapping[str, Any]) -> str | None:
+    for key in ("model_revision", "revision"):
+        v = result.get(key)
+        if isinstance(v, str) and v.strip():
+            return v
+    settings = result.get("settings")
+    if isinstance(settings, Mapping):
+        for key in ("model_revision", "revision"):
+            v = settings.get(key)
+            if isinstance(v, str) and v.strip():
+                return v
+    return None
+
+
+def _extract_seed(result: Mapping[str, Any]) -> int | None:
+    candidates: list[Any] = [result.get("seed")]
+    for sub in ("settings", "random_neuron_controls", "controls"):
+        m = result.get(sub)
+        if isinstance(m, Mapping):
+            candidates.append(m.get("seed"))
+    roles = result.get("roles")
+    if isinstance(roles, Mapping) and roles:
+        first = next(iter(roles.values()))
+        if isinstance(first, Mapping):
+            candidates.append(first.get("seed"))
+    for v in candidates:
+        if isinstance(v, int) and not isinstance(v, bool):
+            return int(v)
+    return None
+
+
+def _extract_n_controls(result: Mapping[str, Any], verb: str) -> int | None:
+    if verb == "audit":
+        rn = result.get("random_neuron_controls")
+        if isinstance(rn, Mapping) and isinstance(rn.get("n_controls"), int) and not isinstance(rn["n_controls"], bool):
+            return int(rn["n_controls"])
+    if verb == "phase_curve":
+        v = result.get("n_mixtures")
+        if isinstance(v, int) and not isinstance(v, bool):
+            return int(v)
+    if verb == "decompose":
+        v = result.get("n_rotations")
+        if isinstance(v, int) and not isinstance(v, bool):
+            return int(v)
+        roles = result.get("roles")
+        if isinstance(roles, Mapping) and roles:
+            first = next(iter(roles.values()))
+            if isinstance(first, Mapping) and isinstance(first.get("n_rotations"), int):
+                return int(first["n_rotations"])
+    if verb == "scan":
+        v = result.get("n_perm")
+        if isinstance(v, int) and not isinstance(v, bool):
+            return int(v)
+    for key in ("n_controls", "n_mixtures", "n_perm"):
+        v = result.get(key)
+        if isinstance(v, int) and not isinstance(v, bool):
+            return int(v)
+    for sub in ("settings", "controls"):
+        m = result.get(sub)
+        if isinstance(m, Mapping):
+            v = m.get("n_controls")
+            if isinstance(v, int) and not isinstance(v, bool):
+                return int(v)
+            ckl = m.get("control_kl")
+            if isinstance(ckl, list):
+                return len(ckl)
+    return None
+
+
+def _extract_prompts(result: Mapping[str, Any]) -> tuple[list[str] | None, int | None]:
+    for container in (result, result.get("settings"), result.get("position_split")):
+        if isinstance(container, Mapping):
+            ps = container.get("prompts")
+            if isinstance(ps, list) and all(isinstance(x, str) for x in ps):
+                return list(ps), len(ps)
+    if isinstance(result.get("prompt"), str):
+        return [result["prompt"]], 1
+    if isinstance(result.get("n_prompts"), int) and not isinstance(result["n_prompts"], bool):
+        return None, int(result["n_prompts"])
+    ref = result.get("reference")
+    if isinstance(ref, Mapping) and isinstance(ref.get("n_target_prompts"), int):
+        return None, int(ref["n_target_prompts"])
+    if isinstance(result.get("n_passages"), int) and not isinstance(result["n_passages"], bool):
+        return None, int(result["n_passages"])
+    return None, None
+
+
+def verify_result_against_prereg(
+    result: Mapping[str, Any] | str | Path,
+    prereg: PreregSpec | str | Path,
+) -> PreregVerification:
+    """Verify a saved ``assay --json`` result against a frozen :class:`PreregSpec`.
+
+    Checks verb/kind compatibility, model (and revision if frozen), recipe canonical string and SHA-256 integrity,
+    random seed, control count (``actual >= prereg.n_controls``), prompt count (and prompt text equality when
+    recorded), and any overlapping numeric thresholds. Every discrepancy is recorded in ``deviations``.
+    """
+    spec = prereg if isinstance(prereg, PreregSpec) else load_prereg(prereg)
+    res = _load_json_dict(result, "result")
+    checks: dict[str, bool] = {}
+    deviations: list[str] = []
+
+    # 1. Verb / result kind compatibility
+    inferred = infer_result_kind(res)
+    if inferred is None:
+        checks["verb_kind"] = False
+        deviations.append(f"could not infer assay verb/kind from result JSON (expected {spec.verb!r})")
+    elif inferred != spec.verb:
+        checks["verb_kind"] = False
+        deviations.append(f"verb mismatch: result is {inferred!r}, pre-registration froze {spec.verb!r}")
+    else:
+        checks["verb_kind"] = True
+
+    # 2. Model match (and revision when frozen)
+    actual_model = _extract_model(res)
+    if actual_model is None:
+        checks["model"] = False
+        deviations.append(f"result JSON does not record a model field (pre-registration froze {spec.model!r})")
+    elif _norm_model_name(actual_model) != _norm_model_name(spec.model):
+        checks["model"] = False
+        deviations.append(f"model mismatch: result used {actual_model!r}, pre-registration froze {spec.model!r}")
+    else:
+        checks["model"] = True
+
+    if spec.model_revision is not None:
+        actual_rev = _extract_revision(res)
+        if actual_rev is None:
+            checks["model_revision"] = False
+            deviations.append(
+                f"result JSON does not record model_revision (pre-registration froze {spec.model_revision!r})"
+            )
+        elif actual_rev.strip() != spec.model_revision:
+            checks["model_revision"] = False
+            deviations.append(
+                f"model_revision mismatch: result used {actual_rev!r}, pre-registration froze {spec.model_revision!r}"
+            )
+        else:
+            checks["model_revision"] = True
+
+    # 3. Recipe canonical & SHA-256 match (when frozen)
+    if spec.recipe is not None:
+        rec_obj = res.get("recipe")
+        if isinstance(rec_obj, Mapping):
+            units = rec_obj.get("units", "resid")
+            actual_canon = rec_obj.get("canonical")
+            actual_sha = rec_obj.get("sha256")
+            expected = canonical_recipe_info(spec.recipe, units=units if units in ("resid", "raw") else "resid")
+            if expected is None:
+                checks["recipe_canonical"] = actual_canon == spec.recipe
+                checks["recipe_sha256"] = False
+                deviations.append(
+                    f"pre-registration recipe {spec.recipe!r} could not be canonicalised for structured result"
+                )
+            else:
+                exp_canon, exp_sha = expected
+                canon_ok = isinstance(actual_canon, str) and actual_canon == exp_canon
+                sha_ok = isinstance(actual_sha, str) and actual_sha.lower() == exp_sha
+                checks["recipe_canonical"] = canon_ok
+                checks["recipe_sha256"] = sha_ok
+                if not canon_ok:
+                    deviations.append(
+                        f"recipe canonical mismatch: result has {actual_canon!r}, pre-registration froze {exp_canon!r}"
+                    )
+                if not sha_ok:
+                    deviations.append(
+                        f"recipe sha256 mismatch: result has {actual_sha!r}, expected {exp_sha!r}"
+                    )
+        else:
+            raw_ref = rec_obj if isinstance(rec_obj, str) else (res.get("ref") or res.get("procedure"))
+            if not isinstance(raw_ref, str) or not raw_ref.strip():
+                checks["recipe_canonical"] = False
+                checks["recipe_sha256"] = False
+                deviations.append(f"result JSON has no recipe/ref field (pre-registration froze {spec.recipe!r})")
+            else:
+                exp_info = canonical_recipe_info(spec.recipe)
+                act_info = canonical_recipe_info(raw_ref)
+                if exp_info is not None and act_info is not None:
+                    checks["recipe_canonical"] = act_info[0] == exp_info[0]
+                    checks["recipe_sha256"] = act_info[1] == exp_info[1]
+                    if not checks["recipe_canonical"]:
+                        deviations.append(
+                            f"recipe canonical mismatch: result has {act_info[0]!r}, "
+                            f"pre-registration froze {exp_info[0]!r}"
+                        )
+                else:
+                    ok = " ".join(raw_ref.split()) == " ".join(spec.recipe.split())
+                    checks["recipe_canonical"] = ok
+                    checks["recipe_sha256"] = ok
+                    if not ok:
+                        deviations.append(
+                            f"recipe/ref mismatch: result has {raw_ref!r}, pre-registration froze {spec.recipe!r}"
+                        )
+
+    # 4. Seed match
+    actual_seed = _extract_seed(res)
+    if actual_seed is None:
+        checks["seed"] = False
+        deviations.append(f"result JSON does not record seed (pre-registration froze {spec.seed})")
+    elif actual_seed != spec.seed:
+        checks["seed"] = False
+        deviations.append(f"seed mismatch: result used {actual_seed}, pre-registration froze {spec.seed}")
+    else:
+        checks["seed"] = True
+
+    # 5. Control budget (n_controls >= prereg.n_controls)
+    if spec.n_controls > 0:
+        actual_nc = _extract_n_controls(res, spec.verb)
+        if actual_nc is None:
+            checks["n_controls"] = False
+            deviations.append(
+                f"result JSON does not record n_controls (pre-registration requires >= {spec.n_controls})"
+            )
+        elif actual_nc < spec.n_controls:
+            checks["n_controls"] = False
+            deviations.append(
+                f"n_controls below pre-registered floor: result used {actual_nc} < {spec.n_controls}"
+            )
+        else:
+            checks["n_controls"] = True
+    else:
+        checks["n_controls"] = True
+
+    # 6. Prompt count (and exact text sequence when recorded)
+    if spec.prompts:
+        actual_prompts, actual_n = _extract_prompts(res)
+        if actual_n is None:
+            checks["prompt_count"] = False
+            deviations.append(
+                f"result JSON does not record prompts or prompt count (pre-registration froze {len(spec.prompts)})"
+            )
+        elif actual_n != len(spec.prompts):
+            checks["prompt_count"] = False
+            deviations.append(
+                f"prompt count mismatch: result used {actual_n}, pre-registration froze {len(spec.prompts)}"
+            )
+        else:
+            checks["prompt_count"] = True
+        if actual_prompts is not None:
+            exact_ok = tuple(actual_prompts) == spec.prompts
+            checks["prompts_exact"] = exact_ok
+            if not exact_ok:
+                deviations.append("prompt texts differ from pre-registered prompts")
+
+    # 7. Overlapping threshold parameters recorded in result or result['settings']
+    if spec.thresholds:
+        settings = res.get("settings") if isinstance(res.get("settings"), Mapping) else {}
+        thresh_ok = True
+        for k, expected_val in spec.thresholds.items():
+            if k in res:
+                actual_val = res[k]
+            elif k in settings:
+                actual_val = settings[k]
+            else:
+                continue
+            if isinstance(expected_val, (int, float)) and not isinstance(expected_val, bool):
+                if (
+                    isinstance(actual_val, bool)
+                    or not isinstance(actual_val, (int, float))
+                    or not math.isfinite(float(actual_val))
+                    or abs(float(actual_val) - float(expected_val)) > 1e-12
+                ):
+                    thresh_ok = False
+                    deviations.append(
+                        f"threshold {k!r} mismatch: result used {actual_val!r}, pre-registration froze {expected_val!r}"
+                    )
+            elif actual_val != expected_val:
+                thresh_ok = False
+                deviations.append(
+                    f"threshold {k!r} mismatch: result used {actual_val!r}, pre-registration froze {expected_val!r}"
+                )
+        checks["thresholds"] = thresh_ok
+
+    passed = len(deviations) == 0 and all(checks.values())
+    return PreregVerification(
+        passed=passed,
+        spec_sha256=spec.spec_sha256(),
+        checks=checks,
+        deviations=deviations,
+        inferred_verb=inferred,
+        prereg_verb=spec.verb,
+    )
+
