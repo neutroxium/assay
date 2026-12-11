@@ -692,6 +692,7 @@ class Sufficiency:
     js_to_target: float | None = None  # mean JS(P_T, P_patch) in [0, ln 2]
     js_recovery: float | None = None  # 1 - JS(P_T, P_patch) / JS(P_T, P_B)
     collateral_ratio: float | None = None  # collateral_kl_base / collateral_reference_kl
+    domain_scores: dict[str, dict[str, Any]] | None = None
 
 
 @dataclass
@@ -704,6 +705,7 @@ class Necessity:
     target_nll_retained: float | None  # (NLL_B - NLL_knock) / (NLL_B - NLL_T): share of Target's NLL advantage kept
     prompt_kl_from_target: list[float] | None = None
     kl_knockout_ci95: tuple[float, float] | None = None
+    domain_scores: dict[str, dict[str, Any]] | None = None
 
 
 class TransplantScorer:
@@ -718,9 +720,25 @@ class TransplantScorer:
     """
 
     def __init__(self, h_base, h_target, target_prompts: Sequence[str], base_texts: Sequence[str], *,
+                 prompt_domains: Sequence[str] | None = None,
                  chunk_rows: int = UNEMBED_ROW_CHUNK, ut_step: int | None = None,
                  bootstrap_resamples: int = 1000, bootstrap_seed: int = 0):
-        tp = [t for t in target_prompts if isinstance(t, str) and t.strip()]
+        raw_tp = list(target_prompts)
+        if prompt_domains is not None:
+            raw_doms = list(prompt_domains)
+            if len(raw_doms) != len(raw_tp):
+                raise ValueError(
+                    f"prompt_domains has {len(raw_doms)} entries for {len(raw_tp)} target_prompts"
+                )
+            for dom in raw_doms:
+                if not isinstance(dom, str) or not dom.strip():
+                    raise ValueError(f"prompt_domains entries must be non-empty strings, got {dom!r}")
+            paired_tp = [(t, d.strip()) for t, d in zip(raw_tp, raw_doms) if isinstance(t, str) and t.strip()]
+            tp = [t for t, _ in paired_tp]
+            kept_doms: list[str] | None = [d for _, d in paired_tp]
+        else:
+            tp = [t for t in raw_tp if isinstance(t, str) and t.strip()]
+            kept_doms = None
         bt = [t for t in base_texts if isinstance(t, str) and t.strip()]
         if not tp:
             raise ValueError("target_prompts holds no text")
@@ -735,6 +753,13 @@ class TransplantScorer:
         self.ut_step = ut_step
         self.bootstrap_resamples = int(bootstrap_resamples)
         self.bootstrap_seed = int(bootstrap_seed)
+        self.prompt_domains = kept_doms
+        self.domain_indices: dict[str, list[int]] | None = None
+        if kept_doms is not None:
+            dom_map: dict[str, list[int]] = {}
+            for i, d in enumerate(kept_doms):
+                dom_map.setdefault(d, []).append(i)
+            self.domain_indices = {k: dom_map[k] for k in sorted(dom_map)}
         self.n_passes = 0
         self.inp_t = h_base.model_inputs(tp)
         self.sel_t = self.inp_t["attention_mask"].bool().cpu()
@@ -764,6 +789,13 @@ class TransplantScorer:
         self.kl_base_to_target = base["kl"]
         self.js_base_to_target = base["js"]
         self.prompt_kl_base_to_target: list[float] = list(base["prompt_kl"])
+        self.prompt_top1_base: list[float] = list(base["prompt_top1"])
+        self.domain_kl_base_to_target: dict[str, float] | None = None
+        if self.domain_indices is not None:
+            self.domain_kl_base_to_target = {
+                dom: self._domain_weighted_mean(self.prompt_kl_base_to_target, idxs)
+                for dom, idxs in self.domain_indices.items()
+            }
         self.top1_match_base = base["top1"]
         self.nll_base = base["nll"]
         self.collateral_reference_kl = self._collateral(self._hidden(h_target, self.inp_b, self.sel_b), self._ref_t)
@@ -792,8 +824,39 @@ class TransplantScorer:
             nll[r0:r1] = -lp.gather(-1, self.top1_target[r0:r1, None])[:, 0].double()
             del lp_t, lp
         prompt_kl = [float(kl[s:e].mean()) for s, e in self.prompt_slices]
+        prompt_top1 = [float(hit[s:e].double().mean()) for s, e in self.prompt_slices]
         return {"kl": float(kl.mean()), "js": float(js.mean()), "top1": float(hit.double().mean()),
-                "nll": float(nll.mean()), "prompt_kl": prompt_kl}
+                "nll": float(nll.mean()), "prompt_kl": prompt_kl, "prompt_top1": prompt_top1}
+
+    def _domain_weighted_mean(self, per_prompt: Sequence[float], idxs: Sequence[int]) -> float:
+        tot_w = sum(self.prompt_lengths[i] for i in idxs)
+        if tot_w == 0:
+            return 0.0
+        return float(sum(per_prompt[i] * self.prompt_lengths[i] for i in idxs) / tot_w)
+
+    def _domain_scores(
+        self,
+        prompt_kl: Sequence[float] | None,
+        prompt_top1: Sequence[float] | None,
+        *,
+        invert: bool,
+    ) -> dict[str, dict[str, Any]] | None:
+        if self.domain_indices is None or self.domain_kl_base_to_target is None or prompt_kl is None:
+            return None
+        out: dict[str, dict[str, Any]] = {}
+        for dom, idxs in self.domain_indices.items():
+            kl_d = self._domain_weighted_mean(prompt_kl, idxs)
+            base_kl_d = self.domain_kl_base_to_target[dom]
+            top1_d = None if prompt_top1 is None else self._domain_weighted_mean(prompt_top1, idxs)
+            if invert:
+                rec_d = None if base_kl_d <= DEN_FLOOR else float(1.0 - kl_d / base_kl_d)
+                out[dom] = {"n_prompts": len(idxs), "kl_to_target": kl_d, "kl_recovery": rec_d,
+                            "top1_match_target": top1_d}
+            else:
+                ko_d = None if base_kl_d <= DEN_FLOOR else float(kl_d / base_kl_d)
+                out[dom] = {"n_prompts": len(idxs), "kl_from_target": kl_d, "kl_knockout": ko_d,
+                            "top1_match_target": top1_d}
+        return out
 
     def _prompt_ratio_ci95(self, prompt_kl: Sequence[float] | None, *, invert: bool) -> tuple[float, float] | None:
         """Deterministic prompt-cluster percentile bootstrap 95% CI for ``1 - KL/KL_base`` (or ``KL/KL_base``)."""
@@ -858,6 +921,7 @@ class TransplantScorer:
 
     def make_sufficiency(self, r: Mapping[str, Any]) -> Sufficiency:
         pkl = list(r["prompt_kl"]) if r.get("prompt_kl") is not None else None
+        ptop1 = list(r["prompt_top1"]) if r.get("prompt_top1") is not None else None
         js_val = r.get("js")
         js_rec = (None if (js_val is None or self.js_base_to_target <= DEN_FLOOR)
                   else float(1.0 - float(js_val) / self.js_base_to_target))
@@ -882,6 +946,7 @@ class TransplantScorer:
             js_to_target=None if js_val is None else float(js_val),
             js_recovery=js_rec,
             collateral_ratio=coll_ratio,
+            domain_scores=self._domain_scores(pkl, ptop1, invert=True),
         )
 
     def necessity(self, h_patched) -> Necessity:
@@ -891,6 +956,7 @@ class TransplantScorer:
 
     def make_necessity(self, r: Mapping[str, Any]) -> Necessity:
         pkl = list(r["prompt_kl"]) if r.get("prompt_kl") is not None else None
+        ptop1 = list(r["prompt_top1"]) if r.get("prompt_top1") is not None else None
         return Necessity(
             kl_knockout=r["kl"] / self.den,
             kl_from_target=r["kl"],
@@ -898,32 +964,39 @@ class TransplantScorer:
             target_nll_retained=self._nll_share(r["nll"]),
             prompt_kl_from_target=pkl,
             kl_knockout_ci95=self._prompt_ratio_ci95(pkl, invert=False),
+            domain_scores=self._domain_scores(pkl, ptop1, invert=False),
         )
 
     @property
     def base_raw(self) -> dict[str, Any]:
         """The unpatched Base's scores (a zero-diff transplant reproduces them exactly)."""
         return {"kl": self.kl_base_to_target, "js": self.js_base_to_target, "top1": self.top1_match_base,
-                "nll": self.nll_base, "collateral": 0.0, "prompt_kl": list(self.prompt_kl_base_to_target)}
+                "nll": self.nll_base, "collateral": 0.0, "prompt_kl": list(self.prompt_kl_base_to_target),
+                "prompt_top1": list(self.prompt_top1_base)}
 
     @property
     def target_raw(self) -> dict[str, Any]:
         """The unpatched Target's scores (a zero-diff knockout reproduces them exactly)."""
         return {"kl": 0.0, "js": 0.0, "top1": 1.0, "nll": self.nll_target, "collateral": self.collateral_reference_kl,
-                "prompt_kl": [0.0] * self.n_target_prompts}
+                "prompt_kl": [0.0] * self.n_target_prompts, "prompt_top1": [1.0] * self.n_target_prompts}
 
     def reference(self) -> dict[str, Any]:
-        return {"kl_base_to_target": self.kl_base_to_target,
-                "js_base_to_target": self.js_base_to_target,
-                "prompt_kl_base_to_target": list(self.prompt_kl_base_to_target),
-                "top1_match_base": self.top1_match_base,
-                "target_nll_base": self.nll_base, "target_nll_target": self.nll_target,
-                "collateral_reference_kl": self.collateral_reference_kl,
-                "n_target_prompts": self.n_target_prompts, "n_target_positions": self.n_target_positions,
-                "n_base_texts": self.n_base_texts, "n_base_positions": self.n_base_positions,
-                "loop_steps": self.loop_steps,
-                "ut_step": self.loop_steps if self.ut_step is None else self.ut_step,
-                "recovery_defined": self.kl_base_to_target > DEN_FLOOR}
+        ref: dict[str, Any] = {
+            "kl_base_to_target": self.kl_base_to_target,
+            "js_base_to_target": self.js_base_to_target,
+            "prompt_kl_base_to_target": list(self.prompt_kl_base_to_target),
+            "top1_match_base": self.top1_match_base,
+            "target_nll_base": self.nll_base, "target_nll_target": self.nll_target,
+            "collateral_reference_kl": self.collateral_reference_kl,
+            "n_target_prompts": self.n_target_prompts, "n_target_positions": self.n_target_positions,
+            "n_base_texts": self.n_base_texts, "n_base_positions": self.n_base_positions,
+            "loop_steps": self.loop_steps,
+            "ut_step": self.loop_steps if self.ut_step is None else self.ut_step,
+            "recovery_defined": self.kl_base_to_target > DEN_FLOOR,
+        }
+        if self.domain_kl_base_to_target is not None:
+            ref["domain_kl_base_to_target"] = dict(self.domain_kl_base_to_target)
+        return ref
 
 
 # ============================================================================ results
@@ -1174,6 +1247,7 @@ def audit_transplant(
     h_target,
     *,
     target_prompts: Sequence[str] | None = None,
+    prompt_domains: Sequence[str] | None = None,
     base_texts: Sequence[str] | None = None,
     k_fracs: Sequence[float] = (0.01, 0.05, 0.10, 0.25),
     n_controls: int = 19,
@@ -1224,7 +1298,8 @@ def audit_transplant(
     if wd.dtype_base != wd.dtype_target:
         warnings.append(f"base is {wd.dtype_base} and target {wd.dtype_target}: transplanted values are cast to the "
                         "patched model's dtype, so a full transplant is not bit-exact")
-    sc = TransplantScorer(h_base, h_target, tp, bt, chunk_rows=chunk_rows, ut_step=ut_step, bootstrap_seed=seed)
+    sc = TransplantScorer(h_base, h_target, tp, bt, prompt_domains=prompt_domains, chunk_rows=chunk_rows,
+                          ut_step=ut_step, bootstrap_seed=seed)
     if wd.identical:
         warnings.append("base and target weights are identical: every diff is zero and recoveries are trivial")
     elif sc.kl_base_to_target <= DEN_FLOOR:

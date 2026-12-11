@@ -883,3 +883,37 @@ def test_audit_transplant_with_procrustes_geometry():
     assert r.restored
     d = _strict_json(r)
     assert d["settings"]["run_procrustes"] is True and len(d["procrustes"]["layers"]) == 3
+
+
+def test_domain_sliced_scoring_with_prompt_domains():
+    b, t = _pair()
+    domains = ["identity", "creative", "math"]
+    sc = T.TransplantScorer(b, t, PROMPTS, TEXTS, prompt_domains=domains)
+    assert set(sc.domain_kl_base_to_target) == {"creative", "identity", "math"}
+    # Full transplant recovers 1.0 in every single domain
+    pt = dict(T._unique_params(t))
+    with T.patch_weights(b, pt):
+        s_full = sc.sufficiency(b, collateral=False)
+    for dom in domains:
+        assert s_full.domain_scores[dom]["n_prompts"] == 1
+        assert s_full.domain_scores[dom]["kl_recovery"] == pytest.approx(1.0, abs=EXACT)
+        assert s_full.domain_scores[dom]["top1_match_target"] == 1.0
+    # Through audit_transplant with grouped domains
+    grouped = ["chat", "chat", "math"]
+    r = T.audit_transplant(
+        b,
+        t,
+        prompt_domains=grouped,
+        **{**FAST, "run_neuron_transplant": False, "run_depth_quartiles": False},
+    )
+    mlp_dom = r.components["mlp_all"].sufficiency.domain_scores
+    assert set(mlp_dom) == {"chat", "math"}
+    assert mlp_dom["chat"]["n_prompts"] == 2 and mlp_dom["math"]["n_prompts"] == 1
+    assert set(r.components["mlp_all"].necessity.domain_scores) == {"chat", "math"}
+    assert "domain_kl_base_to_target" in r.reference
+    assert json.loads(json.dumps(r.to_dict(), allow_nan=False)) == r.to_dict()
+    # Mismatched length and blank domain labels refused
+    with pytest.raises(ValueError, match="prompt_domains"):
+        T.TransplantScorer(b, t, PROMPTS, TEXTS, prompt_domains=["only_one"])
+    with pytest.raises(ValueError, match="non-empty"):
+        T.TransplantScorer(b, t, PROMPTS, TEXTS, prompt_domains=["a", " ", "c"])
