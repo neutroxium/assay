@@ -544,3 +544,84 @@ def test_pair_landscape_flags_require_p_grid_gate():
     assert cli.main(["ablate", "L1 N999 +", "--tiny"]) == 2
     assert cli.main(["steer", "L1 N5 +1", "--prompt", "", "--tiny"]) == 2
     assert cli.main(["verify", "L9 N5", "--tiny"]) == 2
+
+
+def test_v050_public_api_surface_and_lazy_exports():
+    import assay
+
+    assert assay.__version__ == "0.5.0"
+    required = {
+        "PreregSpec", "PreregVerification", "verify_result_against_prereg", "provenance_receipt",
+        "empirical_p_upper", "empirical_p_lower", "empirical_p_two_sided",
+        "holm_bonferroni", "benjamini_hochberg", "bootstrap_ci", "bootstrap_diff_ci",
+        "cohens_d", "cliffs_delta", "spearman_rho", "effective_rank", "stable_rank",
+        "jensen_shannon_rows", "tv_distance_rows", "topk_overlap_rows", "rank_shift_rows", "top1_flip_rows",
+        "fit_orthogonal_procrustes", "evaluate_procrustes", "layerwise_procrustes_profile",
+        "audit_transplant", "audit_transplant_chain",
+        "scan_weight_neurons", "scan_contrastive_neurons", "scan_activation_outliers",
+        "ResidProjectOut", "extract_concept_direction", "causal_erasure_test", "compile_erasure",
+        "erasure_equality_check",
+        "trace_logit_trajectory", "compare_steered_trajectory", "token_logit_lens_grid",
+        "compile_recipe", "recipe_equality_check",
+        "render_markdown_report", "render_html_report", "compare_runs", "RunComparison",
+    }
+    assert required <= set(assay.__all__)
+    for name in assay.__all__:
+        assert getattr(assay, name) is not None, name
+
+
+def test_svg_assets_are_valid_xml_with_no_external_urls_or_scripts():
+    import re
+    import xml.etree.ElementTree as ET
+
+    assets_dir = REPO / "assets"
+    svgs = sorted(assets_dir.glob("*.svg"))
+    assert {p.name for p in svgs} >= {"assay-banner.svg", "architecture.svg"}
+    for svg in svgs:
+        raw = svg.read_text(encoding="utf-8")
+        root = ET.fromstring(raw)
+        assert root.tag.endswith("svg")
+        assert "<script" not in raw.lower()
+        assert not re.search(r"\bon[a-z]+\s*=", raw, re.IGNORECASE)
+        urls = set(re.findall(r"https?://[^\s\"'<>]+", raw))
+        assert urls <= {"http://www.w3.org/2000/svg"}, (svg.name, urls)
+    preview = assets_dir / "workbench-preview.png"
+    assert preview.is_file() and preview.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+def test_readme_assets_and_author_metadata_consistency():
+    import re
+    import tomllib
+
+    readme = (REPO / "README.md").read_text(encoding="utf-8")
+    referenced = set(re.findall(r"assets/[A-Za-z0-9._-]+\.(?:svg|png)", readme))
+    assert referenced >= {"assets/assay-banner.svg", "assets/architecture.svg", "assets/workbench-preview.png"}
+    for rel in referenced:
+        assert (REPO / rel).is_file(), rel
+
+    pyproject = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert pyproject["authors"] == [{"name": "neutroxium"}]
+    cff = (REPO / "CITATION.cff").read_text(encoding="utf-8")
+    assert 'name: "neutroxium"' in cff
+    lic = (REPO / "LICENSE").read_text(encoding="utf-8")
+    assert "Copyright 2026 neutroxium" in lic
+
+
+def test_all_examples_and_cli_commands_registered():
+    import argparse
+
+    examples = sorted((REPO / "examples").glob("*.py"))
+    assert [p.name for p in examples] == [
+        "01_prereg_and_audit.py",
+        "02_transplant_procrustes_chain.py",
+        "03_scan_and_erase.py",
+        "04_trajectory_and_multilayer_verify.py",
+    ]
+    parser = cli.build_parser()
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    expected_cmds = {
+        "audit", "ablate", "steer", "phase", "interactions", "decompose", "oscilloscope", "verify",
+        "transplant", "serve", "ui", "prereg", "scan", "erase", "trajectory", "report", "compare",
+        "info", "doctor", "cache",
+    }
+    assert expected_cmds <= set(sub.choices)
