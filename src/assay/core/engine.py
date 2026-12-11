@@ -46,6 +46,8 @@ __all__ = [
     "last_token_sel",
     "next_ids",
     "kl_rows",
+    "jensen_shannon_rows",
+    "tv_distance_rows",
     "resolve_deadline",
     "check_deadline",
 ]
@@ -114,6 +116,29 @@ def next_ids(batch: dict, sel: torch.Tensor) -> torch.Tensor:
 def kl_rows(lp_p: torch.Tensor, lp_q: torch.Tensor) -> torch.Tensor:
     """Per-row ``KL(P || Q)`` from log-probs ``[..., V]`` (clamped at 0)."""
     return (lp_p.exp() * (lp_p - lp_q)).sum(-1).clamp_min(0.0)
+
+
+def jensen_shannon_rows(lp_p: torch.Tensor, lp_q: torch.Tensor) -> torch.Tensor:
+    """Per-row Jensen-Shannon divergence (nats, in ``[0, ln 2]``) from log-probs ``[..., V]``.
+
+    Computed in log-space via ``log M = logaddexp(lp_p, lp_q) - ln 2`` and NaN-safe on ``-inf`` entries (zero-mass
+    events contribute ``0``).
+    """
+    if lp_p.shape != lp_q.shape:
+        raise ValueError(f"lp_p and lp_q shapes differ: {tuple(lp_p.shape)} vs {tuple(lp_q.shape)}")
+    lp_m = torch.logaddexp(lp_p, lp_q) - math.log(2.0)
+    p, q = lp_p.exp(), lp_q.exp()
+    z = torch.zeros_like(lp_p)
+    kl_pm = torch.where(p > 0, p * (lp_p - lp_m), z).sum(-1)
+    kl_qm = torch.where(q > 0, q * (lp_q - lp_m), z).sum(-1)
+    return (0.5 * (kl_pm + kl_qm)).clamp(0.0, math.log(2.0))
+
+
+def tv_distance_rows(lp_p: torch.Tensor, lp_q: torch.Tensor) -> torch.Tensor:
+    """Per-row total variation distance ``0.5 * ||P - Q||_1`` (in ``[0, 1]``) from log-probs ``[..., V]``."""
+    if lp_p.shape != lp_q.shape:
+        raise ValueError(f"lp_p and lp_q shapes differ: {tuple(lp_p.shape)} vs {tuple(lp_q.shape)}")
+    return (0.5 * (lp_p.exp() - lp_q.exp()).abs().sum(-1)).clamp(0.0, 1.0)
 
 
 # ============================================================================ deadlines
