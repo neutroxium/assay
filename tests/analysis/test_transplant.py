@@ -917,3 +917,56 @@ def test_domain_sliced_scoring_with_prompt_domains():
         T.TransplantScorer(b, t, PROMPTS, TEXTS, prompt_domains=["only_one"])
     with pytest.raises(ValueError, match="non-empty"):
         T.TransplantScorer(b, t, PROMPTS, TEXTS, prompt_domains=["a", " ", "c"])
+
+
+def test_audit_transplant_chain_multistage_attribution_and_cancellation():
+    g = torch.Generator().manual_seed(31)
+    h_base = tiny_model("qwen3", seed=0, n_layers=2, d_model=32, d_mlp=64, dtype="float64")
+    h_sft = tiny_model("qwen3", seed=0, n_layers=2, d_model=32, d_mlp=64, dtype="float64")
+    h_dpo = tiny_model("qwen3", seed=0, n_layers=2, d_model=32, d_mlp=64, dtype="float64")
+    h_rlvr = tiny_model("qwen3", seed=0, n_layers=2, d_model=32, d_mlp=64, dtype="float64")
+    h_sft.name, h_dpo.name, h_rlvr.name = "sft", "dpo", "rlvr"
+
+    # Stage 1 (Base -> SFT): edit MLP gate/down
+    delta_mlp = torch.randn(h_base.adapter.w_gate(1).shape, generator=g, dtype=torch.float64) * 0.25
+    # Stage 2 (SFT -> DPO): edit attention o_proj
+    delta_attn = torch.randn(32, 32, generator=g, dtype=torch.float64) * 0.20
+    # Stage 3 (DPO -> RLVR): partially revert half of Stage 1's MLP edit (tests cancellation_ratio < 1)
+    with torch.no_grad():
+        for h_m in (h_sft, h_dpo, h_rlvr):
+            h_m.adapter.w_gate(1).add_(delta_mlp)
+        for h_m in (h_dpo, h_rlvr):
+            h_m.adapter.layer(0).self_attn.o_proj.weight.add_(delta_attn)
+        h_rlvr.adapter.w_gate(1).sub_(0.5 * delta_mlp)
+
+    shas_before = [T.full_weights_sha256(h) for h in (h_base, h_sft, h_dpo, h_rlvr)]
+    chain = T.audit_transplant_chain(
+        [("base", h_base), ("sft", h_sft), ("dpo", h_dpo), ("rlvr", h_rlvr)],
+        target_prompts=PROMPTS,
+        base_texts=TEXTS,
+        n_controls=2,
+        k_fracs=(0.05,),
+        run_necessity=False,
+        run_depth_quartiles=False,
+        run_neuron_transplant=False,
+        run_recruitment=False,
+    )
+    assert chain.restored and chain.stages == ["base", "sft", "dpo", "rlvr"]
+    assert len(chain.transitions) == 3 and len(chain.stage_attribution) == 3
+    # Stage 0->1 attributed to MLP, stage 1->2 attributed to Attention
+    assert chain.stage_attribution[0]["mlp_all_kl_recovery"] == pytest.approx(1.0, abs=EXACT)
+    assert chain.stage_attribution[0]["attn_all_kl_recovery"] == pytest.approx(0.0, abs=EXACT)
+    assert chain.stage_attribution[1]["attn_all_kl_recovery"] == pytest.approx(1.0, abs=EXACT)
+    assert chain.stage_attribution[1]["mlp_all_kl_recovery"] == pytest.approx(0.0, abs=EXACT)
+    # Cancellation ratio strictly < 1 because RLVR reversed half of SFT's MLP step
+    assert 0.0 < chain.cumulative_summary["cancellation_ratio"] < 0.99
+    assert sum(row["share_of_step_frob_sq"] for row in chain.stage_attribution) == pytest.approx(1.0, abs=1e-12)
+    # Every handle restored bit-for-bit
+    assert [T.full_weights_sha256(h) for h in (h_base, h_sft, h_dpo, h_rlvr)] == shas_before
+    d = _strict_json(chain)
+    assert d["cumulative_summary"]["n_stages"] == 4 and d["restored"] is True
+    # Validation
+    with pytest.raises(ValueError, match="at least 2"):
+        T.audit_transplant_chain([("only", h_base)])
+    with pytest.raises(ValueError, match="unique"):
+        T.audit_transplant_chain([("dup", h_base), ("dup", h_sft)])

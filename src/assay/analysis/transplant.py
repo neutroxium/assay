@@ -81,7 +81,10 @@ __all__ = [
     "NeuronTransplant",
     "Recruitment",
     "TransplantAuditResult",
+    "StageTransition",
+    "TransplantChainResult",
     "audit_transplant",
+    "audit_transplant_chain",
     "spearman_rho",
     "depth_quartiles",
 ]
@@ -1578,3 +1581,131 @@ def _neuron_transplants(h_base, h_target, wd: WeightDiffSummary, sc: TransplantS
             nt.p_random_subset_holm = q_rnd
             nt.p_permuted_index_holm = q_perm
     return out
+
+
+# ============================================================================ multi-stage chain
+@dataclass
+class StageTransition:
+    """One consecutive stage transition ``from_stage -> to_stage`` in a multi-stage chain."""
+
+    from_stage: str
+    to_stage: str
+    audit: TransplantAuditResult
+
+    def to_dict(self) -> dict[str, Any]:
+        return json_safe({"from_stage": self.from_stage, "to_stage": self.to_stage, "audit": self.audit.to_dict()})
+
+
+@dataclass
+class TransplantChainResult:
+    """Multi-stage transplant chain (e.g. Base -> SFT -> DPO -> RLVR) with cumulative diff & stage attribution."""
+
+    stages: list[str]
+    transitions: list[StageTransition]
+    cumulative: TransplantAuditResult
+    stage_attribution: list[dict[str, Any]]
+    cumulative_summary: dict[str, Any]
+
+    @property
+    def restored(self) -> bool:
+        return bool(self.cumulative.restored and all(tr.audit.restored for tr in self.transitions))
+
+    def to_dict(self) -> dict[str, Any]:
+        return json_safe(
+            {
+                "stages": self.stages,
+                "transitions": [tr.to_dict() for tr in self.transitions],
+                "cumulative": self.cumulative.to_dict(),
+                "stage_attribution": self.stage_attribution,
+                "cumulative_summary": self.cumulative_summary,
+                "restored": self.restored,
+            }
+        )
+
+
+def audit_transplant_chain(
+    stages: Sequence[tuple[str, Any]],
+    **audit_kwargs: Any,
+) -> TransplantChainResult:
+    """Diff and causally audit a multi-stage training chain ``[(name_0, h_0), (name_1, h_1), ...]``.
+
+    Audits every consecutive transition ``stage[i] -> stage[i+1]`` plus the cumulative ``stage[0] -> stage[-1]``
+    transition (reused when only two stages are given), then builds a per-stage attribution table and cumulative
+    weight-cancellation summary. Every checkpoint is verified restored bit-for-bit.
+    """
+    stage_list = list(stages)
+    if len(stage_list) < 2:
+        raise ValueError(f"audit_transplant_chain needs at least 2 stages, got {len(stage_list)}")
+    names: list[str] = []
+    handles: list[Any] = []
+    for item in stage_list:
+        if not isinstance(item, tuple) or len(item) != 2:
+            raise ValueError("each stage must be a (name, ModelHandle) tuple")
+        name, h = item
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"stage name must be a non-empty string, got {name!r}")
+        names.append(name.strip())
+        handles.append(h)
+    if len(set(names)) != len(names):
+        raise ValueError(f"stage names must be unique, got {names!r}")
+    allow_dt = bool(audit_kwargs.get("allow_dtype_mismatch", False))
+    for h in handles[1:]:
+        check_compatible(handles[0], h, allow_dtype_mismatch=allow_dt)
+
+    transitions: list[StageTransition] = []
+    for i in range(len(handles) - 1):
+        res = audit_transplant(handles[i], handles[i + 1], **audit_kwargs)
+        transitions.append(StageTransition(from_stage=names[i], to_stage=names[i + 1], audit=res))
+    cumulative = (
+        transitions[0].audit
+        if len(handles) == 2
+        else audit_transplant(handles[0], handles[-1], **audit_kwargs)
+    )
+
+    step_frobs = [tr.audit.weight_diff.total.diff_frob for tr in transitions]
+    step_frob_sq_sum = sum(f * f for f in step_frobs)
+    step_frob_sum = sum(step_frobs)
+    cum_frob = cumulative.weight_diff.total.diff_frob
+    attribution: list[dict[str, Any]] = []
+    for tr, df in zip(transitions, step_frobs):
+        comps = tr.audit.components
+        active_comps = [c for c in comps.values() if not c.zero_diff]
+        top_comp = (
+            max(active_comps, key=lambda c: c.sufficiency.kl_recovery).component
+            if active_comps
+            else None
+        )
+        attribution.append(
+            {
+                "from_stage": tr.from_stage,
+                "to_stage": tr.to_stage,
+                "diff_frob": df,
+                "rel_frob": tr.audit.weight_diff.total.rel_frob,
+                "share_of_step_frob_sq": (df * df) / step_frob_sq_sum if step_frob_sq_sum > DEN_FLOOR else 0.0,
+                "ratio_to_cumulative_frob": df / cum_frob if cum_frob > DEN_FLOOR else 0.0,
+                "kl_base_to_target": tr.audit.reference["kl_base_to_target"],
+                "mlp_all_kl_recovery": comps["mlp_all"].sufficiency.kl_recovery if "mlp_all" in comps else None,
+                "attn_all_kl_recovery": comps["attn_all"].sufficiency.kl_recovery if "attn_all" in comps else None,
+                "top_component": top_comp,
+                "restored": tr.audit.restored,
+            }
+        )
+    cum_summary = {
+        "n_stages": len(names),
+        "n_transitions": len(transitions),
+        "base_stage": names[0],
+        "final_stage": names[-1],
+        "cumulative_diff_frob": cum_frob,
+        "cumulative_rel_frob": cumulative.weight_diff.total.rel_frob,
+        "total_step_diff_frob_sum": step_frob_sum,
+        "cancellation_ratio": cum_frob / step_frob_sum if step_frob_sum > DEN_FLOOR else 1.0,
+        "cumulative_kl_base_to_target": cumulative.reference["kl_base_to_target"],
+        "all_restored": bool(cumulative.restored and all(tr.audit.restored for tr in transitions)),
+    }
+    return TransplantChainResult(
+        stages=names,
+        transitions=transitions,
+        cumulative=cumulative,
+        stage_attribution=attribution,
+        cumulative_summary=cum_summary,
+    )

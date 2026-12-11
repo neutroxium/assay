@@ -88,10 +88,12 @@ _EXPORTS: dict[str, str] = {
     "weights_fingerprint": "assay.analysis.verify",
     # base -> target transplants
     "audit_transplant": "assay.analysis.transplant",
+    "audit_transplant_chain": "assay.analysis.transplant",
     "summarize_weight_diff": "assay.analysis.transplant",
     "patch_weights": "assay.analysis.transplant",
     "full_weights_sha256": "assay.analysis.transplant",
     "TransplantAuditResult": "assay.analysis.transplant",
+    "TransplantChainResult": "assay.analysis.transplant",
     "WeightDiffSummary": "assay.analysis.transplant",
     # representation geometry
     "fit_orthogonal_procrustes": "assay.analysis.procrustes",
@@ -112,8 +114,9 @@ __all__ = [
     "audit_recipe", "heldout_passages", "ablation_test", "steer", "sweep_dose_phase", "sweep_pair_landscape",
     "find_coupled_pairs", "measure_pair_synergy", "decompose_persona_vector", "split_shared_vs_specific",
     "inspect_neuron_oscilloscope", "Procedure", "run_procedure", "compile_edit", "equality_check",
-    "weights_fingerprint", "tiny_transplant_pair", "audit_transplant", "summarize_weight_diff", "patch_weights",
-    "full_weights_sha256", "TransplantAuditResult", "WeightDiffSummary", "fit_orthogonal_procrustes",
+    "weights_fingerprint", "tiny_transplant_pair", "audit_transplant", "audit_transplant_chain",
+    "summarize_weight_diff", "patch_weights", "full_weights_sha256", "TransplantAuditResult",
+    "TransplantChainResult", "WeightDiffSummary", "fit_orthogonal_procrustes",
     "evaluate_procrustes", "layerwise_procrustes_profile", "ProcrustesProfile",
 ]
 
@@ -138,8 +141,10 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
     )
     from assay.analysis.transplant import (
         TransplantAuditResult,
+        TransplantChainResult,
         WeightDiffSummary,
         audit_transplant,
+        audit_transplant_chain,
         full_weights_sha256,
         patch_weights,
         summarize_weight_diff,
