@@ -72,8 +72,9 @@ Each condition adds exactly the shift `intervene()` would add. Batching and chun
 rounding: in float64 the tests require agreement with the plain hooked forward to `< 1e-11`, and agreement across
 `chunk_rows` and `condition_batch_size` settings to `< 1e-12`.
 
-**Pre-registration.** Every result is exploratory unless the recipe, prompts, thresholds, controls and seed were fixed
-before the run. Assay records the settings and seed in every JSON result; it does not enforce pre-registration.
+**Pre-registration.** Every result is exploratory unless the verb, model, recipe, prompts, thresholds, controls and
+seed were fixed before the run. `assay prereg` (`assay.core.prereg`) freezes those fields in a SHA-256-sealed JSON
+artifact and verifies saved results against it; see Section 8.
 
 ## 1. Audit (`assay audit`, `audit_recipe`)
 
@@ -207,6 +208,13 @@ and compiled logits on every real token. The tolerance on the largest absolute d
 `1e-3` in float32 and `5e-2` otherwise, because the summation order differs. Every edit is undone on exit, and a
 SHA-256 over the raw bytes of the output projections (`weights_fingerprint`) must match before and after.
 
+**Multi-layer recipes (`compile_recipe`, `recipe_equality_check`, `run_recipe_procedure`).** Passing a dense
+multi-layer recipe string (e.g. `"L0 N3 +1 L2 N5 -0.5"`) compiles all touched layers simultaneously into their
+respective `down_proj` weights (converting each term's residual-norm dose via `residual_unit(h, L) / ||W_down[:, n]||`),
+checks end-to-end hooked-vs-compiled logit parity across all layers simultaneously, verifies bit-for-bit restoration
+of every touched projection via `weights_fingerprint`, and ranks against matched multi-layer random controls preserving
+per-layer neuron counts and doses.
+
 ## 7. Transplant (`assay transplant`; `assay.analysis.transplant`)
 
 Two checkpoints of one architecture: Base and a fine-tuned Target (`--target`), or Base with a LoRA merged onto a copy
@@ -295,6 +303,92 @@ transplant (should be 1) and the full revert (should be 1).
 after an exception; `full_weights_sha256` (name, dtype, shape and raw bytes of every unique parameter) of both models
 must match before and after, or the CLI exits 1. Components are scored one at a time and the network is nonlinear, so
 recoveries are not additive.
+
+## 8. Cryptographic pre-registration (`assay prereg`; `assay.core.prereg`)
+
+`PreregSpec` freezes `verb`, `model`, optional `model_revision`, `recipe` (canonicalized with `recipe_sha256`),
+`prompts`, `thresholds`, minimum `n_controls`, `seed`, `notes` and `created_utc` into a canonical sorted-key RFC 8259
+JSON payload sealed by `spec_sha256 = SHA-256(canonical_json)`. Loading a saved pre-registration recomputes the digest
+and raises an integrity failure if any field was edited post-hoc.
+
+`verify_result_against_prereg` checks verb identity, model name, canonical recipe and recipe SHA-256, control budget
+(`actual >= frozen`), exact seed, prompt count and text equality, and every overlapping threshold recorded in the
+result. `provenance_receipt` binds raw file SHA-256 hashes of both files plus the canonical result JSON hash into a
+deterministic `receipt_sha256` (CLI exits `0` on compliance, `1` on deviation or tamper).
+
+*Caveat:* SHA-256 sealing proves integrity between a specification file and a result file; proving that the spec
+predated data inspection still requires committing or timestamping `spec_sha256` externally before running experiments.
+
+## 9. Neuron discovery scanner (`assay scan`; `assay.analysis.scan`)
+
+Every scan emits leads to test causally (via `audit_recipe` or `ablation_test`) and supports `.to_recipe(k, dose)`
+(`--emit-recipe`) to emit a canonical `RecipeSpec`:
+
+- **Weight-space scan (`scan_weight_neurons`, zero forward passes):** uses the cached unembedding Gram matrix
+  (`unembedding_gram`), post-MLP-norm-folded write norms, and streamed vocabulary-logit excess kurtosis and skewness
+  (4,096-token vocabulary chunks × 256-neuron blocks, never building `[V, d_mlp]`) to rank entropy-null candidates
+  (lowest `eta_u`), high-kurtosis vocabulary writers, and top write-norm neurons with within-layer robust z-scores and
+  empirical percentiles.
+- **Contrastive train/eval scan (`scan_contrastive_neurons`):** deterministically partitions positive and negative
+  prompts into disjoint TRAIN and EVAL splits (`train_split_sha256`, `eval_split_sha256`), runs separate TRAIN forwards
+  to rank every `(layer, neuron)` and orient its pole by `|Cohen's d|` (tie-broken by `|mean_diff|`), and then evaluates
+  only the top-`k` candidates on disjoint EVAL forwards (zero shared padding or label leakage). Reports held-out
+  oriented AUROC, Cohen's d, shared-permutation label nulls via `empirical_p_upper` (preserving cross-neuron
+  correlation under the null), and `holm_bonferroni` adjusted `p_perm_holm` across the `k` candidates. Built-in presets:
+  `injection`, `factual_vs_math`, `formal_vs_casual`. *Caveat:* held-out AUROC measures correlational separation, not
+  causal necessity or sufficiency.
+- **Activation outlier scan (`scan_activation_outliers`):** one-pass `record` scan separating position 0 (first real
+  token per sequence) from body tokens (`r >= 1`), flagging position-0 massive activations
+  (`pos0_abs_max > 10 * max(body_abs_max, 1e-6)`), heavy-tail body excess kurtosis and crest factor, and dead neurons
+  (`body_abs_max <= 1e-8`).
+
+## 10. Directional concept erasure (`assay erase`; `assay.analysis.erasure`)
+
+- **Direction extraction (`extract_concept_direction`):** splits positive and negative texts into disjoint TRAIN and
+  EVAL sets (`train_split_sha256`, `eval_split_sha256`), runs separate forwards, computes the unit mean-difference
+  residual vector `u = (mean(R_pos_train) - mean(R_neg_train)) / ||...||_2` strictly on TRAIN, and evaluates held-out
+  projection AUROC and Cohen's d on EVAL.
+- **Causal erasure against orthogonal nulls (`causal_erasure_test`):** applies
+  `ResidProjectOut(layer, u, strength)` (`r <- r - strength * (r · u) u`) and reports residual projection RMS drop
+  `1 - rms_after / max(rms_before, 1e-12)`, held-out AUROC before/after, last-token `target_kl` and `target_js` on
+  eval target texts, next-token `collateral_kl` and `collateral_js` on disjoint held-out passages, and
+  `selectivity_ratio = target_kl / max(collateral_kl, 1e-8)`. Ranked via `empirical_p_upper` against `n_controls`
+  Haar-uniform unit directions orthogonal to `u` (`haar_orthogonal_directions`, double Gram-Schmidt for float64-exact
+  `u · w == 0`).
+- **Compiled weight parity (`compile_erasure`, `erasure_equality_check`):** reversibly orthogonalizes `down_proj`
+  weights (and bias, if present, transparently across Linear and Conv1D layouts) via
+  `W_down <- (I - strength * u u^T) W_down`, verifies `down_proj`-hook parity within `verify.tolerance`, measures
+  write leakage `||u^T W_down||_F` before vs after, and verifies bit-for-bit `full_weights_sha256` restoration.
+  *Caveat:* projecting out one linear direction at layer `L` removes its linear projection at that layer only;
+  downstream attention and MLP blocks can partially re-create correlated features.
+
+## 11. Logit-lens trajectory (`assay trajectory`; `assay.analysis.trajectory`)
+
+Captures decoder-layer residual outputs `0..n_layers-1` in one forward pass without materializing `[B, T, V]` logits,
+streaming `h.adapter.unembed` `chunk_rows` rows at a time:
+
+- **Clean trajectory (`trace_logit_trajectory`):** per-layer next-token NLL, Shannon entropy `H(P_L)`,
+  `KL(P_final || P_L)`, `JS(P_final, P_L)`, top-1 agreement with the final layer, and median `||r^(L)||_2`.
+- **Steered trajectory & causality barrier (`compare_steered_trajectory`):** compares clean vs recipe-steered
+  layerwise distributions (`kl_clean_to_steered`, `js_clean_to_steered`, `delta_entropy`, `delta_nll`,
+  `top1_flip_rate`, `resid_l2_diff`) and checks the exact **causality barrier**: every layer `L < min(recipe.layers)`
+  must exhibit zero KL and zero residual difference (`causality_barrier_ok`; CLI exits `1` if violated).
+- **Per-token grid (`token_logit_lens_grid`):** per-`(layer, token)` top-1 token, probability, and entropy for one
+  prompt (`max_tokens <= 256`, optional recipe).
+
+*Caveat:* applying the final norm and unembedding to intermediate residuals assumes a shared basis; treat early-layer
+logit-lens curves as descriptive probes, not causal mediation.
+
+## 12. Run comparison and reporting (`assay compare`, `assay report`)
+
+- **Side-by-side comparison (`assay.analysis.compare.compare_runs`):** validates that both inputs share a recognized
+  assay kind, flattens nested structures into keyed dotted paths, checks every comparable finite scalar within
+  `|b - a| <= atol + rtol * max(|a|, |b|)` (defaults `rtol = 1e-9`, `atol = 1e-12`), and surfaces setting/provenance
+  differences, boolean or categorical verdict changes, and scalar sign flips. `exact_match` requires zero setting diffs,
+  zero verdict changes, zero sign flips, and all numeric metrics within tolerance.
+- **Technical reports (`assay.analysis.report`):** `render_markdown_report` and `render_html_report` render any saved
+  `assay --json` payload into GitHub-flavoured Markdown or standalone zero-external-asset HTML5 (every data string
+  strictly escaped via `html.escape(..., quote=True)`, zero `<script>` tags, zero external URLs).
 
 ## Controls on the whole model
 
