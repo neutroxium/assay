@@ -1,0 +1,81 @@
+"""Tests for directional concept erasure (assay.analysis.erasure)."""
+
+from __future__ import annotations
+
+import json
+
+import numpy as np
+import pytest
+import torch
+
+from assay.analysis.erasure import ConceptDirection, extract_concept_direction
+from assay.core.testing import tiny_model
+
+
+def test_extract_concept_direction_recovers_planted_axis_with_zero_eval_leakage():
+    h = tiny_model("qwen3", dtype="float64", n_layers=3, d_model=32, d_mlp=64)
+    pos = [f"Positive sentence {i:02d} end Z" for i in range(10)]
+    neg = [f"Negative sentence {i:02d} end a" for i in range(10)]
+
+    # Plant a clean residual direction v_true at layer 1 whenever last token is 'Z'
+    g = torch.Generator().manual_seed(42)
+    v_true = torch.randn(h.d_model, generator=g, dtype=torch.float64)
+    v_true = v_true / torch.linalg.vector_norm(v_true)
+
+    z_id = h.tokenizer("Z", add_special_tokens=False)["input_ids"][-1]
+    last_ids: dict[str, torch.Tensor] = {}
+
+    def cap_ids(module, args, kwargs):
+        ids = kwargs.get("input_ids") if kwargs.get("input_ids") is not None else args[0]
+        mask = kwargs.get("attention_mask")
+        if mask is None:
+            last_ids["last"] = ids[:, -1]
+        else:
+            idx = mask.long().sum(1) - 1
+            last_ids["last"] = ids[torch.arange(ids.shape[0]), idx]
+
+    def plant_resid(module, args, output):
+        hs = output[0] if isinstance(output, tuple) else output
+        is_z = (last_ids["last"] == z_id).to(dtype=hs.dtype, device=hs.device)
+        hs = hs + 500.0 * is_z[:, None, None] * v_true.to(dtype=hs.dtype, device=hs.device)[None, None, :]
+        return (hs,) + tuple(output[1:]) if isinstance(output, tuple) else hs
+
+    hd0 = h.model.register_forward_pre_hook(cap_ids, with_kwargs=True)
+    hd1 = h.adapter.layer(1).register_forward_hook(plant_resid)
+    try:
+        cd = extract_concept_direction(h, pos, neg, layer=1, position="last", train_frac=0.5, seed=2)
+    finally:
+        hd0.remove()
+        hd1.remove()
+
+    assert isinstance(cd, ConceptDirection)
+    assert cd.layer == 1 and cd.n_pos_train == 5 and cd.n_pos_eval == 5
+    assert cd.train_split_sha256 != cd.eval_split_sha256
+    u = cd.unit_tensor()
+    assert float(torch.linalg.vector_norm(u)) == pytest.approx(1.0, abs=1e-12)
+    assert float(u @ v_true) > 0.99
+    assert cd.heldout_auroc == pytest.approx(1.0)
+    assert cd.heldout_cohens_d > 5.0
+    json.dumps(cd.to_dict(), allow_nan=False)
+
+    # Strict zero-leakage test: corrupt ONLY eval texts for the same seed -> fitted direction u is bit-identical
+    rng = np.random.default_rng(np.random.SeedSequence(2).spawn(1)[0])
+    p_ord = rng.permutation(len(pos)).tolist()
+    n_ord = rng.permutation(len(neg)).tolist()
+    pos_alt, neg_alt = list(pos), list(neg)
+    for idx in p_ord[5:]:
+        pos_alt[idx] = f"Completely altered eval prompt {idx}"
+    for idx in n_ord[5:]:
+        neg_alt[idx] = f"Another altered eval prompt {idx}"
+
+    c1 = extract_concept_direction(h, pos, neg, layer=1, position="last", train_frac=0.5, seed=2)
+    c2 = extract_concept_direction(h, pos_alt, neg_alt, layer=1, position="last", train_frac=0.5, seed=2)
+    assert c1.train_split_sha256 == c2.train_split_sha256
+    assert c1.eval_split_sha256 != c2.eval_split_sha256
+    assert c1.direction == pytest.approx(c2.direction, abs=1e-12)
+    assert c1.direction_norm == pytest.approx(c2.direction_norm, abs=1e-12)
+
+    with pytest.raises(IndexError):
+        extract_concept_direction(h, pos, neg, layer=99)
+    with pytest.raises(ValueError, match="at least 2"):
+        extract_concept_direction(h, ["only one"], ["neg1", "neg2"], layer=0)
