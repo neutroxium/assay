@@ -74,6 +74,7 @@ __all__ = [
     "ResidAdd",
     "ResidProjectOut",
     "record",
+    "record_residual",
     "intervene",
     "neuron_dose_scale",
     "suspended",
@@ -684,6 +685,96 @@ def record(
         res["logits"] = torch.cat(logits_all, 0)
     if sel is not None:
         res["positions"] = sel[1]
+    return res
+
+
+def record_residual(
+    h: ModelHandle,
+    texts: Any,
+    layers: Sequence[int] | int | None = None,
+    *,
+    skip_bos: bool = False,
+    batch_size: int | None = None,
+    attention_mask: torch.Tensor | None = None,
+    stop_at_layer: bool = True,
+    ut_step: int | None = None,
+) -> dict[Any, Any]:
+    """Hook-isolated capture of decoder layer residual outputs ``[B, T, d_model]`` (float32, CPU).
+
+    All outer assay hooks are suspended during the forward pass, so active interventions never contaminate the
+    captured residual stream. When ``skip_bos=True``, the first real token of every sequence is cleared in
+    ``res["mask"]`` and zeroed in every captured layer tensor (works for both left and right padding).
+    Returns ``{layer: Tensor[B, T, d_model], ..., "mask": BoolTensor[B, T], "input_ids": LongTensor[B, T],
+    "layers": list[int]}``.
+    """
+    if layers is None:
+        layer_list = list(range(h.n_layers))
+    elif isinstance(layers, (int, np.integer)):
+        layer_list = [int(layers)]
+    else:
+        layer_list = list(dict.fromkeys(int(l) for l in layers))
+    for l in layer_list:
+        if not 0 <= l < h.n_layers:
+            raise IndexError(f"layer {l} out of range [0, {h.n_layers})")
+    steps = h.adapter.loop_steps
+    if ut_step is None:
+        target_pass = steps
+    elif isinstance(ut_step, bool) or not isinstance(ut_step, int) or not 1 <= ut_step <= steps:
+        raise ValueError(f"ut_step must be an integer in 1..{steps} (or None), got {ut_step!r}")
+    else:
+        target_pass = int(ut_step)
+    if batch_size is not None and (isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1):
+        raise ValueError(f"batch_size must be a positive integer or None, got {batch_size!r}")
+
+    batch = h._prepare(texts, attention_mask)
+    ids, mask = batch["input_ids"], batch["attention_mask"]
+    pos_ids = h.position_ids_for(mask)
+    N = ids.shape[0]
+    bs = batch_size or N
+    rstore: dict[int, list[torch.Tensor]] = {l: [] for l in layer_list}
+    stop_post = max(layer_list) if (stop_at_layer and layer_list) else None
+    seen: dict[int, int] = {l: 0 for l in layer_list}
+    handles = []
+
+    def mk_post(l: int):
+        def fn(module, args, output):
+            seen[l] += 1
+            if seen[l] != target_pass:
+                return
+            hs = output[0] if isinstance(output, tuple) else output
+            rstore[l].append(hs.detach().float().cpu())
+            if l == stop_post:
+                raise _StopForward
+
+        return fn
+
+    try:
+        for l in layer_list:
+            handles.append(h.adapter.layer(l).register_forward_hook(mk_post(l)))
+        with suspended(h), torch.no_grad():
+            for s in range(0, N, bs):
+                for l in layer_list:
+                    seen[l] = 0
+                kw = {} if pos_ids is None else {"position_ids": pos_ids[s : s + bs]}
+                try:
+                    h.model(input_ids=ids[s : s + bs], attention_mask=mask[s : s + bs], use_cache=False, **kw)
+                except _StopForward:
+                    continue
+    finally:
+        for hd in handles:
+            hd.remove()
+
+    m = mask.bool().cpu()
+    keep = m.clone()
+    if skip_bos:
+        for row in range(keep.shape[0]):
+            if bool(m[row].any()):
+                first = int(m[row].long().argmax())
+                keep[row, first] = False
+    res: dict[Any, Any] = {"mask": keep, "input_ids": ids.cpu(), "layers": layer_list}
+    for l in layer_list:
+        t = torch.cat(rstore[l], 0)
+        res[l] = t * keep[..., None].to(t.dtype) if t.dim() == 3 else t
     return res
 
 

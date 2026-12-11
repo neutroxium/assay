@@ -15,6 +15,7 @@ _EXPORTS = {
     "get_adapter": "registry",
     "detect_family": "registry",
     "record": "hooks",
+    "record_residual": "hooks",
     "intervene": "hooks",
     "Intervention": "hooks",
     "ResidAdd": "hooks",

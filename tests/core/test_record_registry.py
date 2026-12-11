@@ -1,7 +1,7 @@
 import pytest
 import torch
 
-from assay.core.hooks import NeuronRef, record
+from assay.core.hooks import NeuronRef, ResidAdd, intervene, record, record_residual
 from assay.core.registry import FAMILY_ALIASES, detect_family, get_adapter
 from assay.core.testing import TINY_FAMILIES, ByteTokenizer, tiny_looped_model
 
@@ -203,3 +203,43 @@ def test_family_aliases_and_structural_probes():
     # Explicit alias in get_adapter
     assert get_adapter(_GenericCausalLM(), "LLAMA3").family == "llama"
     assert get_adapter(_GenericCausalLM(), "qwen2.5").family == "qwen2"
+
+
+@pytest.mark.parametrize("family", ["qwen3", "llama", "gpt2"])
+def test_record_residual_matches_record_and_is_hook_isolated(make_tiny, family):
+    h = make_tiny(family)
+    ref = record(h, TEXTS, layers=[], resid=[0, 1])
+    got = record_residual(h, TEXTS)
+    assert got["layers"] == [0, 1]
+    assert torch.equal(got["mask"], ref["mask"])
+    for L in (0, 1):
+        assert got[L].shape == (*got["mask"].shape, h.d_model) and got[L].dtype == torch.float32
+        torch.testing.assert_close(got[L], ref["resid"][L], atol=0, rtol=0)
+    # Hook-isolated: outer ResidAdd does not contaminate record_residual
+    with intervene(h, ResidAdd(0, torch.ones(h.d_model), scale=5.0, units="raw")):
+        isolated = record_residual(h, TEXTS, layers=[0, 1])
+    for L in (0, 1):
+        torch.testing.assert_close(isolated[L], got[L], atol=0, rtol=0)
+    # skip_bos masks and zeroes the first real token for both right and left padding
+    nb = record_residual(h, TEXTS, layers=[1], skip_bos=True)
+    assert not bool(nb["mask"][:, 0].any())
+    assert int(nb["mask"].sum()) == int(got["mask"].sum()) - len(TEXTS)
+    assert bool((nb[1][:, 0] == 0).all())
+    torch.testing.assert_close(nb[1][nb["mask"]], got[1][nb["mask"]], atol=0, rtol=0)
+    h.tokenizer.padding_side = "left"
+    nb_left = record_residual(h, TEXTS, layers=[1], skip_bos=True)
+    assert int(nb_left["mask"].sum()) == int(nb["mask"].sum())
+    # batch_size chunking parity
+    chunked = record_residual(h, TEXTS, layers=[0], batch_size=1)
+    torch.testing.assert_close(chunked[0], record_residual(h, TEXTS, layers=[0])[0], atol=1e-5, rtol=1e-5)
+
+
+def test_record_residual_stop_at_layer_and_looped():
+    h = tiny_looped_model(seed=0, total_ut_steps=3, n_layers=2, dtype="float64")
+    r1 = record_residual(h, ["hello world"], layers=[1], ut_step=1)
+    r3 = record_residual(h, ["hello world"], layers=[1], ut_step=3)
+    assert float((r1[1] - r3[1]).abs().max()) > 1e-4
+    with pytest.raises(IndexError):
+        record_residual(h, ["hello"], layers=[5])
+    with pytest.raises(ValueError, match="ut_step"):
+        record_residual(h, ["hello"], layers=[0], ut_step=4)

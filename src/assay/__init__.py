@@ -26,6 +26,7 @@ _EXPORTS: dict[str, str] = {
     "tiny_transplant_pair": "assay.core.testing",
     "make_control": "assay.core.controls",
     "record": "assay.core.hooks",
+    "record_residual": "assay.core.hooks",
     "intervene": "assay.core.hooks",
     "Intervention": "assay.core.hooks",
     "ResidAdd": "assay.core.hooks",
@@ -94,7 +95,7 @@ _EXPORTS: dict[str, str] = {
 }
 
 __all__ = [
-    "__version__", "load_model", "wrap_model", "apply_lora_adapter", "ModelHandle", "tiny_model", "make_control", "record", "intervene", "Intervention",
+    "__version__", "load_model", "wrap_model", "apply_lora_adapter", "ModelHandle", "tiny_model", "make_control", "record", "record_residual", "intervene", "Intervention",
     "ResidAdd", "ResidProjectOut", "PositionGate", "NeuronRef", "residual_unit", "residual_norms", "Corpus", "ActivationStore",
     "ConditionRunner", "kl_rows", "entropy_rows", "jensen_shannon_rows", "tv_distance_rows", "topk_overlap_rows",
     "rank_shift_rows", "top1_flip_rows", "empirical_p_upper", "empirical_p_lower", "empirical_p_two_sided",
@@ -150,6 +151,7 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
         ResidProjectOut,
         intervene,
         record,
+        record_residual,
     )
     from assay.core.model import ModelHandle, apply_lora_adapter, load_model, wrap_model
     from assay.core.norms import residual_norms, residual_unit
