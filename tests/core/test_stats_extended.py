@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 
 from assay.core.stats import (
     TIE_TOL,
     benjamini_hochberg,
+    bootstrap_ci,
+    bootstrap_diff_ci,
     empirical_p_lower,
     empirical_p_two_sided,
     empirical_p_upper,
@@ -112,3 +115,61 @@ def test_benjamini_hochberg_monotonicity_ties_and_scipy_parity():
     for bad in ([-1e-9], [1.0 + 1e-9]):
         with pytest.raises(ValueError):
             benjamini_hochberg(bad)
+
+
+def test_bootstrap_ci_determinism_coverage_and_edge_cases():
+    # Length-1 and constant samples return exact degenerate interval
+    assert bootstrap_ci([3.25]) == (3.25, 3.25)
+    assert bootstrap_ci([0.3] * 10, stat="mean") == (0.3, 0.3)
+    assert bootstrap_ci([0.3] * 10, stat="median") == (0.3, 0.3)
+    assert bootstrap_ci([2.0] * 5, stat=lambda v: float(v.sum())) == (10.0, 10.0)
+
+    x = np.array([1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0])
+    ci1 = bootstrap_ci(x, n_resamples=1000, seed=7)
+    ci2 = bootstrap_ci(x, n_resamples=1000, seed=7)
+    ci3 = bootstrap_ci(x, n_resamples=1000, seed=8)
+    assert ci1 == ci2
+    assert ci1 != ci3
+    assert 1.0 <= ci1[0] < float(x.mean()) < ci1[1] <= 8.0
+    # 90% CI sits inside 95% CI with the same seed
+    lo90, hi90 = bootstrap_ci(x, n_resamples=1000, alpha=0.10, seed=7)
+    assert ci1[0] <= lo90 <= hi90 <= ci1[1]
+    # Median & custom callable
+    med_ci = bootstrap_ci(x, stat="median", n_resamples=1000, seed=0)
+    custom_ci = bootstrap_ci(x, stat=lambda v: float(np.median(v)), n_resamples=1000, seed=0)
+    assert med_ci == custom_ci
+
+    with pytest.raises(ValueError):
+        bootstrap_ci([])
+    with pytest.raises(FloatingPointError):
+        bootstrap_ci([1.0, float("nan")])
+    with pytest.raises(ValueError):
+        bootstrap_ci(x, stat="mode")
+    with pytest.raises(ValueError):
+        bootstrap_ci(x, alpha=0.0)
+    with pytest.raises(ValueError):
+        bootstrap_ci(x, alpha=1.0)
+    with pytest.raises(ValueError):
+        bootstrap_ci(x, n_resamples=0)
+
+
+def test_bootstrap_diff_ci_paired_and_unpaired():
+    assert bootstrap_diff_ci([5.0, 5.0], [2.0, 2.0, 2.0]) == (3.0, 3.0)
+    assert bootstrap_diff_ci([5.0, 6.0], [3.0, 4.0], paired=True) == (2.0, 2.0)
+
+    # Paired eliminates shared noise: much tighter CI than unpaired
+    base = np.linspace(0.0, 100.0, 20)
+    a = base + np.linspace(0.8, 1.2, 20)
+    b = base
+    p_lo, p_hi = bootstrap_diff_ci(a, b, paired=True, n_resamples=1000, seed=3)
+    u_lo, u_hi = bootstrap_diff_ci(a, b, paired=False, n_resamples=1000, seed=3)
+    assert 0.8 <= p_lo <= 1.0 <= p_hi <= 1.2
+    assert (p_hi - p_lo) < 0.05 * (u_hi - u_lo)
+    # Deterministic and sign-flipping
+    p_lo_rev, p_hi_rev = bootstrap_diff_ci(b, a, paired=True, n_resamples=1000, seed=3)
+    assert p_lo_rev == pytest.approx(-p_hi, abs=1e-12) and p_hi_rev == pytest.approx(-p_lo, abs=1e-12)
+
+    with pytest.raises(ValueError, match="equal lengths"):
+        bootstrap_diff_ci([1.0, 2.0], [1.0], paired=True)
+    with pytest.raises(ValueError):
+        bootstrap_diff_ci([], [1.0])

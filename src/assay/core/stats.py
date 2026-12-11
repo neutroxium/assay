@@ -8,7 +8,7 @@ float64 rounding can never turn a tie into a win for the target.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from pathlib import PurePath
 from typing import Any
@@ -23,6 +23,8 @@ __all__ = [
     "empirical_p_two_sided",
     "holm_bonferroni",
     "benjamini_hochberg",
+    "bootstrap_ci",
+    "bootstrap_diff_ci",
     "loo_zscores",
     "robust_zscore",
     "wilson_ci",
@@ -149,6 +151,113 @@ def benjamini_hochberg(p_values: Sequence[float] | np.ndarray) -> list[float]:
     out = np.empty(m, dtype=np.float64)
     out[order] = adj_sorted
     return [float(x) for x in out]
+
+
+def _check_bootstrap_args(
+    stat: str | Callable[[np.ndarray], float],
+    n_resamples: int,
+    alpha: float,
+) -> None:
+    if isinstance(stat, str):
+        if stat not in ("mean", "median"):
+            raise ValueError(f"stat must be 'mean', 'median', or a callable, got {stat!r}")
+    elif not callable(stat):
+        raise TypeError(f"stat must be 'mean', 'median', or a callable, got {type(stat).__name__}")
+    if isinstance(n_resamples, bool) or not isinstance(n_resamples, (int, np.integer)) or int(n_resamples) < 1:
+        raise ValueError(f"n_resamples must be an integer >= 1, got {n_resamples!r}")
+    if isinstance(alpha, bool) or not (math.isfinite(alpha) and 0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}")
+
+
+def _eval_boot_block(block: np.ndarray, stat: str | Callable[[np.ndarray], float]) -> np.ndarray:
+    if stat == "mean":
+        return block.mean(axis=1)
+    if stat == "median":
+        return np.median(block, axis=1)
+    assert callable(stat)
+    vals = np.array([float(stat(row)) for row in block], dtype=np.float64)
+    return _finite_floats(vals, "bootstrap statistic")
+
+
+def _eval_point_stat(x: np.ndarray, stat: str | Callable[[np.ndarray], float]) -> float:
+    if stat in ("mean", "median"):
+        return float(x[0]) if float(np.ptp(x)) == 0.0 else float(x.mean() if stat == "mean" else np.median(x))
+    assert callable(stat)
+    return float(_finite_floats([float(stat(x))], "bootstrap statistic")[0])
+
+
+def bootstrap_ci(
+    values: Sequence[float] | np.ndarray,
+    *,
+    stat: str | Callable[[np.ndarray], float] = "mean",
+    n_resamples: int = 2000,
+    alpha: float = 0.05,
+    seed: int = 0,
+) -> tuple[float, float]:
+    """Deterministic percentile bootstrap ``(1 - alpha)`` confidence interval for ``stat(values)``.
+
+    ``stat`` may be ``"mean"``, ``"median"``, or a callable mapping a 1-D float64 array to a finite float. Constant or
+    length-1 samples return ``(v, v)`` exactly with zero rounding drift.
+    """
+    _check_bootstrap_args(stat, n_resamples, alpha)
+    x = _finite_floats(list(values) if not isinstance(values, np.ndarray) else values, "values")
+    if x.size == 0:
+        raise ValueError("bootstrap_ci needs at least one value")
+    if x.size == 1 or float(np.ptp(x)) == 0.0:
+        v = _eval_point_stat(x, stat)
+        return v, v
+    n = x.size
+    B = int(n_resamples)
+    rng = np.random.default_rng(seed)
+    chunk = max(1, min(B, 1_000_000 // max(n, 1)))
+    boots = np.empty(B, dtype=np.float64)
+    for start in range(0, B, chunk):
+        end = min(start + chunk, B)
+        idx = rng.integers(0, n, size=(end - start, n))
+        boots[start:end] = _eval_boot_block(x[idx], stat)
+    lo, hi = np.quantile(boots, [alpha / 2.0, 1.0 - alpha / 2.0])
+    return float(lo), float(hi)
+
+
+def bootstrap_diff_ci(
+    a: Sequence[float] | np.ndarray,
+    b: Sequence[float] | np.ndarray,
+    *,
+    paired: bool = False,
+    stat: str | Callable[[np.ndarray], float] = "mean",
+    n_resamples: int = 2000,
+    alpha: float = 0.05,
+    seed: int = 0,
+) -> tuple[float, float]:
+    """Deterministic percentile bootstrap ``(1 - alpha)`` CI for the difference between ``a`` and ``b``.
+
+    When ``paired=True`` (equal lengths required), resamples paired differences ``a - b``. When ``paired=False``,
+    resamples ``a`` and ``b`` independently and forms ``stat(a*) - stat(b*)``.
+    """
+    _check_bootstrap_args(stat, n_resamples, alpha)
+    xa = _finite_floats(list(a) if not isinstance(a, np.ndarray) else a, "a")
+    xb = _finite_floats(list(b) if not isinstance(b, np.ndarray) else b, "b")
+    if xa.size == 0 or xb.size == 0:
+        raise ValueError("bootstrap_diff_ci needs non-empty samples for both a and b")
+    if paired:
+        if xa.size != xb.size:
+            raise ValueError(f"paired bootstrap_diff_ci needs equal lengths, got {xa.size} and {xb.size}")
+        return bootstrap_ci(xa - xb, stat=stat, n_resamples=n_resamples, alpha=alpha, seed=seed)
+    if (xa.size == 1 or float(np.ptp(xa)) == 0.0) and (xb.size == 1 or float(np.ptp(xb)) == 0.0):
+        d = _eval_point_stat(xa, stat) - _eval_point_stat(xb, stat)
+        return d, d
+    na, nb = xa.size, xb.size
+    B = int(n_resamples)
+    rng = np.random.default_rng(seed)
+    chunk = max(1, min(B, 1_000_000 // max(na + nb, 1)))
+    boots = np.empty(B, dtype=np.float64)
+    for start in range(0, B, chunk):
+        end = min(start + chunk, B)
+        ia = rng.integers(0, na, size=(end - start, na))
+        ib = rng.integers(0, nb, size=(end - start, nb))
+        boots[start:end] = _eval_boot_block(xa[ia], stat) - _eval_boot_block(xb[ib], stat)
+    lo, hi = np.quantile(boots, [alpha / 2.0, 1.0 - alpha / 2.0])
+    return float(lo), float(hi)
 
 
 def loo_zscores(values: np.ndarray | Sequence[float]) -> np.ndarray:
