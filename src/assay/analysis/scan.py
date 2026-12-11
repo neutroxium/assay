@@ -11,25 +11,31 @@ Every scan produces leads to test causally (via :func:`assay.analysis.audit.audi
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
+import numpy as np
 import torch
 
 from assay.core.model import ModelHandle
-from assay.core.stats import json_safe, robust_zscore
+from assay.core.stats import auroc, cohens_d, empirical_p_upper, holm_bonferroni, json_safe, robust_zscore
 
-from .audit import EXPLORATORY, RecipeSpec, RecipeTerm
-from .interactions import _is_layernorm, effective_norm_gain
+from .audit import EXPLORATORY, RecipeSpec, RecipeTerm, _capture
+from .interactions import _is_layernorm, _vec_at, effective_norm_gain
 from .oscilloscope import _proj, _unembed_weight, _unit, unembedding_gram
 
 __all__ = [
     "WeightNeuronCandidate",
     "WeightLayerSummary",
     "WeightScanResult",
+    "ContrastiveNeuronCandidate",
+    "ContrastiveScanResult",
     "scan_weight_neurons",
+    "scan_contrastive_neurons",
 ]
 
 _VOCAB_CHUNK = 4096
@@ -322,3 +328,267 @@ def scan_weight_neurons(
         caveat=caveat,
         dtype=str(h.dtype).replace("torch.", ""),
     )
+
+
+# ============================================================================ contrastive scan
+@dataclass(frozen=True)
+class ContrastiveNeuronCandidate:
+    layer: int
+    neuron: int
+    pole: str  # "+" if train mean(pos) >= train mean(neg) else "-"
+    train_mean_diff: float
+    train_cohens_d: float
+    eval_mean_diff: float
+    eval_cohens_d: float
+    eval_auroc: float  # oriented by train pole: P(sign * a_pos > sign * a_neg) on held-out eval split
+    rank_perm: int
+    p_perm: float
+    p_perm_holm: float
+
+    @property
+    def ref(self) -> str:
+        return f"L{self.layer} N{self.neuron} {self.pole}"
+
+
+@dataclass(frozen=True)
+class ContrastiveScanResult:
+    model: str
+    family: str
+    scan_mode: str  # "contrastive"
+    layers: list[int]
+    position: str  # "last" | "mean"
+    k: int
+    train_frac: float
+    n_perm: int
+    seed: int
+    n_pos_train: int
+    n_neg_train: int
+    n_pos_eval: int
+    n_neg_eval: int
+    train_split_sha256: str
+    eval_split_sha256: str
+    candidates: list[ContrastiveNeuronCandidate]
+    n_significant_raw: int
+    n_significant_holm: int
+    alpha: float
+    warnings: list[str]
+    caveat: str
+    preset: str = "custom"
+    dtype: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        d = json_safe(asdict(self))
+        d["kind"] = "scan"
+        return d
+
+
+def _split_hash(pos: Sequence[str], neg: Sequence[str]) -> str:
+    blob = json.dumps({"pos": list(pos), "neg": list(neg)}, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _capture_reduced_acts(
+    h: ModelHandle,
+    texts: Sequence[str],
+    layers: Sequence[int],
+    position: str,
+    batch_size: int = 16,
+) -> dict[int, np.ndarray]:
+    """Hook-isolated activations reduced to ``[N, d_mlp]`` float64 numpy per layer."""
+    chunks: dict[int, list[np.ndarray]] = {L: [] for L in layers}
+    for s in range(0, len(texts), batch_size):
+        batch = h.model_inputs(list(texts[s : s + batch_size]))
+        cap = _capture(h, batch, layers=layers, clean=True)
+        m = cap["mask"]
+        for L in layers:
+            vec = _vec_at(cap["acts"][L], m, position)  # [b, d_mlp] float64
+            chunks[L].append(vec.numpy())
+    return {L: np.concatenate(chunks[L], axis=0) for L in layers}
+
+
+def _safe_cohens_d_vec(pos: np.ndarray, neg: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized ``(mean_diff, cohens_d)`` over columns ``[N, D]`` (float64)."""
+    np_, nn_ = pos.shape[0], neg.shape[0]
+    mp = pos.mean(axis=0)
+    mn = neg.mean(axis=0)
+    diff = mp - mn
+    df = np_ + nn_ - 2
+    if df <= 0:
+        return diff, np.zeros_like(diff)
+    ss = ((pos - mp[None, :]) ** 2).sum(axis=0) + ((neg - mn[None, :]) ** 2).sum(axis=0)
+    sp = np.sqrt(ss / float(df))
+    d = np.where(sp > 1e-12, diff / np.where(sp > 1e-12, sp, 1.0), 0.0)
+    return diff, d
+
+
+def _safe_scalar_cohens_d(pos: np.ndarray, neg: np.ndarray) -> float:
+    if pos.size + neg.size < 3:
+        return 0.0
+    d = cohens_d(pos, neg)
+    return 0.0 if not math.isfinite(d) else float(d)
+
+
+def scan_contrastive_neurons(
+    h: ModelHandle,
+    pos_texts: Sequence[str],
+    neg_texts: Sequence[str],
+    *,
+    layers: Sequence[int] | int | None = None,
+    k: int = 20,
+    train_frac: float = 0.5,
+    n_perm: int = 19,
+    seed: int = 0,
+    position: str = "last",
+    alpha: float = 0.05,
+    preset: str = "custom",
+) -> ContrastiveScanResult:
+    """Discover contrastive neurons with a strict train/eval split and Holm-Bonferroni eval permutation tests.
+
+    1. Splits ``pos_texts`` and ``neg_texts`` deterministically into disjoint TRAIN and EVAL sets.
+    2. Ranks all ``(layer, neuron)`` candidates and fixes each neuron's pole (``+`` or ``-``) strictly on TRAIN
+       activations by ``|Cohen's d|`` (tie-broken by ``|mean_diff|``).
+    3. Evaluates only the top-``k`` candidates on the disjoint EVAL split (separate forward passes, zero padding or
+       label leakage), computing held-out oriented AUROC, Cohen's d, permutation p-value via
+       :func:`assay.core.stats.empirical_p_upper`, and Holm-Bonferroni adjusted ``p_perm_holm``.
+    """
+    layer_list = _resolve_layers(h, layers)
+    k = _check_k(k)
+    if position not in ("last", "mean"):
+        raise ValueError(f"position must be 'last' or 'mean', got {position!r}")
+    if isinstance(train_frac, bool) or not (math.isfinite(train_frac) and 0.0 < train_frac < 1.0):
+        raise ValueError(f"train_frac must lie strictly in (0, 1), got {train_frac!r}")
+    if isinstance(n_perm, bool) or not isinstance(n_perm, int) or n_perm < 1:
+        raise ValueError(f"n_perm must be an integer >= 1, got {n_perm!r}")
+    if isinstance(alpha, bool) or not (math.isfinite(alpha) and 0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+
+    pos = [t for t in pos_texts if isinstance(t, str) and t.strip()]
+    neg = [t for t in neg_texts if isinstance(t, str) and t.strip()]
+    if len(pos) < 2 or len(neg) < 2:
+        raise ValueError("need at least 2 non-empty positive and 2 non-empty negative texts for a train/eval split")
+
+    ss = np.random.SeedSequence(seed)
+    s_split, s_perm = ss.spawn(2)
+    rng_split = np.random.default_rng(s_split)
+    rng_perm = np.random.default_rng(s_perm)
+
+    n_pos_tr = max(1, min(len(pos) - 1, int(round(len(pos) * train_frac))))
+    n_neg_tr = max(1, min(len(neg) - 1, int(round(len(neg) * train_frac))))
+    pos_ord = rng_split.permutation(len(pos)).tolist()
+    neg_ord = rng_split.permutation(len(neg)).tolist()
+
+    pos_train = [pos[i] for i in pos_ord[:n_pos_tr]]
+    pos_eval = [pos[i] for i in pos_ord[n_pos_tr:]]
+    neg_train = [neg[i] for i in neg_ord[:n_neg_tr]]
+    neg_eval = [neg[i] for i in neg_ord[n_neg_tr:]]
+
+    warnings: list[str] = []
+    if set(pos_train) & set(pos_eval) or set(neg_train) & set(neg_eval):
+        warnings.append("Duplicate input texts appear in both train and eval splits; deduplicate inputs for an "
+                        "independent held-out check.")
+    if 1.0 / (1 + n_perm) > alpha:
+        warnings.append(
+            f"n_perm={n_perm} gives smallest attainable p={1.0 / (1 + n_perm):.3g} > alpha={alpha:g} "
+            "(use n_perm >= 19 for raw p <= 0.05, and larger for Holm-adjusted significance across k candidates)."
+        )
+
+    # Strict separation: TRAIN forward passes run alone before EVAL is ever touched.
+    tr_pos_acts = _capture_reduced_acts(h, pos_train, layer_list, position)
+    tr_neg_acts = _capture_reduced_acts(h, neg_train, layer_list, position)
+
+    ranked: list[tuple[float, float, int, int, str, float, float]] = []
+    for L in layer_list:
+        tr_diff, tr_d = _safe_cohens_d_vec(tr_pos_acts[L], tr_neg_acts[L])
+        score_d = np.abs(tr_d)
+        score_m = np.abs(tr_diff)
+        for n in range(h.d_mlp):
+            md = float(tr_diff[n])
+            cd = float(tr_d[n])
+            pole = "+" if md >= 0.0 else "-"
+            ranked.append((float(score_d[n]), float(score_m[n]), L, n, pole, md, cd))
+
+    ranked.sort(key=lambda r: (-r[0], -r[1], r[2], r[3]))
+    picked = ranked[:k]
+
+    # Disjoint EVAL forward passes on held-out texts only.
+    ev_pos_acts = _capture_reduced_acts(h, pos_eval, layer_list, position)
+    ev_neg_acts = _capture_reduced_acts(h, neg_eval, layer_list, position)
+
+    n_pe = len(pos_eval)
+    n_ne = len(neg_eval)
+    n_tot = n_pe + n_ne
+    # Shared label permutations across the eval split preserve cross-neuron correlation under the null.
+    perm_pos_idx = np.array([rng_perm.permutation(n_tot) for _ in range(n_perm)], dtype=np.int64)
+
+    raw_cands: list[dict[str, Any]] = []
+    raw_ps: list[float] = []
+    for _, _, L, n, pole, tr_md, tr_cd in picked:
+        sign = 1.0 if pole == "+" else -1.0
+        xp = ev_pos_acts[L][:, n]
+        xn = ev_neg_acts[L][:, n]
+        ev_md = float(xp.mean() - xn.mean())
+        ev_cd = _safe_scalar_cohens_d(xp, xn)
+        ev_auc = auroc(sign * xp, sign * xn)
+
+        pooled = np.concatenate([xp, xn], axis=0)
+        obs_stat = sign * ev_md
+        perm_vals = pooled[perm_pos_idx]  # [n_perm, n_tot]
+        perm_stats = sign * (perm_vals[:, :n_pe].mean(axis=1) - perm_vals[:, n_pe:].mean(axis=1))
+        rank_p, p_val = empirical_p_upper(obs_stat, perm_stats.tolist())
+        raw_ps.append(float(p_val))
+        raw_cands.append(
+            {
+                "layer": L,
+                "neuron": n,
+                "pole": pole,
+                "train_mean_diff": tr_md,
+                "train_cohens_d": tr_cd,
+                "eval_mean_diff": ev_md,
+                "eval_cohens_d": ev_cd,
+                "eval_auroc": float(ev_auc),
+                "rank_perm": int(rank_p),
+                "p_perm": float(p_val),
+            }
+        )
+
+    holm_ps = holm_bonferroni(raw_ps)
+    candidates = [ContrastiveNeuronCandidate(**row, p_perm_holm=float(hp)) for row, hp in zip(raw_cands, holm_ps)]
+    n_sig_raw = sum(1 for c in candidates if c.p_perm <= alpha)
+    n_sig_holm = sum(1 for c in candidates if c.p_perm_holm <= alpha)
+
+    caveat = (
+        f"Train/eval contrastive scan over {len(layer_list)} layer(s) ({position} position): ranked on "
+        f"{len(pos_train)}+{len(neg_train)} train texts and scored on {len(pos_eval)}+{len(neg_eval)} disjoint eval "
+        f"texts with {n_perm} label permutations (smallest attainable p={1.0 / (1 + n_perm):.3g}) and "
+        "Holm-Bonferroni adjustment across the top-k candidates. High held-out AUROC shows correlational separation, "
+        "not causal necessity or sufficiency; verify candidates causally with `assay audit` or `assay ablate`. "
+        + EXPLORATORY
+    )
+    return ContrastiveScanResult(
+        model=h.name,
+        family=h.family,
+        scan_mode="contrastive",
+        layers=layer_list,
+        position=position,
+        k=k,
+        train_frac=float(train_frac),
+        n_perm=int(n_perm),
+        seed=int(seed),
+        n_pos_train=len(pos_train),
+        n_neg_train=len(neg_train),
+        n_pos_eval=len(pos_eval),
+        n_neg_eval=len(neg_eval),
+        train_split_sha256=_split_hash(pos_train, neg_train),
+        eval_split_sha256=_split_hash(pos_eval, neg_eval),
+        candidates=candidates,
+        n_significant_raw=n_sig_raw,
+        n_significant_holm=n_sig_holm,
+        alpha=float(alpha),
+        warnings=warnings,
+        caveat=caveat,
+        preset=preset,
+        dtype=str(h.dtype).replace("torch.", ""),
+    )
+

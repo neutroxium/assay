@@ -9,7 +9,13 @@ import pytest
 import torch
 
 from assay.analysis.oscilloscope import unembedding_meter
-from assay.analysis.scan import WeightScanResult, scan_weight_neurons
+from assay.analysis.scan import (
+    ContrastiveScanResult,
+    WeightScanResult,
+    scan_contrastive_neurons,
+    scan_weight_neurons,
+)
+from assay.core.stats import holm_bonferroni
 from assay.core.testing import tiny_model
 
 
@@ -74,3 +80,78 @@ def test_scan_weight_neurons_recovers_planted_high_norm_and_null_space_neuron():
         scan_weight_neurons(h, layers=[99])
     with pytest.raises(ValueError):
         scan_weight_neurons(h, k=0)
+
+
+def test_scan_contrastive_neurons_recovers_planted_signal_and_prevents_leakage():
+    h = tiny_model("qwen3", dtype="float64", n_layers=2, d_model=32, d_mlp=64)
+    # Construct 12 distinct positive texts ending with 'Z' and 12 negative texts ending with 'a'
+    pos = [f"Positive prompt {i:02d} signal token Z" for i in range(12)]
+    neg = [f"Negative prompt {i:02d} normal token a" for i in range(12)]
+
+    # Plant a crisp discriminative neuron at L0 N13 using a pre-hook that activates strongly when last token is 'Z'
+    z_id = h.tokenizer("Z", add_special_tokens=False)["input_ids"][-1]
+    last_ids_box: dict[str, torch.Tensor] = {}
+
+    def cap_ids(module, args, kwargs):
+        ids = kwargs.get("input_ids") if kwargs.get("input_ids") is not None else args[0]
+        mask = kwargs.get("attention_mask")
+        if mask is None:
+            last_ids_box["last"] = ids[:, -1]
+        else:
+            idx = mask.long().sum(1) - 1
+            last_ids_box["last"] = ids[torch.arange(ids.shape[0]), idx]
+
+    def plant_pre(module, args):
+        x = args[0].clone()
+        is_z = (last_ids_box["last"] == z_id).to(dtype=x.dtype, device=x.device)
+        x[:, :, 13] = x[:, :, 13] + 25.0 * is_z[:, None]
+        return (x,) + tuple(args[1:])
+
+    hd0 = h.model.register_forward_pre_hook(cap_ids, with_kwargs=True)
+    hd1 = h.adapter.down_proj(0).register_forward_pre_hook(plant_pre)
+    try:
+        res = scan_contrastive_neurons(h, pos, neg, layers=[0, 1], k=6, train_frac=0.5, n_perm=49, seed=3)
+    finally:
+        hd0.remove()
+        hd1.remove()
+
+    assert isinstance(res, ContrastiveScanResult)
+    assert res.scan_mode == "contrastive"
+    assert res.n_pos_train == 6 and res.n_pos_eval == 6 and res.n_neg_train == 6 and res.n_neg_eval == 6
+    assert res.train_split_sha256 != res.eval_split_sha256
+    assert len(res.candidates) == 6
+    top = res.candidates[0]
+    assert (top.layer, top.neuron, top.pole) == (0, 13, "+")
+    assert top.eval_auroc == pytest.approx(1.0)
+    assert top.p_perm <= 0.05
+    # Holm-Bonferroni matches canonical stats.holm_bonferroni
+    expected_holm = holm_bonferroni([c.p_perm for c in res.candidates])
+    assert [c.p_perm_holm for c in res.candidates] == pytest.approx(expected_holm, abs=1e-12)
+    json.dumps(res.to_dict(), allow_nan=False)
+
+    # Zero-leakage test: corrupt ONLY the eval-split texts for the same seed -> train ranking & train stats are IDENTICAL
+    import numpy as np
+
+    ss = np.random.SeedSequence(3)
+    s_split, _ = ss.spawn(2)
+    rng_s = np.random.default_rng(s_split)
+    pos_ord = rng_s.permutation(len(pos)).tolist()
+    neg_ord = rng_s.permutation(len(neg)).tolist()
+    pos_mut = list(pos)
+    neg_mut = list(neg)
+    for idx in pos_ord[6:]:
+        pos_mut[idx] = "Completely different held-out eval sentence " + str(idx)
+    for idx in neg_ord[6:]:
+        neg_mut[idx] = "Another unrelated held-out eval sentence " + str(idx)
+
+    r_base = scan_contrastive_neurons(h, pos, neg, layers=[0], k=5, train_frac=0.5, n_perm=9, seed=3)
+    r_mut = scan_contrastive_neurons(h, pos_mut, neg_mut, layers=[0], k=5, train_frac=0.5, n_perm=9, seed=3)
+    assert r_base.train_split_sha256 == r_mut.train_split_sha256
+    assert r_base.eval_split_sha256 != r_mut.eval_split_sha256
+    assert [(c.layer, c.neuron, c.pole) for c in r_base.candidates] == [
+        (c.layer, c.neuron, c.pole) for c in r_mut.candidates
+    ]
+    for a, b in zip(r_base.candidates, r_mut.candidates):
+        assert a.train_mean_diff == pytest.approx(b.train_mean_diff, abs=1e-12)
+        assert a.train_cohens_d == pytest.approx(b.train_cohens_d, abs=1e-12)
+
