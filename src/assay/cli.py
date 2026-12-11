@@ -905,7 +905,110 @@ def _cmd_scan(args: argparse.Namespace) -> int:
     return 0
 
 
-# ============================================================================ 11. prereg
+# ============================================================================ 11. erase
+def _cmd_erase(args: argparse.Namespace) -> int:
+    from assay.analysis import erasure as ER
+
+    if not (0.0 < args.train_frac < 1.0):
+        raise CLIError(f"--train-frac must lie strictly in (0, 1), got {args.train_frac!r}")
+    has_preset = bool(args.preset)
+    has_files = bool(args.pos_file or args.neg_file)
+    if has_preset == has_files:
+        raise CLIError("give either --preset or --pos-file/--neg-file")
+    if has_files and not (args.pos_file and args.neg_file):
+        raise CLIError("--pos-file and --neg-file go together")
+
+    h = _load(args)
+    if has_preset:
+        cd = ER.extract_concept_direction(
+            h,
+            layer=args.layer,
+            position=args.position,
+            train_frac=args.train_frac,
+            seed=args.seed,
+            preset=args.preset,
+        )
+    else:
+        pos = _read_lines(args.pos_file, "--pos-file")
+        neg = _read_lines(args.neg_file, "--neg-file")
+        cd = ER.extract_concept_direction(
+            h,
+            pos,
+            neg,
+            layer=args.layer,
+            position=args.position,
+            train_frac=args.train_frac,
+            seed=args.seed,
+        )
+    er = ER.causal_erasure_test(
+        h,
+        cd,
+        n_controls=args.n_controls,
+        strength=args.strength,
+        seed=args.seed,
+    )
+    eq = ER.erasure_equality_check(h, args.layer, cd, strength=args.strength) if args.compile_check else None
+
+    lines = [
+        f"Directional concept erasure at L{cd.layer} on {_model_label(args, h)} ({cd.preset}, {cd.position}, "
+        f"strength={er.strength:g}):",
+        f"  direction ||v||={cd.direction_norm:.4g}  train {cd.n_pos_train}+{cd.n_neg_train} / "
+        f"eval {cd.n_pos_eval}+{cd.n_neg_eval}  held-out AUROC {cd.heldout_auroc:.3f} (d={cd.heldout_cohens_d:+.3f})",
+        f"  projection RMS drop {er.projection_drop_fraction:.1%} ({er.proj_rms_before:.4g} -> {er.proj_rms_after:.4g})",
+        f"  target KL {er.target_kl:.4g} (rank {er.rank_target_kl}/{er.n_controls + 1}, p={er.p_target_kl:.3g}); "
+        f"collateral KL {er.collateral_kl:.4g}; selectivity {er.selectivity_ratio:.3g} "
+        f"(rank {er.rank_selectivity}/{er.n_controls + 1}, p={er.p_selectivity:.3g})",
+    ]
+    if eq is not None:
+        lines.append(
+            f"  compile check: down_proj hook == compiled weights {'YES' if eq.equal else 'NO'} "
+            f"(max |diff| {eq.mlp_hook_max_abs_diff:.3e}, tol {eq.tolerance:g}); "
+            f"write leakage {eq.write_leakage_before:.3e} -> {eq.write_leakage_after:.3e}; "
+            f"weights restored {'YES' if eq.restored else 'NO'}"
+        )
+    warnings = list(cd.warnings) + list(er.warnings) + (list(eq.warnings) if eq is not None else [])
+    lines += [f"warning: {w}" for w in warnings] + ["", er.caveat]
+
+    payload = {
+        "kind": "erasure",
+        "model": h.name,
+        "family": h.family,
+        "layer": cd.layer,
+        "preset": cd.preset,
+        "position": cd.position,
+        "strength": er.strength,
+        "n_controls": er.n_controls,
+        "seed": er.seed,
+        "direction_norm": cd.direction_norm,
+        "heldout_auroc": cd.heldout_auroc,
+        "projection_drop_fraction": er.projection_drop_fraction,
+        "target_kl": er.target_kl,
+        "target_js": er.target_js,
+        "collateral_kl": er.collateral_kl,
+        "collateral_js": er.collateral_js,
+        "selectivity_ratio": er.selectivity_ratio,
+        "control_target_kls": er.control_target_kls,
+        "control_collateral_kls": er.control_collateral_kls,
+        "p_target_kl": er.p_target_kl,
+        "p_collateral_kl": er.p_collateral_kl,
+        "p_selectivity": er.p_selectivity,
+        "direction": cd.to_dict(),
+        "erasure": er.to_dict(),
+        "compile_check": None if eq is None else eq.to_dict(),
+        "warnings": warnings,
+        "caveat": er.caveat,
+    }
+    _emit(args, payload, "\n".join(lines))
+    if eq is not None and not (eq.equal and eq.restored):
+        print(
+            f"assay erase: compile check FAILED ({'logits differ' if not eq.equal else 'weights not restored'})",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
+# ============================================================================ 12. prereg
 def _parse_threshold_item(raw: str) -> tuple[str, Any]:
     if "=" not in raw:
         raise CLIError(f"--threshold must have the form KEY=VALUE, got {raw!r}")
@@ -1310,10 +1413,27 @@ def build_parser() -> argparse.ArgumentParser:
     sc.add_argument("--recipe-dose", type=_finite_float, default=1.0, help="dose magnitude for --emit-recipe")
     model_flags(sc)
     sc.set_defaults(func=_cmd_scan)
+
+    er = sub.add_parser("erase", help="train/eval concept direction extraction, orthogonal-null causal erasure, "
+                                      "and compiled weight check")
+    er.add_argument("--layer", type=_int_in(0, 100_000), required=True, help="layer index for concept direction")
+    er.add_argument("--preset", choices=["injection", "factual_vs_math", "formal_vs_casual"], default=None,
+                    help="built-in contrastive prompt preset")
+    er.add_argument("--pos-file", metavar="PATH", help="positive prompts file, one per non-empty line")
+    er.add_argument("--neg-file", metavar="PATH", help="negative prompts file, one per non-empty line")
+    er.add_argument("--position", choices=["last", "mean"], default="last")
+    er.add_argument("--train-frac", type=_finite_float, default=0.5)
+    er.add_argument("--strength", type=_finite_float, default=1.0, help="projection erasure strength (default 1.0)")
+    er.add_argument("--n-controls", type=_int_in(1, 10_000), default=19, help="Haar-random orthogonal directions")
+    er.add_argument("--compile-check", action="store_true",
+                    help="compile down_proj orthogonalization and verify hook parity + bit-for-bit restoration")
+    er.add_argument("--seed", type=int, default=0)
+    model_flags(er)
+    er.set_defaults(func=_cmd_erase)
     return p
 
 
-_NUMERIC_FLAGS = ("--scales", "--doses-a", "--doses-b", "--value", "--scale", "--dose", "--recipe-dose")
+_NUMERIC_FLAGS = ("--scales", "--doses-a", "--doses-b", "--value", "--scale", "--dose", "--recipe-dose", "--strength")
 _NEGATIVE_VALUE = re.compile(r"^-(?:[0-9.]|inf|nan)", re.IGNORECASE)
 
 

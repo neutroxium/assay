@@ -286,6 +286,27 @@ def test_scan_cli_all_modes_and_validation(capsys, tmp_path):
            "--train-frac", code=2)
 
 
+def test_erase_cli_preset_compile_check_and_validation(capsys, tmp_path):
+    d = _json(
+        capsys,
+        [
+            "erase", "--layer", "1", "--preset", "factual_vs_math", "--n-controls", "3",
+            "--compile-check", "--tiny", "--json",
+        ],
+    )
+    assert d["kind"] == "erasure" and d["layer"] == 1 and d["n_controls"] == 3
+    assert d["compile_check"] is not None
+    assert d["compile_check"]["equal"] is True and d["compile_check"]["restored"] is True
+    assert d["projection_drop_fraction"] == pytest.approx(1.0, abs=1e-5)
+
+    assert cli.main(["erase", "--layer", "1", "--preset", "injection", "--n-controls", "2", "--tiny"]) == 0
+    assert "Directional concept erasure" in capsys.readouterr().out
+
+    # Bad args -> exit 2
+    _fails(capsys, ["erase", "--layer", "1", "--tiny"], "either --preset or --pos-file/--neg-file", code=2)
+    _fails(capsys, ["erase", "--layer", "99", "--preset", "injection", "--tiny"], "out of range", code=2)
+
+
 def test_version_is_in_sync_everywhere():
     import tomllib
     from pathlib import Path
