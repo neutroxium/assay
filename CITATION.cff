@@ -5,23 +5,22 @@ type: software
 authors:
   - name: "neutroxium"
 repository-code: "https://github.com/neutroxium/assay"
-version: 0.4.0
-date-released: "2026-11-26"
+version: 0.5.0
+date-released: "2026-12-11"
 license: Apache-2.0
 abstract: >-
-  Assay is an open-source, CPU-first Python package and command-line tool for
-  testing claims about individual MLP neurons in open-weight language models.
-  It provides six instruments: a four-axis recipe audit (natural activation
-  range, random same-layer neurons, Haar-rotated write-norm-matched mixtures,
-  and a prompt-versus-generation split); ablation against an exchangeable
-  own-top-K null; dose-response curves and two-neuron dose landscapes with
-  leave-one-out max-statistic p-values; weight-space coupling, double-gated
-  pair synergy and contrastive-vector decomposition; a SwiGLU gate/up
-  oscilloscope with an unembedding-energy meter; and a check that hooked
-  edits equal the same edits compiled into weights, with SHA-256 restoration.
-  Doses are calibrated in median residual-norm units, every p-value uses one
-  conservative empirical estimator, and batched controls match the plain
-  hooked forward pass to float64 rounding.
+  Assay is an open-source, CPU-first Python package, command-line tool, and
+  local web workbench for falsification-first mechanistic interpretability on
+  open-weight language models. It provides null-calibrated neuron auditing,
+  exchangeable own-top-K ablation, dose-response curves and 2D pair synergy
+  landscapes, weight coupling and persona-vector decomposition, a SwiGLU
+  oscilloscope, single- and multi-layer compiled weight verification with
+  bit-for-bit SHA-256 restoration, reversible Base-to-Target and multi-stage
+  weight transplants with orthogonal Procrustes residual geometry, weight/
+  contrastive/outlier neuron discovery scanning, directional concept erasure
+  against Haar-orthogonal nulls, chunked logit-lens trajectories with causality
+  barrier checks, SHA-256 cryptographic pre-registration, side-by-side run
+  comparison, and Markdown/HTML technical report generation.
 keywords:
   - mechanistic interpretability
   - neurons

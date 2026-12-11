@@ -7,20 +7,90 @@ contain breaking changes. Entries before 0.4.0 describe the earlier `neutrox` pa
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-11
+
+A major release expanding Assay to 33 modules across 18 CLI commands and a full local workbench (`assay serve`), adding
+statistical rigor, reversible weight transplants, orthogonal Procrustes residual geometry, cryptographic
+pre-registration, neuron discovery scanning, directional concept erasure, logit-lens trajectory verification,
+side-by-side run comparison, and standalone Markdown/HTML reporting.
+
 ### Added
 
-- `assay serve` / `assay ui`: a local web workbench (`assay.web`) for every analysis command, with a one-at-a-time job
-  queue, cancellation, a one-model cache, SVG charts of every `--json` output, saved-file viewing, `--preload` and JSON
-  export. Standard library only, no build step and no external assets. Loopback only, with `Host`, `Origin` and token
-  checks and a strict content security policy; it is not a boundary between users of one machine.
-- `assay transplant` / `assay.audit_transplant` (`assay.analysis.transplant`): Base -> Target weight diff per
-  component, layer and neuron; sufficiency (Base + dW) and necessity (Target - dW) transplants of components,
-  norm-matched SwiGLU channels and depth quartiles; top-k% neuron transplants against random-subset and
-  permuted-index nulls; dormant-vs-active recruitment; reversible `patch_weights` and `full_weights_sha256`
-  bit-for-bit restoration checks. `--target` checkpoint or `--adapter` LoRA; `--tiny` uses `tiny_transplant_pair`.
-- Looped-transformer support in `assay.core.registry` (`ouro` family, `Adapter.loop_steps`) and `assay.core.engine`
-  (`ut_step` multi-pass capture, prefix-cache refusal on looped models), exposed via `assay transplant --ut-step`.
-  Single-pass verbs refuse looped models explicitly instead of silently stopping on pass 1.
+- **Core statistics & divergences (`assay.core.stats`, `assay.core.engine`):**
+  - `empirical_p_lower` and `empirical_p_two_sided` alongside `empirical_p_upper` (all sharing `TIE_TOL = 1e-12`).
+  - Step-down `holm_bonferroni` FWER and step-up `benjamini_hochberg` FDR multiple-testing adjustments, attached across
+    `audit_recipe`, `sweep_dose_phase`, `sweep_pair_landscape`, `audit_transplant` neuron nulls,
+    `scan_contrastive_neurons`, and `layerwise_procrustes_profile`.
+  - Deterministic percentile `bootstrap_ci` and `bootstrap_diff_ci`, used for prompt-level 95% CIs on `audit_recipe`
+    and `audit_transplant`.
+  - Effect sizes and spectral ranks: `cohens_d` (with exact Hedges `J(df)`), `cliffs_delta`, `rankdata`,
+    `spearman_rho`, `effective_rank`, and `stable_rank`.
+  - Bounded NaN-safe rowwise distribution metrics: `jensen_shannon_rows`, `tv_distance_rows`, `topk_overlap_rows`,
+    `rank_shift_rows`, and `top1_flip_rows`.
+- **Reversible Base -> Target transplants & Procrustes geometry (`assay.analysis.transplant`, `assay.analysis.procrustes`):**
+  - `assay transplant` / `audit_transplant`: Base -> Target weight diff per component, layer, and neuron; sufficiency
+    (`Base + dW`) and necessity (`Target - dW`) transplants of components, norm-matched SwiGLU channels (with low-precision
+    bf16 post-cast realised-norm guard), depth quartiles, per-layer profiles (`--layer-profile`), joint
+    `attn_all + mlp_all` component synergy (`--synergy`), top-k% neuron transplants against random-subset and
+    permuted-index nulls (Holm-adjusted), dormant-vs-active recruitment, prompt-level bootstrap CIs, JS recovery,
+    domain slicing, and bit-for-bit `full_weights_sha256` restoration checks.
+  - `audit_transplant_chain`: multi-stage `Base -> Stage 1 -> Stage 2` transplant chains with per-stage attribution
+    and cumulative weight-cancellation ratio.
+  - `fit_orthogonal_procrustes`, `evaluate_procrustes`, `layerwise_procrustes_profile` (`--procrustes`): exact
+    minimum-norm polar nullspace completion solving `N < d` ambiguity without materializing `d x d` matrices, scored
+    uncentered and train-centered on disjoint held-out tokens against an exchangeable drift-permutation null.
+  - Tabular exports (`to_csv_rows`, `format_markdown_table`) and looped-transformer support (`ouro` family,
+    `Adapter.loop_steps`, `--ut-step`).
+- **Cryptographic pre-registration lockbox (`assay prereg`, `assay.core.prereg`):**
+  - `PreregSpec` freezing verb, model, revision, canonical recipe SHA-256, prompts, thresholds, control budget, and
+    seed under canonical `spec_sha256` with tamper detection on load.
+  - `verify_result_against_prereg` and `provenance_receipt` binding pre-registration and result files with a
+    deterministic `receipt_sha256`.
+- **Neuron discovery scanner (`assay scan`, `assay.analysis.scan`):**
+  - `scan_weight_neurons` (zero forward passes: `eta_u`, norm-folded write norms, streamed vocab kurtosis),
+    `scan_contrastive_neurons` (disjoint train/eval split with SHA-256 split digests and Holm-adjusted shared-label
+    permutation tests; built-in presets `injection`, `factual_vs_math`, `formal_vs_casual`), and
+    `scan_activation_outliers` (pos-0 massive activations, heavy-tail kurtosis, dead neurons); all emit canonical
+    `RecipeSpec`s via `--emit-recipe`.
+- **Directional concept erasure (`assay erase`, `assay.analysis.erasure`):**
+  - `ResidProjectOut` hook primitive (`assay.core.hooks`), `extract_concept_direction` (strict train/eval split),
+    `causal_erasure_test` (projection RMS drop, target/collateral KL & JS, selectivity ratio vs. Haar-orthogonal nulls),
+    and reversible `compile_erasure` / `erasure_equality_check` (`--compile-check`) verifying `down_proj` parity and
+    bit-for-bit restoration.
+- **Logit-lens trajectory profiler (`assay trajectory`, `assay.analysis.trajectory`):**
+  - `trace_logit_trajectory` (chunked clean trajectory), `compare_steered_trajectory` (with exact pre-edit causality
+    barrier verification below `min(recipe.layers)`), and `token_logit_lens_grid`.
+- **Multi-layer recipe compilation (`assay verify`, `assay.analysis.verify`):**
+  - `compile_recipe`, `recipe_equality_check`, and `run_recipe_procedure` supporting dense multi-layer recipe strings
+    alongside backwards-compatible single-layer selectors.
+- **Reports, comparison, inspection & diagnostics (`assay report`, `assay compare`, `assay info`, `assay doctor`, `assay cache`):**
+  - `render_markdown_report` and zero-external-asset strictly escaped `render_html_report` (`assay.analysis.report`).
+  - `compare_runs` / `RunComparison` for exact reproducibility checks, setting/verdict diffs, and sign-flip detection
+    (`assay.analysis.compare`).
+  - `assay info` (including `--list-families`), `assay doctor`, and bounded `assay cache status | clear --yes`.
+- **Local web workbench (`assay serve` / `assay ui`, `assay.web`):**
+  - Loopback-only stdlib HTTP server with `Host`, `Origin`/`Sec-Fetch-Site`, per-process `X-Assay-Token`, and strict
+    CSP; 15 supported verbs (including `transplant` extended options, `scan`, `erase`, `trajectory`, and `info`) with
+    inline prompt contracts (no file paths over HTTP).
+  - New endpoints: `GET /api/health`, `POST /api/compare`, and `POST /api/report`.
+  - Pure DOM/SVG chart renderers for every assay JSON payload (`scan`, `erase`, `trajectory`, extended `transplant`,
+    `compare`, `info`, `prereg`), one-click JSON / Markdown / HTML / SVG export, side-by-side Run Comparison panel,
+    quick-fill tiny demo presets, and ARIA keyboard tab navigation.
+- **Offline runnable examples & visual assets:**
+  - `examples/01_prereg_and_audit.py` through `examples/04_trajectory_and_multilayer_verify.py` (tested in CI).
+  - Extended `scripts/benchmark_qwen3.py` to cover all 13 instruments (`transplant`, `scan`, `erase`, `trajectory`).
+  - Precision SVG banner (`assets/assay-banner.svg`), system pipeline diagram (`assets/architecture.svg`), and live
+    workbench preview (`assets/workbench-preview.png`).
+
+### Changed
+
+- Updated author and copyright metadata across `pyproject.toml`, `CITATION.cff`, and `LICENSE` to `neutroxium`.
+- Expanded offline `tiny_model` fixtures to 11 architectures (covering every non-looped registered family) and added
+  12th family `ouro`.
+- Extended GitHub Actions CI to lint `examples/`, verify JS syntax with `node --check`, and pin `OMP_NUM_THREADS=1` /
+  `MKL_NUM_THREADS=1`.
+- Redesigned `README.md` and updated `ARCHITECTURE.md`, `docs/METHODS.md`, `CONTRIBUTING.md`, and `SECURITY.md` for
+  v0.5.0.
 
 ## [0.4.0] - 2026-11-26
 
