@@ -57,23 +57,33 @@ def _make_fast_compliant_runners(study_mod: Any, counter: dict[str, int] | None 
             canary=canary,
             tiny_rehearsal=tiny_rehearsal,
         )
+        primary = {
+            "kind": "patch",
+            "patch_mode": "circuit",
+            "model": h_target.name,
+            "k_heads": p["k_heads"],
+            "train_frac": p["train_frac"],
+            "n_controls": p["n_controls"],
+            "seed": seed,
+            "p_sufficiency": 0.025,
+            "p_necessity": 0.025,
+            "compile_check": {"equal": True, "restored": True},
+        }
+        preset_map = {
+            pname: {
+                "dla": {"exact_logit_diff": 1.0},
+                "atp": {"faithfulness_spearman_rho": 0.85},
+                "circuit": primary,
+                "mediators": {"p_interaction": 0.1, "n_backup_pairs": 0},
+            }
+            for pname in p["presets"]
+        }
         return (
-            {
-                "kind": "patch",
-                "patch_mode": "circuit",
-                "model": h_target.name,
-                "k_heads": p["k_heads"],
-                "train_frac": p["train_frac"],
-                "n_controls": p["n_controls"],
-                "seed": seed,
-                "p_sufficiency": 0.025,
-                "p_necessity": 0.025,
-                "compile_check": {"equal": True, "restored": True},
-            },
+            primary,
             {
                 "primary_preset": p["presets"][0],
                 "down_proj_compile_check": {"equal": True, "restored": True},
-                "presets": {},
+                "presets": preset_map,
             },
         )
 
@@ -87,26 +97,28 @@ def _make_fast_compliant_runners(study_mod: Any, counter: dict[str, int] | None 
             canary=canary,
             tiny_rehearsal=tiny_rehearsal,
         )
+        primary = {
+            "kind": "features",
+            "features_mode": "lrh",
+            "model": h_target.name,
+            "layer": p["layers"][0],
+            "dose": p["dose"],
+            "train_frac": p["train_frac"],
+            "alpha": p["alpha"],
+            "n_controls": p["n_controls"],
+            "n_perm": p["n_perm"],
+            "seed": seed,
+            "read_auroc": 0.91,
+            "p_read_holm": 0.04,
+            "p_erase_holm": 0.5,
+            "p_steer_holm": 0.5,
+            "p_cross_template_holm": 0.04,
+            "lrh_dissociation": True,
+        }
+        grid = {f"L{ly}_{pr}": primary for ly in p["layers"] for pr in p["presets"]}
         return (
-            {
-                "kind": "features",
-                "features_mode": "lrh",
-                "model": h_target.name,
-                "layer": p["layers"][0],
-                "dose": p["dose"],
-                "train_frac": p["train_frac"],
-                "alpha": p["alpha"],
-                "n_controls": p["n_controls"],
-                "n_perm": p["n_perm"],
-                "seed": seed,
-                "read_auroc": 0.91,
-                "p_read_holm": 0.04,
-                "p_erase_holm": 0.5,
-                "p_steer_holm": 0.5,
-                "p_cross_template_holm": 0.04,
-                "lrh_dissociation": True,
-            },
-            {"layers": p["layers"], "presets": p["presets"], "grid": {}},
+            primary,
+            {"layers": p["layers"], "presets": p["presets"], "grid": grid},
         )
 
     def r3(h_target: Any, *, canary: bool, tiny_rehearsal: bool, seed: int, check_budget: Any = None):
@@ -119,22 +131,27 @@ def _make_fast_compliant_runners(study_mod: Any, counter: dict[str, int] | None 
             canary=canary,
             tiny_rehearsal=tiny_rehearsal,
         )
+        primary = {
+            "kind": "features",
+            "features_mode": "compare",
+            "model": h_target.name,
+            "layer": p["layer"],
+            "dose": p["dose"],
+            "train_frac": p["train_frac"],
+            "n_controls": p["n_controls"],
+            "seed": seed,
+            "best_by_heldout_auroc": "linear_probe",
+            "best_by_erasure_selectivity": "linear_probe",
+            "best_by_steering_kl": "native_mlp_neuron",
+            "bases": [],
+        }
         return (
+            primary,
             {
-                "kind": "features",
-                "features_mode": "compare",
-                "model": h_target.name,
                 "layer": p["layer"],
-                "dose": p["dose"],
-                "train_frac": p["train_frac"],
-                "n_controls": p["n_controls"],
-                "seed": seed,
-                "best_by_heldout_auroc": "linear_probe",
-                "best_by_erasure_selectivity": "linear_probe",
-                "best_by_steering_kl": "native_mlp_neuron",
-                "bases": [],
+                "presets": p["presets"],
+                "by_preset": {pr: primary for pr in p["presets"]},
             },
-            {"layer": p["layer"], "presets": p["presets"], "by_preset": {}},
         )
 
     def r4(h_base: Any, h_target: Any, *, canary: bool, tiny_rehearsal: bool, seed: int, check_budget: Any = None):
@@ -1142,12 +1159,22 @@ def test_v06_study1_preset_stable_highlights_across_sorted_json_resume(tmp_path:
             "down_proj_compile_check": {"equal": True, "restored": True},
             "presets": {
                 "ioi": {
+                    "dla": {"exact_logit_diff": 1.0},
                     "atp": {"faithfulness_spearman_rho": 0.88},
+                    "circuit": primary,
                     "mediators": {"p_interaction": 0.04, "n_backup_pairs": 2},
                 },
                 "factual": {
+                    "dla": {"exact_logit_diff": 0.5},
                     "atp": {"faithfulness_spearman_rho": 0.11},
+                    "circuit": primary,
                     "mediators": {"p_interaction": 0.75, "n_backup_pairs": 0},
+                },
+                "syntax": {
+                    "dla": {"exact_logit_diff": 0.4},
+                    "atp": {"faithfulness_spearman_rho": 0.22},
+                    "circuit": primary,
+                    "mediators": {"p_interaction": 0.65, "n_backup_pairs": 0},
                 },
             },
         }
@@ -1298,13 +1325,13 @@ def test_v06_full_mode_rejects_nondefault_seed_or_dtype_in_cell1_and_run_all(
     exec(compile(cell1_src, "cell1", "exec"), ns_canary)
     assert ns_canary["SEED"] == 7 and ns_canary["DTYPE"] == "float32"
 
-    # run_all rejects seed != 0 or dtype != "bfloat16" whenever not canary and not tiny_rehearsal
-    with pytest.raises(ValueError, match="ASSAY_SEED=0 and ASSAY_DTYPE=bfloat16"):
-        study.run_all(tmp_path / "bad_seed", canary=False, tiny_rehearsal=False, seed=7, dtype="bfloat16")
-    with pytest.raises(ValueError, match="ASSAY_SEED=0 and ASSAY_DTYPE=bfloat16"):
-        study.run_all(tmp_path / "bad_dtype", canary=False, tiny_rehearsal=False, seed=0, dtype="float32")
-    with pytest.raises(ValueError, match="ASSAY_SEED=0 and ASSAY_DTYPE=bfloat16"):
-        study.run_all(tmp_path / "bad_bool_seed", canary=False, tiny_rehearsal=False, seed=True, dtype="bfloat16")
+    # run_all rejects seed != 0, non-int seed (0.5, 0.9, 0.0, False, True), or dtype != "bfloat16" in Full mode
+    for bad_seed in (7, 0.5, 0.9, 0.0, False, True, "0"):
+        with pytest.raises(ValueError, match="ASSAY_SEED=0 and ASSAY_DTYPE=bfloat16"):
+            study.run_all(tmp_path / "bad_seed", canary=False, tiny_rehearsal=False, seed=bad_seed, dtype="bfloat16")
+    for bad_dtype in ("float32", "float16", None, 123):
+        with pytest.raises(ValueError, match="ASSAY_SEED=0 and ASSAY_DTYPE=bfloat16"):
+            study.run_all(tmp_path / "bad_dtype", canary=False, tiny_rehearsal=False, seed=0, dtype=bad_dtype)
 
 
 def test_v06_study4_compact_procrustes_corpus_and_study_config_binding():
@@ -1413,3 +1440,131 @@ def test_v06_study1_bf16_down_proj_distribution_equal_gate_and_fp32_strictness(m
             study._run_study1_patching_circuits(h_fp32, canary=True, tiny_rehearsal=True, seed=0)
     finally:
         h_fp32.close()
+
+
+def test_v06_intermediate_vs_final_manifest_stop_cu_float_boundary_and_semantic_resume_guards(tmp_path: Path):
+    study = _load_module(STUDY_SCRIPT, "_v06_colab_study_wave10")
+
+    # 1. Intermediate per-study checkpoint writes MUST have status="in_progress" and final=False (never "ok"),
+    #    and final write MUST have final=True, status="ok", and expected_studies matching all 5 studies.
+    intermediate_snapshots: list[dict[str, Any]] = []
+    runners = _make_fast_compliant_runners(study)
+    for idx, sname in enumerate(study.STUDY_ORDER):
+        orig_fn = runners[sname]
+        if idx == 0:
+            continue
+
+        def _spy_runner(*args: Any, _orig: Any = orig_fn, **kwargs: Any):
+            m_disk = json.loads((tmp_path / "run_prog" / "manifest.json").read_text(encoding="utf-8"))
+            s_disk = json.loads((tmp_path / "run_prog" / "summary.json").read_text(encoding="utf-8"))
+            intermediate_snapshots.append({"manifest": m_disk, "summary": s_disk})
+            return _orig(*args, **kwargs)
+
+        runners[sname] = _spy_runner
+
+    final_manifest = study.run_all(
+        tmp_path / "run_prog",
+        canary=True,
+        tiny_rehearsal=True,
+        seed=0,
+        dtype="float32",
+        study_runners=runners,
+    )
+    assert len(intermediate_snapshots) == 4
+    expected_ids = [f"tiny_qwen3__{s}" for s in study.STUDY_ORDER]
+    for snap_i, snap in enumerate(intermediate_snapshots, start=1):
+        assert snap["manifest"]["final"] is False
+        assert snap["manifest"]["status"] == "in_progress"
+        assert snap["manifest"]["expected_studies"] == expected_ids
+        assert snap["manifest"]["n_studies_completed"] == snap_i
+        assert snap["summary"]["final"] is False
+        assert snap["summary"]["status"] == "in_progress"
+
+    assert final_manifest["final"] is True
+    assert final_manifest["status"] == "ok"
+    assert final_manifest["expected_studies"] == expected_ids
+    assert final_manifest["n_studies_completed"] == len(expected_ids)
+    disk_final = json.loads((tmp_path / "run_prog" / "manifest.json").read_text(encoding="utf-8"))
+    assert disk_final["final"] is True and disk_final["status"] == "ok"
+
+    # 2. Exact float-boundary STOP_CU trigger: 600 s * 4.8 CU/hr / 3600 = 0.7999999999999999 triggers STOP_CU = 0.8!
+    now_l4 = {"t": 0.0}
+    runners_l4 = _make_fast_compliant_runners(study)
+    orig_s1 = runners_l4["study1_patching_circuits"]
+
+    def s1_600s(*args: Any, **kw: Any):
+        out = orig_s1(*args, **kw)
+        now_l4["t"] = 600.0  # 600 * 4.8 / 3600 == 0.7999999999999999 in IEEE-754 float64!
+        return out
+
+    runners_l4["study1_patching_circuits"] = s1_600s
+    m_l4 = study.run_all(
+        tmp_path / "l4_boundary",
+        canary=True,
+        tiny_rehearsal=True,
+        seed=0,
+        dtype="float32",
+        stop_cu=0.8,
+        cap_cu=1.0,
+        max_wall_s=4200.0,
+        rate_cu_per_hr=4.8,
+        clock=lambda: now_l4["t"],
+        study_runners=runners_l4,
+    )
+    assert m_l4["final"] is True
+    assert m_l4["status"] == "stopped_budget"
+    assert m_l4["n_studies_completed"] == 1
+    assert m_l4["n_studies_skipped_budget"] == 4
+
+    # 3. Semantic resume validation rejects "garbage" / naive timestamps AND "{}" extras even when ALL hashes are recomputed!
+    sem_dir = tmp_path / "sem_resume"
+    m_sem = study.run_all(
+        sem_dir,
+        canary=True,
+        tiny_rehearsal=True,
+        seed=0,
+        dtype="float32",
+        study_runners=_make_fast_compliant_runners(study),
+    )
+    assert m_sem["status"] == "ok" and m_sem["final"] is True
+
+    # (a) "garbage" and naive ISO timestamp in prospective_prereg_saved_utc with recomputed extended_receipt_sha256
+    s1_paths = study._study_paths(sem_dir, "tiny_qwen3__study1_patching_circuits")
+    s1_orig_rec = json.loads(s1_paths["receipt"].read_text(encoding="utf-8"))
+    s1_cfg_sha = s1_orig_rec["config_sha256"]
+    assert study._has_valid_completed_study(s1_paths, s1_cfg_sha, "study1_patching_circuits")[0] is True
+
+    for bad_ts in ("garbage", "2026-99-99T00:00:00Z", "2026-12-12T12:00:00"):
+        rec_bad_ts = json.loads(json.dumps(s1_orig_rec))
+        rec_bad_ts["prospective_prereg_saved_utc"] = bad_ts
+        no_ext = {k: v for k, v in rec_bad_ts.items() if k != "extended_receipt_sha256"}
+        rec_bad_ts["extended_receipt_sha256"] = study._canonical_json_sha256(no_ext)
+        s1_paths["receipt"].write_text(json.dumps(rec_bad_ts, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        assert study._has_valid_completed_study(s1_paths, s1_cfg_sha, "study1_patching_circuits") == (False, None), bad_ts
+
+    # Restore valid receipt before testing empty extras across ALL 5 studies
+    s1_paths["receipt"].write_text(json.dumps(s1_orig_rec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    assert study._has_valid_completed_study(s1_paths, s1_cfg_sha, "study1_patching_circuits")[0] is True
+
+    # (b) Replacing extras.json with {} AND recomputing extras_sha256 + extras_bytes + extended_receipt_sha256
+    #     MUST fail _has_valid_completed_study across every study!
+    for sname in study.STUDY_ORDER:
+        spaths = study._study_paths(sem_dir, f"tiny_qwen3__{sname}")
+        orig_ext_bytes = spaths["extras"].read_bytes()
+        orig_rec_obj = json.loads(spaths["receipt"].read_text(encoding="utf-8"))
+        cfg_sha = orig_rec_obj["config_sha256"]
+
+        empty_sha = study._write_json_atomic(spaths["extras"], {})
+        forged_rec = json.loads(json.dumps(orig_rec_obj))
+        forged_rec["extras_sha256"] = empty_sha
+        forged_rec["extras_bytes"] = spaths["extras"].stat().st_size
+        no_ext = {k: v for k, v in forged_rec.items() if k != "extended_receipt_sha256"}
+        forged_rec["extended_receipt_sha256"] = study._canonical_json_sha256(no_ext)
+        spaths["receipt"].write_text(json.dumps(forged_rec, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+        assert study._has_valid_completed_study(spaths, cfg_sha, sname) == (False, None), sname
+
+        # Restore original valid files
+        spaths["extras"].write_bytes(orig_ext_bytes)
+        spaths["receipt"].write_text(json.dumps(orig_rec_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        assert study._has_valid_completed_study(spaths, cfg_sha, sname)[0] is True, sname

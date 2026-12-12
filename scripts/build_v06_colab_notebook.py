@@ -241,7 +241,9 @@ else:
 
 SEED = int(os.environ.get("ASSAY_SEED", "0"))
 DTYPE = os.environ.get("ASSAY_DTYPE", "bfloat16")
-if not CANARY and not TINY_REHEARSAL and (SEED != 0 or DTYPE != "bfloat16"):
+if not CANARY and not TINY_REHEARSAL and (
+    type(SEED) is not int or SEED != 0 or not isinstance(DTYPE, str) or DTYPE != "bfloat16"
+):
     raise ValueError("Full confirmatory mode requires ASSAY_SEED=0 and ASSAY_DTYPE=bfloat16 per PREREG")
 OUT_DIR = Path(os.environ.get("ASSAY_OUT_DIR", "/content/assay_v06_results"))
 REPO_DIR = Path(os.environ.get("ASSAY_REPO_DIR", "/content/assay"))
@@ -428,9 +430,12 @@ manifest = v06_colab_study.run_all(
 )
 
 print("=== ASSAY v0.6.0 BENCHMARK MANIFEST ===")
-print(f"status:          {manifest['status']}")
+print(f"status:          {manifest['status']} (final={manifest['final']})")
 print(f"mode:            {manifest['mode']}")
-print(f"completed:       {manifest['n_studies_completed']} (resumed: {manifest['n_studies_resumed']})")
+print(
+    f"completed:       {manifest['n_studies_completed']}/{len(manifest['expected_studies'])} "
+    f"(resumed: {manifest['n_studies_resumed']})"
+)
 print(f"failed:          {manifest['n_studies_failed']}")
 print(f"budget_skipped:  {manifest['n_studies_skipped_budget']}")
 print(f"elapsed_seconds: {manifest['elapsed_seconds']}")

@@ -54,7 +54,7 @@ import torch
 import assay
 from assay.core._passages import calibration_passages, evaluation_passages
 from assay.core.norms import _atomic_write_text
-from assay.core.prereg import PreregSpec, provenance_receipt
+from assay.core.prereg import PreregSpec, _no_duplicate_object_pairs, provenance_receipt
 from assay.core.stats import json_safe
 
 MIN_VRAM_GB: float = 20.0
@@ -554,21 +554,99 @@ def _study_protocol(
     return prereg_kwargs, study_config, config_sha256
 
 
+def _validate_study_extras_schema(
+    study_name: str,
+    extras: Any,
+    study_config: Mapping[str, Any],
+) -> bool:
+    """Validate non-empty per-study semantic schema of ``extras.json`` so ``{}`` + rehashed receipts cannot resume."""
+    if not isinstance(extras, Mapping) or not extras:
+        return False
+    if study_name == "study1_patching_circuits":
+        primary_preset = extras.get("primary_preset")
+        presets_map = extras.get("presets")
+        if not isinstance(primary_preset, str) or not primary_preset.strip():
+            return False
+        if not isinstance(presets_map, Mapping) or not presets_map or primary_preset not in presets_map:
+            return False
+        cfg_presets = study_config.get("presets")
+        if isinstance(cfg_presets, list) and cfg_presets:
+            if any(not isinstance(p, str) or p not in presets_map for p in cfg_presets):
+                return False
+        for entry in presets_map.values():
+            if not isinstance(entry, Mapping):
+                return False
+            for sub_k in ("dla", "atp", "circuit", "mediators"):
+                sub_v = entry.get(sub_k)
+                if not isinstance(sub_v, Mapping) or not sub_v:
+                    return False
+        need_dp = bool(
+            study_config.get("canary")
+            or study_config.get("tiny_rehearsal")
+            or study_config.get("down_proj_compile_check", True)
+        )
+        if need_dp:
+            dp = extras.get("down_proj_compile_check")
+            if not isinstance(dp, Mapping) or not dp:
+                return False
+        return True
+    if study_name == "study2_lrh_4axis":
+        layers = extras.get("layers")
+        presets = extras.get("presets")
+        grid = extras.get("grid")
+        if not isinstance(layers, list) or not layers:
+            return False
+        if any(isinstance(x, bool) or not isinstance(x, int) for x in layers):
+            return False
+        if not isinstance(presets, list) or not presets or any(not isinstance(p, str) or not p.strip() for p in presets):
+            return False
+        if not isinstance(grid, Mapping) or not grid:
+            return False
+        if f"L{layers[0]}_{presets[0]}" not in grid:
+            return False
+        return all(isinstance(v, Mapping) and bool(v) for v in grid.values())
+    if study_name == "study3_basis_showdown":
+        presets = extras.get("presets")
+        by_preset = extras.get("by_preset")
+        if not isinstance(by_preset, Mapping) or not by_preset:
+            return False
+        if isinstance(presets, list):
+            if not presets or any(not isinstance(p, str) or not p.strip() for p in presets):
+                return False
+            if any(p not in by_preset for p in presets):
+                return False
+        return all(isinstance(v, Mapping) and bool(v) for v in by_preset.values())
+    if study_name == "study4_transplant_geometry":
+        aln = extras.get("alignment_matrix")
+        return isinstance(aln, Mapping) and bool(aln)
+    if study_name == "study5_tuned_lens":
+        sp = extras.get("spectral_profile")
+        return isinstance(sp, Mapping) and bool(sp)
+    return False
+
+
 def _has_valid_completed_study(
     paths: dict[str, Path],
     expected_config_sha256: str,
+    expected_study_name: str | None = None,
 ) -> tuple[bool, dict[str, Any] | None]:
-    """Return ``(True, stored_receipt)`` iff all 4 study files exist and extended receipt + provenance match."""
+    """Return ``(True, stored_receipt)`` iff all 4 study files exist and extended receipt, timestamps, & schema match."""
     if not all(paths[k].is_file() for k in ("prereg", "result", "extras", "receipt")):
         return False, None
     try:
-        stored = json.loads(paths["receipt"].read_text(encoding="utf-8"))
+        stored = json.loads(
+            paths["receipt"].read_text(encoding="utf-8"),
+            object_pairs_hook=_no_duplicate_object_pairs,
+        )
         if not isinstance(stored, dict):
             return False, None
         if stored.get("passed") is not True:
             return False, None
         saved_ts = stored.get("prospective_prereg_saved_utc")
         if not isinstance(saved_ts, str) or not saved_ts.strip():
+            return False, None
+        parsed_ts = datetime.fromisoformat(saved_ts.strip())
+        if parsed_ts.tzinfo is None:
             return False, None
 
         ext_sha = stored.get("extended_receipt_sha256")
@@ -585,13 +663,29 @@ def _has_valid_completed_study(
         if recomputed_cfg_sha != stored.get("config_sha256") or recomputed_cfg_sha != expected_config_sha256:
             return False, None
 
+        study_name = expected_study_name or stored_cfg.get("study")
+        if not isinstance(study_name, str) or study_name != stored_cfg.get("study"):
+            return False, None
+
         expected_extras_sha = stored.get("extras_sha256")
         if not isinstance(expected_extras_sha, str) or sha256_file(paths["extras"]) != expected_extras_sha:
+            return False, None
+        extras_obj = json.loads(
+            paths["extras"].read_text(encoding="utf-8"),
+            object_pairs_hook=_no_duplicate_object_pairs,
+        )
+        _assert_no_nonfinite(extras_obj, f"{study_name}.extras")
+        if not _validate_study_extras_schema(study_name, extras_obj, stored_cfg):
             return False, None
 
         expected_result_sha = stored.get("result_sha256")
         if not isinstance(expected_result_sha, str) or sha256_file(paths["result"]) != expected_result_sha:
             return False, None
+        result_obj = json.loads(
+            paths["result"].read_text(encoding="utf-8"),
+            object_pairs_hook=_no_duplicate_object_pairs,
+        )
+        _assert_no_nonfinite(result_obj, f"{study_name}.result")
 
         fresh = provenance_receipt(paths["prereg"], paths["result"])
     except Exception:  # noqa: BLE001
@@ -606,15 +700,18 @@ def _has_valid_completed_study(
     return False, None
 
 
+_BUDGET_EPS: float = 1e-9
+
+
 def _budget_exceeded(el_now: float, cu_now: float, budget: RunBudget) -> str | None:
-    """Check positive CU and wall-clock ceilings; 0.0 ceilings disable that guard (e.g. TINY_REHEARSAL=1)."""
-    if budget.stop_cu > 0.0 and cu_now >= budget.stop_cu:
-        return f"estimated CU {cu_now:.4f} >= STOP_CU {budget.stop_cu:.4f}"
+    """Check positive CU and wall-clock ceilings with 1e-9 float tolerance; 0.0 ceilings disable that guard."""
+    if budget.stop_cu > 0.0 and cu_now + _BUDGET_EPS >= budget.stop_cu:
+        return f"estimated CU {cu_now:.6f} >= STOP_CU {budget.stop_cu:.4f}"
     if budget.cap_cu > 0.0 and cu_now > budget.cap_cu:
-        return f"estimated CU {cu_now:.4f} > CAP_CU {budget.cap_cu:.4f}"
-    if budget.cap_cu > 0.0 and cu_now >= budget.cap_cu:
-        return f"estimated CU {cu_now:.4f} >= CAP_CU {budget.cap_cu:.4f}"
-    if budget.max_wall_s > 0.0 and el_now >= budget.max_wall_s:
+        return f"estimated CU {cu_now:.6f} > CAP_CU {budget.cap_cu:.4f}"
+    if budget.cap_cu > 0.0 and cu_now + _BUDGET_EPS >= budget.cap_cu:
+        return f"estimated CU {cu_now:.6f} >= CAP_CU {budget.cap_cu:.4f}"
+    if budget.max_wall_s > 0.0 and el_now + _BUDGET_EPS >= budget.max_wall_s:
         return f"elapsed {el_now:.2f}s >= MAX_WALL_S {budget.max_wall_s:.1f}s"
     return None
 
@@ -1110,6 +1207,8 @@ def _build_manifest(
     out_dir: Path,
     *,
     status: str,
+    final: bool,
+    expected_studies: list[str],
     mode: str,
     budget: RunBudget,
     elapsed_s: float,
@@ -1134,6 +1233,8 @@ def _build_manifest(
         "assay_version": assay.__version__,
         "library_versions": dict(library_versions),
         "status": status,
+        "final": bool(final),
+        "expected_studies": list(expected_studies),
         "mode": mode,
         "hardware": hardware,
         "budget": {
@@ -1214,7 +1315,7 @@ def run_all(
 ) -> dict[str, Any]:
     """Execute the pre-registered Assay v0.6 empirical benchmark suite with budget, resume, and error isolation."""
     if not canary and not tiny_rehearsal and (
-        isinstance(seed, bool) or int(seed) != 0 or str(dtype) != "bfloat16"
+        type(seed) is not int or seed != 0 or not isinstance(dtype, str) or dtype != "bfloat16"
     ):
         raise ValueError(
             "Full confirmatory mode requires ASSAY_SEED=0 and ASSAY_DTYPE=bfloat16 per PREREG "
@@ -1263,6 +1364,7 @@ def run_all(
     else:
         pairs = MODEL_PAIRS
 
+    expected_studies = [f"{p['slug']}__{s}" for p in pairs for s in STUDY_ORDER]
     resolved_revisions: dict[str, str] = {}
     study_rows: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
@@ -1273,12 +1375,14 @@ def run_all(
         return el, (el / 3600.0) * budget.rate_cu_per_hr
 
     def _current_status(el_s: float, cu_val: float, *, final_pass: bool = False) -> tuple[str, bool]:
-        stopped = budget_stopped
-        if final_pass and _budget_exceeded(el_s, cu_val, budget) is not None:
-            stopped = True
+        if not final_pass:
+            return "in_progress", budget_stopped
+        stopped = budget_stopped or (_budget_exceeded(el_s, cu_val, budget) is not None)
         if stopped:
             return "stopped_budget", True
-        if errors:
+        n_done = sum(1 for r in study_rows if r["status"] in ("ok", "resumed"))
+        done_ids = [r["run_id"] for r in study_rows if r["status"] in ("ok", "resumed")]
+        if errors or n_done != len(expected_studies) or set(done_ids) != set(expected_studies):
             return "partial_error", False
         return "ok", False
 
@@ -1303,6 +1407,8 @@ def run_all(
             "assay_version": assay.__version__,
             "library_versions": dict(lib_versions),
             "status": status_now,
+            "final": bool(final_pass),
+            "expected_studies": list(expected_studies),
             "mode": mode,
             "hardware": hardware,
             "budget": {
@@ -1324,6 +1430,8 @@ def run_all(
         manifest = _build_manifest(
             out_path,
             status=status_now,
+            final=bool(final_pass),
+            expected_studies=expected_studies,
             mode=mode,
             budget=budget,
             elapsed_s=el_s,
@@ -1412,7 +1520,7 @@ def run_all(
                 driver_sha256=driver_sha,
                 library_versions=lib_versions,
             )
-            ok_prev, prev_receipt = _has_valid_completed_study(paths, exp_cfg_sha)
+            ok_prev, prev_receipt = _has_valid_completed_study(paths, exp_cfg_sha, study_name)
             if ok_prev and prev_receipt is not None:
                 study_rows.append({
                     "run_id": run_id,
