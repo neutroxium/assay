@@ -43,6 +43,8 @@ REPORT_KINDS: tuple[str, ...] = (
     "erasure",
     "trajectory",
     "patch",
+    "features",
+    "geometry",
     "compare",
 )
 
@@ -678,6 +680,52 @@ def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
             )
         return
 
+    if pmode == "mediators":
+        lines += ["", "## Multiple-Mediator & Backup-Head Summary", ""]
+        j_ci = d.get("joint_effect_ci_95")
+        s_ci = d.get("surplus_ci_95")
+        j_ci_s = f"[{ctx.fmt(j_ci[0])}, {ctx.fmt(j_ci[1])}]" if isinstance(j_ci, Sequence) and len(j_ci) == 2 else "n/a"
+        s_ci_s = f"[{ctx.fmt(s_ci[0])}, {ctx.fmt(s_ci[1])}]" if isinstance(s_ci, Sequence) and len(s_ci) == 2 else "n/a"
+        lines.append(
+            ctx.table(
+                ["Metric", "Value"],
+                [
+                    ["Direction", d.get("direction")],
+                    ["Discovery", d.get("discovery")],
+                    ["Train / Eval split", f"{d.get('n_train')} / {d.get('n_eval')}"],
+                    ["Joint effect", d.get("joint_effect")],
+                    ["Joint 95% CI", j_ci_s],
+                    ["Sum of marginals", d.get("sum_of_marginals")],
+                    ["Interaction surplus", d.get("interaction_surplus")],
+                    ["Surplus 95% CI", s_ci_s],
+                    ["Additivity ratio", d.get("additivity_ratio")],
+                    ["Interaction regime", d.get("interaction_regime")],
+                    ["|Surplus| rank / p", f"{d.get('rank_interaction')} / {ctx.fmt(d.get('p_interaction'))}"],
+                    ["Backup pairs detected", d.get("n_backup_pairs")],
+                ],
+            )
+        )
+        pairs = d.get("pair_matrix") or []
+        if pairs:
+            lines += ["", "## Conditional Backup-Head Matrix", ""]
+            lines.append(
+                ctx.table(
+                    ["A -> B", "Delta(B)", "Delta(B | !A)", "Backup amp", "Detected", "Pair surplus"],
+                    [
+                        [
+                            f"{p.get('ref_a')} -> {p.get('ref_b')}",
+                            p.get("delta_b_marginal"),
+                            p.get("delta_b_given_not_a"),
+                            p.get("backup_amplification"),
+                            p.get("backup_detected"),
+                            p.get("pair_surplus"),
+                        ]
+                        for p in pairs[:24]
+                    ],
+                )
+            )
+        return
+
     lines += ["", "## Disjoint Train/Eval Circuit Verification", ""]
     suff_ci = d.get("eval_sufficiency_ci_95")
     nec_ci = d.get("eval_necessity_ci_95")
@@ -717,6 +765,182 @@ def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
         lines.append(
             ctx.table(["Head", "Train score"], [[e.get("ref"), e.get("train_score")] for e in cheads[:20]])
         )
+
+
+def _render_features_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
+    fmode = str(d.get("features_mode", "lrh"))
+    lines.append(
+        f"- **Model:** {ctx.code(d.get('model'))} | **Mode:** {ctx.code(fmode)} | "
+        f"**Layer:** L{ctx.fmt(d.get('layer'))} | **Seed:** {ctx.fmt(d.get('seed'))}"
+    )
+
+    if fmode == "sae":
+        lines += ["", "## SAE Reconstruction & Causal Audit", ""]
+        lines.append(
+            ctx.table(
+                ["Metric", "Value"],
+                [
+                    ["SAE source", d.get("sae_source")],
+                    ["Activation / d_sae", f"{d.get('sae_activation')} / {d.get('sae_d_sae')}"],
+                    ["Feature index", d.get("feature_idx")],
+                    ["Mean L0 / Recon R^2", f"{ctx.fmt(d.get('mean_l0'))} / {ctx.fmt(d.get('explained_variance_r2'))}"],
+                    ["Recon KL", d.get("recon_kl")],
+                    ["Max sibling |cos| / warn", f"{ctx.fmt(d.get('max_sibling_cosine'))} / {ctx.fmt(d.get('absorption_warning'))}"],
+                    ["Error-term max diff", d.get("error_term_identity_max_diff")],
+                    ["Ablation target KL (p / Holm)", f"{ctx.fmt(d.get('ablation_target_kl'))} ({ctx.fmt(d.get('p_ablation_kl'))} / {ctx.fmt(d.get('p_ablation_kl_holm'))})"],
+                    ["Ablation selectivity (p / Holm)", f"{ctx.fmt(d.get('ablation_selectivity'))} ({ctx.fmt(d.get('p_ablation_selectivity'))} / {ctx.fmt(d.get('p_ablation_selectivity_holm'))})"],
+                    ["Steering target KL (p_sae / p_haar)", f"{ctx.fmt(d.get('steering_target_kl'))} ({ctx.fmt(d.get('p_steer_random_features'))} / {ctx.fmt(d.get('p_steer_haar_directions'))})"],
+                    ["Max native MLP |cos| / eta_u", f"{ctx.fmt(d.get('max_mlp_cosine'))} / {ctx.fmt(d.get('eta_u'))}"],
+                ],
+            )
+        )
+        sibs = d.get("top_siblings") or []
+        if sibs:
+            lines += ["", "## Top Decoder Siblings", ""]
+            lines.append(ctx.table(["Feature", "Cosine"], [[s.get("feature_idx"), s.get("cosine")] for s in sibs[:5]]))
+        return
+
+    if fmode == "lrh":
+        vm = d.get("verdict_matrix") or {}
+        lines += [
+            f"- **Preset:** {ctx.code(d.get('preset', 'custom'))} | **Split hashes:** "
+            f"{ctx.code(str(d.get('train_split_sha256', ''))[:16])} / {ctx.code(str(d.get('eval_split_sha256', ''))[:16])} | "
+            f"**LRH dissociation:** {ctx.fmt(d.get('lrh_dissociation'))}",
+            "",
+            "## 4-Axis LRH Decomposition",
+            "",
+            ctx.table(
+                ["Axis", "Key Metric", "Raw p", "Holm p", "Passes"],
+                [
+                    ["Read", f"AUROC={ctx.fmt(d.get('read_auroc'))}, d={ctx.fmt(d.get('read_cohens_d'))}", d.get("p_read"), d.get("p_read_holm"), vm.get("read_passes")],
+                    ["Erase (target)", f"drop={ctx.fmt(d.get('erase_proj_drop'))}, KL={ctx.fmt(d.get('erase_target_kl'))}", d.get("p_erase_target"), d.get("p_erase_target_holm"), vm.get("erase_passes")],
+                    ["Erase (selectivity)", f"sel={ctx.fmt(d.get('erase_selectivity'))}", d.get("p_erase_selectivity"), d.get("p_erase_selectivity_holm"), vm.get("erase_passes")],
+                    ["Steer (KL)", f"mean KL={ctx.fmt(d.get('steer_mean_kl'))}, mono={ctx.fmt(d.get('steer_monotonic'))}", d.get("p_steer_kl"), d.get("p_steer_kl_holm"), vm.get("steer_passes")],
+                    ["Steer (shift)", f"JS={ctx.fmt(d.get('steer_bidirectional_js'))}", d.get("p_steer_shift"), d.get("p_steer_shift_holm"), vm.get("steer_passes")],
+                    ["Cross-template A->B", f"cos={ctx.fmt(d.get('cross_template_cosine'))}, AUROC={ctx.fmt(d.get('transfer_auroc_a_to_b'))}", d.get("p_transfer_a_to_b"), d.get("p_transfer_a_to_b_holm"), vm.get("cross_template_passes")],
+                    ["Cross-template B->A", f"AUROC={ctx.fmt(d.get('transfer_auroc_b_to_a'))}", d.get("p_transfer_b_to_a"), d.get("p_transfer_b_to_a_holm"), vm.get("cross_template_passes")],
+                ],
+            ),
+        ]
+        return
+
+    # compare (4-way basis showdown)
+    lines += [
+        f"- **Preset:** {ctx.code(d.get('preset', 'custom'))} | **Best AUROC:** {ctx.code(d.get('best_by_heldout_auroc'))} | "
+        f"**Best Erasure Sel:** {ctx.code(d.get('best_by_erasure_selectivity'))} | **Best Steering KL:** {ctx.code(d.get('best_by_steering_kl'))}",
+        "",
+        "## Concept Basis Showdown (Shared TRAIN/EVAL Split)",
+        "",
+        ctx.table(
+            ["Basis", "Selection", "Eval AUROC", "Eval d", "Erase Sel", "p_sel (Holm)", "Steer KL", "p_steer (Holm)"],
+            [
+                [
+                    b.get("basis"),
+                    b.get("selection_info"),
+                    b.get("heldout_auroc"),
+                    b.get("heldout_cohens_d"),
+                    b.get("erasure_selectivity"),
+                    b.get("p_erasure_selectivity_holm"),
+                    b.get("steering_kl"),
+                    b.get("p_steering_kl_holm"),
+                ]
+                for b in (d.get("bases") or [])
+            ],
+        ),
+    ]
+    pcos = d.get("pairwise_cosines") or {}
+    if isinstance(pcos, Mapping) and pcos:
+        bnames = list(pcos.keys())
+        lines += ["", "## Pairwise Basis Direction Cosines", ""]
+        lines.append(ctx.table(["Basis", *bnames], [[bn, *(pcos[bn].get(bj) for bj in bnames)] for bn in bnames]))
+
+
+def _render_geometry_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
+    gmode = str(d.get("geometry_mode", "spectrum"))
+    if gmode == "align":
+        lines += [
+            f"- **Base -> Target:** {ctx.code(d.get('model_base'))} ({ctx.fmt(d.get('n_layers_base'))}L) -> "
+            f"{ctx.code(d.get('model_target'))} ({ctx.fmt(d.get('n_layers_target'))}L) | "
+            f"**Tokens:** {ctx.fmt(d.get('n_tokens'))} | **Perms:** {ctx.fmt(d.get('n_perm'))}",
+            "",
+            "## Diagonal Representation Alignment & Depth Shifts",
+            "",
+        ]
+        diag_d = d.get("diag_debiased_cka") or []
+        diag_b = d.get("diag_biased_cka") or []
+        peak_l = d.get("peak_target_layer") or []
+        shifts = d.get("depth_shifts") or []
+        p_raw = d.get("p_diag_cka") or []
+        p_holm = d.get("p_diag_cka_holm") or []
+        proc = d.get("diag_procrustes_r_rot")
+        rows = []
+        for L in range(len(diag_d)):
+            rows.append([
+                f"L{L}",
+                diag_d[L],
+                diag_b[L] if L < len(diag_b) else None,
+                peak_l[L] if L < len(peak_l) else None,
+                shifts[L] if L < len(shifts) else None,
+                p_raw[L] if L < len(p_raw) else None,
+                p_holm[L] if L < len(p_holm) else None,
+                proc[L] if isinstance(proc, list) and L < len(proc) else None,
+            ])
+        lines.append(ctx.table(["Layer", "Debiased CKA", "Biased CKA", "Peak Target L", "Shift", "p_perm", "p_holm", "Procrustes R_rot"], rows))
+        return
+
+    if gmode == "tuned_lens":
+        lines += [
+            f"- **Model:** {ctx.code(d.get('model'))} | **Mode:** {ctx.code('tuned_lens')} | "
+            f"**Ridge alpha:** {ctx.fmt(d.get('ridge_alpha'))} | **Mean KL reduction:** {ctx.fmt(d.get('mean_kl_reduction'))}",
+            f"- **Splits:** train {ctx.fmt(d.get('n_train_tokens'))} tok ({ctx.code(str(d.get('train_split_sha256', ''))[:16])}) / "
+            f"eval {ctx.fmt(d.get('n_eval_tokens'))} tok ({ctx.code(str(d.get('eval_split_sha256', ''))[:16])})",
+            "",
+            "## Closed-Form Tuned Lens vs Raw Logit Lens",
+            "",
+        ]
+        rows = []
+        for ls in d.get("layers") or []:
+            ci = ls.get("kl_reduction_ci_95")
+            ci_s = f"[{ctx.fmt(ci[0])}, {ctx.fmt(ci[1])}]" if isinstance(ci, Sequence) and len(ci) == 2 else "n/a"
+            rows.append([
+                f"L{ls.get('layer')}",
+                ls.get("raw_kl_to_final"),
+                ls.get("tuned_kl_to_final"),
+                ls.get("kl_reduction"),
+                ci_s,
+                ls.get("raw_top1_agree"),
+                ls.get("tuned_top1_agree"),
+                ls.get("p_kl_reduction"),
+                ls.get("p_kl_reduction_holm"),
+            ])
+        lines.append(
+            ctx.table(["Layer", "Raw KL", "Tuned KL", "KL Red", "95% CI", "Raw Top-1", "Tuned Top-1", "p_perm", "p_holm"], rows)
+        )
+        return
+
+    # spectrum
+    lines += [
+        f"- **Model:** {ctx.code(d.get('model'))} | **Mode:** {ctx.code('spectrum')} | "
+        f"**Layers:** {ctx.fmt(d.get('n_layers'))} | **Tokens:** {ctx.fmt(d.get('n_tokens'))}",
+        "",
+        "## Layerwise Spectral Rank & Anisotropy",
+        "",
+        ctx.table(
+            ["Layer", "Eff Rank", "Stable Rank", "Part Ratio", "Top-1 Share", "Mean Pair Cos", "Median ||r||"],
+            [
+                [
+                    f"L{ls.get('layer')}",
+                    ls.get("effective_rank"),
+                    ls.get("stable_rank"),
+                    ls.get("participation_ratio"),
+                    ls.get("top1_variance_share"),
+                    ls.get("mean_pairwise_cosine"),
+                    ls.get("median_resid_norm"),
+                ]
+                for ls in (d.get("layers") or [])
+            ],
+        ),
+    ]
 
 
 def _render_compare_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
@@ -787,6 +1011,10 @@ def _render_markdown_impl(
         _render_trajectory_md(ctx, data, lines)
     elif kind == "patch":
         _render_patch_md(ctx, data, lines)
+    elif kind == "features":
+        _render_features_md(ctx, data, lines)
+    elif kind == "geometry":
+        _render_geometry_md(ctx, data, lines)
     elif kind == "compare":
         _render_compare_md(ctx, data, lines)
     else:

@@ -562,4 +562,110 @@ def test_compare_concept_bases_four_way_showdown_and_zero_eval_leakage():
     assert res_mut.pairwise_cosines == res.pairwise_cosines
 
 
+def test_features_cli_all_modes_prereg_report_compare_and_exports(capsys, tmp_path):
+    import assay
+    import assay.analysis
+    from assay import cli
+    from assay.analysis.compare import compare_runs
+    from assay.analysis.report import detect_report_kind, render_html_report, render_markdown_report
+    from assay.core.prereg import PreregSpec, infer_result_kind, verify_result_against_prereg
+
+    # 1. Public lazy exports across assay and assay.analysis
+    export_names = (
+        "SAE_ACTIVATIONS",
+        "SAEWeights",
+        "load_sae",
+        "save_sae",
+        "tiny_sae",
+        "sae_ablate_residual",
+        "SAEFeatureAuditResult",
+        "audit_sae_feature",
+        "LRH_PRESETS",
+        "get_lrh_preset",
+        "LRHAuditResult",
+        "audit_linear_representation",
+        "FastICAResult",
+        "fit_fastica",
+        "BasisScoreEntry",
+        "BasisShowdownResult",
+        "compare_concept_bases",
+    )
+    for name in export_names:
+        assert name in assay.__all__ and name in assay.analysis.__all__
+        assert getattr(assay, name) is getattr(assay.analysis, name)
+
+    # Save a real tiny SAE on disk to test --sae PATH in addition to --sae tiny
+    h_tiny = tiny_model("qwen3", n_layers=4, d_model=64, d_mlp=256)
+    sae_dir = tmp_path / "disk_sae"
+    save_sae(tiny_sae(h_tiny, layer=1, n_features=32, activation="relu", seed=0), sae_dir)
+
+    pos_f = tmp_path / "pos.txt"
+    neg_f = tmp_path / "neg.txt"
+    pos_f.write_text("\n".join(f"Positive sample sentence {i} about rivers." for i in range(6)), encoding="utf-8")
+    neg_f.write_text("\n".join(f"Negative sample sentence {i} about rocks." for i in range(6)), encoding="utf-8")
+
+    runs = [
+        ("lrh", ["features", "--tiny", "--mode", "lrh", "--layer", "1", "--preset", "sentiment",
+                 "--dose", "0.5", "--n-controls", "2", "--n-perm", "9", "--seed", "0"]),
+        ("sae_tiny", ["features", "--tiny", "--mode", "sae", "--layer", "1", "--sae", "tiny",
+                      "--feature-idx", "0", "--dose", "0.5", "--n-controls", "2", "--n-mixtures", "2", "--seed", "0"]),
+        ("sae_disk", ["features", "--tiny", "--mode", "sae", "--sae", str(sae_dir),
+                      "--feature-idx", "1", "--dose", "0.5", "--n-controls", "2", "--n-mixtures", "2", "--seed", "0"]),
+        ("compare", ["features", "--tiny", "--mode", "compare", "--layer", "1", "--sae", "tiny",
+                     "--pos-file", str(pos_f), "--neg-file", str(neg_f), "--n-ica", "4", "--n-controls", "2", "--seed", "0"]),
+    ]
+    saved: dict[str, dict] = {}
+    for tag, argv in runs:
+        out_p = tmp_path / f"feat_{tag}.json"
+        rc = cli.main([*argv, "--json", "--out", str(out_p)])
+        cap = capsys.readouterr()
+        assert rc == 0, (tag, cap.err)
+        assert "Traceback" not in cap.err
+        payload = json.loads(out_p.read_text(encoding="utf-8"))
+        saved[tag] = payload
+        assert payload["kind"] == "features"
+        assert infer_result_kind(payload) == "features"
+        assert detect_report_kind(payload) == "features"
+
+        # Markdown & HTML reports
+        md = render_markdown_report(out_p)
+        html_doc = render_html_report(out_p)
+        assert md.startswith("# Assay Report: features") and "| " in md, tag
+        assert html_doc.startswith("<!DOCTYPE html>") and "<script" not in html_doc.lower(), tag
+
+        # Prereg verification
+        spec = PreregSpec(verb="features", model=payload["model"], n_controls=2, seed=0)
+        ver = verify_result_against_prereg(payload, spec)
+        assert ver.passed is True, (tag, ver.deviations)
+
+        # Human-readable text mode
+        rc_txt = cli.main(argv)
+        assert rc_txt == 0 and capsys.readouterr().out.strip()
+
+    # compare_runs reproducibility, numeric drift, verdict flip, and mode diff
+    c_same = compare_runs(saved["lrh"], saved["lrh"])
+    assert c_same.exact_match is True and c_same.numeric_match is True and c_same.n_metrics_compared > 5
+
+    lrh_mut = json.loads(json.dumps(saved["lrh"]))
+    lrh_mut["verdict_matrix"]["read_passes"] = not bool(lrh_mut["verdict_matrix"]["read_passes"])
+    c_ver = compare_runs(saved["lrh"], lrh_mut)
+    assert c_ver.exact_match is False and c_ver.n_verdict_changes >= 1
+
+    c_diff_mode = compare_runs(saved["lrh"], saved["compare"])
+    assert c_diff_mode.exact_match is False and any(s.field == "features_mode" for s in c_diff_mode.setting_diffs)
+
+    # Clean exit code 2 errors without tracebacks
+    for bad_argv in (
+        ["features", "--tiny", "--mode", "sae"],  # missing --sae
+        ["features", "--tiny", "--mode", "lrh", "--preset", "sentiment", "--pos-file", str(pos_f), "--neg-file", str(neg_f)],
+        ["features", "--tiny", "--mode", "lrh", "--pos-file", str(pos_f)],  # missing --neg-file
+        ["features", "--tiny", "--mode", "lrh", "--train-frac", "1.0"],
+        ["features", "--tiny", "--mode", "lrh", "--preset", "injection"],
+    ):
+        rc = cli.main(bad_argv)
+        err = capsys.readouterr().err
+        assert rc == 2 and "Traceback" not in err, (bad_argv, rc, err)
+
+
+
 

@@ -294,3 +294,100 @@ def test_tuned_lens_recovers_planted_layer_rotation_and_zero_eval_leakage():
         assert np.array_equal(w1.mu[L], w2.mu[L])
         assert res_mut.layers[L].translator_frob_norm == res.layers[L].translator_frob_norm
 
+
+def test_geometry_cli_all_modes_trajectory_hook_prereg_report_compare_and_exports(capsys, tmp_path):
+    import assay
+    import assay.analysis
+    from assay import cli
+    from assay.analysis.compare import compare_runs
+    from assay.analysis.report import detect_report_kind, render_html_report, render_markdown_report
+    from assay.core.prereg import PreregSpec, infer_result_kind, verify_result_against_prereg
+
+    # 1. Public lazy exports across assay and assay.analysis
+    export_names = (
+        "CKAResult",
+        "debiased_linear_cka",
+        "LayerSpectralStats",
+        "SpectralProfileResult",
+        "layer_spectral_profile",
+        "AlignmentMatrixResult",
+        "representation_alignment_matrix",
+        "TunedLensWeights",
+        "TunedLensLayerStats",
+        "TunedLensResult",
+        "fit_tuned_lens",
+        "evaluate_tuned_lens",
+        "trace_tuned_lens_trajectory",
+    )
+    for name in export_names:
+        assert name in assay.__all__ and name in assay.analysis.__all__
+        assert getattr(assay, name) is getattr(assay.analysis, name)
+
+    runs = [
+        ("spectrum", ["geometry", "--tiny", "--mode", "spectrum"]),
+        ("align", ["geometry", "--tiny", "--mode", "align", "--n-perm", "3", "--seed", "0"]),
+        ("tuned_lens", ["geometry", "--tiny", "--mode", "tuned-lens", "--ridge-alpha", "1.0", "--n-perm", "3", "--seed", "0"]),
+        ("traj_tuned", ["trajectory", "--tiny", "--tuned-lens", "--ridge-alpha", "1.0", "--n-perm", "3", "--seed", "0"]),
+    ]
+    saved: dict[str, dict] = {}
+    for tag, argv in runs:
+        out_p = tmp_path / f"geom_{tag}.json"
+        rc = cli.main([*argv, "--json", "--out", str(out_p)])
+        cap = capsys.readouterr()
+        assert rc == 0, (tag, cap.err)
+        assert "Traceback" not in cap.err
+        payload = json.loads(out_p.read_text(encoding="utf-8"))
+        saved[tag] = payload
+        assert payload["kind"] == "geometry"
+        assert infer_result_kind(payload) == "geometry"
+        assert detect_report_kind(payload) == "geometry"
+
+        # Markdown & HTML rendering
+        md = render_markdown_report(out_p)
+        html_doc = render_html_report(out_p)
+        assert md.startswith("# Assay Report: geometry") and "| " in md, tag
+        assert html_doc.startswith("<!DOCTYPE html>") and "<script" not in html_doc.lower(), tag
+
+        # Prereg check (deterministic spectrum uses n_controls=0; align & tuned-lens use n_controls=3)
+        model_name = payload.get("model") or payload["model_base"]
+        req_nc = 0 if tag == "spectrum" else 3
+        spec = PreregSpec(verb="geometry", model=model_name, n_controls=req_nc, seed=0)
+        ver = verify_result_against_prereg(payload, spec)
+        assert ver.passed is True, (tag, ver.deviations)
+
+        # Human-readable output
+        rc_txt = cli.main(argv)
+        assert rc_txt == 0 and capsys.readouterr().out.strip()
+
+    # Demanding controls on deterministic spectrum fails prereg cleanly
+    spec_fail = verify_result_against_prereg(
+        saved["spectrum"],
+        PreregSpec(verb="geometry", model=saved["spectrum"]["model"], n_controls=3, seed=0),
+    )
+    assert spec_fail.passed is False
+
+    # `assay trajectory --tuned-lens` matches `assay geometry --mode tuned-lens` identically!
+    c_equiv = compare_runs(saved["tuned_lens"], saved["traj_tuned"])
+    assert c_equiv.exact_match is True and c_equiv.numeric_match is True
+
+    # compare_runs detects numerical drift & mode mismatch
+    spec_mut = json.loads(json.dumps(saved["spectrum"]))
+    spec_mut["layers"][0]["effective_rank"] += 1.5
+    c_drift = compare_runs(saved["spectrum"], spec_mut)
+    assert c_drift.exact_match is False and c_drift.numeric_match is False
+
+    c_mode = compare_runs(saved["spectrum"], saved["tuned_lens"])
+    assert c_mode.exact_match is False and any(s.field == "geometry_mode" for s in c_mode.setting_diffs)
+
+    # Clean exit code 2 errors without tracebacks
+    for bad_argv in (
+        ["geometry", "--tiny", "--mode", "spectrum", "--target", "some/model"],
+        ["geometry", "--tiny", "--mode", "tuned-lens", "--ridge-alpha", "-1"],
+        ["trajectory", "--tiny", "--tuned-lens", "--token-grid"],
+        ["trajectory", "--tiny", "--tuned-lens", "--recipe", "L1 N5 +1"],
+    ):
+        rc = cli.main(bad_argv)
+        err = capsys.readouterr().err
+        assert rc == 2 and "Traceback" not in err, (bad_argv, rc, err)
+
+

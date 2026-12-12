@@ -331,10 +331,15 @@ def test_prereg_all_14_verbs_pass_end_to_end_via_cli(capsys, tmp_path: Path):
         ("trajectory", ["trajectory", "--tiny", "--text", "The cat sat on the mat."], []),
         ("patch", ["patch", "--tiny", "--mode", "circuit", "--preset", "arithmetic", "--k-heads", "2",
                    "--n-controls", "1", "--seed", "0"], ["--n-controls", "1", "--seed", "0"]),
+        ("features", ["features", "--tiny", "--mode", "lrh", "--layer", "1", "--preset", "factual_vs_math",
+                      "--n-controls", "1", "--n-perm", "5", "--seed", "0"], ["--n-controls", "1", "--seed", "0"]),
+        ("geometry", ["geometry", "--tiny", "--mode", "tuned-lens", "--n-perm", "1", "--seed", "0"],
+         ["--n-controls", "1", "--seed", "0"]),
     ]
     assert {v for v, _, _ in cases} == set(PREREG_VERBS)
 
-    # Also test weight-space and outlier scan modes (default n_controls=0!) plus verify --n-controls 0 and patch dla
+    # Also test weight-space and outlier scan modes (default n_controls=0!) plus verify --n-controls 0, patch dla,
+    # patch mediators, features sae, and deterministic geometry spectrum
     extra_cases = [
         ("scan_weight", "scan", ["scan", "--tiny", "--mode", "weight", "--layer", "1", "--k", "3"], []),
         ("scan_outliers", "scan", ["scan", "--tiny", "--mode", "outliers", "--layer", "1", "--k", "3",
@@ -342,6 +347,13 @@ def test_prereg_all_14_verbs_pass_end_to_end_via_cli(capsys, tmp_path: Path):
         ("verify_zero_ctl", "verify", ["verify", "L1 N5", "--tiny", "--n-controls", "0", "--seed", "0"],
          ["--recipe", "L1 N5 add 1", "--n-controls", "0", "--seed", "0"]),
         ("patch_dla", "patch", ["patch", "--tiny", "--mode", "dla", "--preset", "arithmetic"], []),
+        ("patch_mediators", "patch", ["patch", "--tiny", "--mode", "mediators", "--preset", "arithmetic",
+                                      "--k-heads", "2", "--n-controls", "1", "--seed", "0"],
+         ["--n-controls", "1", "--seed", "0"]),
+        ("features_sae", "features", ["features", "--tiny", "--mode", "sae", "--layer", "1", "--sae", "tiny",
+                                      "--feature-idx", "0", "--n-controls", "1", "--n-mixtures", "1", "--seed", "0"],
+         ["--n-controls", "1", "--seed", "0"]),
+        ("geometry_spectrum", "geometry", ["geometry", "--tiny", "--mode", "spectrum"], []),
     ]
 
     for tag, verb, run_argv, pre_extra in [(v, v, a, e) for v, a, e in cases] + extra_cases:

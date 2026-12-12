@@ -463,6 +463,9 @@ def test_patch_cli_all_modes_prompts_json_prereg_report_compare_and_exports(caps
         "CircuitCompileCheck",
         "CircuitResult",
         "discover_and_verify_circuit",
+        "MediatorPairEntry",
+        "MediatorAuditResult",
+        "mediator_interaction_audit",
     )
     for name in core_names:
         assert name in assay.__all__ and name in assay.core.__all__
@@ -508,6 +511,8 @@ def test_patch_cli_all_modes_prompts_json_prereg_report_compare_and_exports(caps
                  "--n-controls", "2", "--seed", "0"]),
         ("circuit", ["patch", "--tiny", "--mode", "circuit", "--prompts-json", str(pj_flat), "--k-heads", "2",
                      "--n-controls", "2", "--seed", "0", "--compile-check"]),
+        ("mediators", ["patch", "--tiny", "--mode", "mediators", "--prompts-json", str(pj_flat), "--k-heads", "2",
+                       "--direction", "noise", "--n-controls", "2", "--seed", "0"]),
     ]
     saved_payloads: dict[str, dict] = {}
     for tag, argv in mode_runs:

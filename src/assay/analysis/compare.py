@@ -65,9 +65,12 @@ _SETTING_KEYS: frozenset[str] = frozenset(
         "scan_mode",
         "trajectory_mode",
         "patch_mode",
+        "features_mode",
+        "geometry_mode",
         "granularity",
         "direction",
         "discovery",
+        "heads_prespecified",
         "effective_positions",
         "train_effective_positions",
         "eval_effective_positions",
@@ -80,6 +83,29 @@ _SETTING_KEYS: frozenset[str] = frozenset(
         "layers",
         "compile_check.layers",
         "compile_check.heads",
+        "sae_source",
+        "sae_sha256",
+        "sae_activation",
+        "sae_d_sae",
+        "sae_d_model",
+        "feature_idx",
+        "dose",
+        "alpha",
+        "ridge_alpha",
+        "skip_bos",
+        "has_template_b",
+        "template_b_train_sha256",
+        "template_b_eval_sha256",
+        "has_sae",
+        "n_ica_components",
+        "model_base",
+        "model_target",
+        "family_base",
+        "family_target",
+        "n_layers_base",
+        "n_layers_target",
+        "d_model_base",
+        "d_model_target",
         "preset",
         "prompt_set",
         "procedure",
@@ -125,6 +151,14 @@ _VERDICT_KEYS: frozenset[str] = frozenset(
         "equality.equal",
         "equality.restored",
         "faithfulness_passed",
+        "interaction_regime",
+        "absorption_warning",
+        "steer_monotonic",
+        "lrh_dissociation",
+        "ica_converged",
+        "best_by_heldout_auroc",
+        "best_by_erasure_selectivity",
+        "best_by_steering_kl",
         "compile_check.equal",
         "compile_check.restored",
         "integrity.base_restored_bit_for_bit",
@@ -175,12 +209,26 @@ _SKIP_METRIC_LEAF_NAMES: frozenset[str] = frozenset(
         "layer_a",
         "layer_b",
         "head",
+        "head_a",
+        "head_b",
         "n_heads",
         "n_train",
         "n_eval",
         "k_heads",
         "verify_top_k",
         "n_controls_requested",
+        "feature_idx",
+        "sae_d_sae",
+        "sae_d_model",
+        "n_ica_components",
+        "n_train_passages",
+        "n_train_tokens",
+        "n_layers_base",
+        "n_layers_target",
+        "d_model_base",
+        "d_model_target",
+        "n_target_tokens",
+        "n_active_controls_available",
         "neuron",
         "neuron_a",
         "neuron_b",
@@ -254,6 +302,10 @@ def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
                 for idx, it in enumerate(v):
                     if "layer" in it and "head" in it and it["head"] is not None:
                         key = f"L{it['layer']}H{it['head']}"
+                    elif "ref_a" in it and "ref_b" in it:
+                        key = f"{it['ref_a']}->{it['ref_b']}"
+                    elif "basis" in it:
+                        key = str(it["basis"])
                     elif "layer" in it and "neuron" not in it:
                         key = f"L{it['layer']}"
                     elif "scale" in it:
@@ -402,7 +454,7 @@ def compare_runs(
             if va != vb or isinstance(va, bool) != isinstance(vb, bool):
                 setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
             continue
-        if k in _VERDICT_KEYS or k.startswith(("verdict_flags.", "privilege_gate_checks.")):
+        if k in _VERDICT_KEYS or k.startswith(("verdict_flags.", "privilege_gate_checks.", "verdict_matrix.")):
             if not (in_a and in_b) or va != vb or isinstance(va, bool) != isinstance(vb, bool):
                 verdict_changes.append(FieldDiff(field=k, a=va, b=vb))
             continue

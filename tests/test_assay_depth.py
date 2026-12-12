@@ -487,7 +487,7 @@ def test_negative_scientific_notation_is_a_value_not_an_option(capsys):
 # ============================================================================ 5. hygiene and scripts
 def test_src_assay_has_no_removed_subsystem_leftovers():
     files = sorted((REPO / "src" / "assay").rglob("*.py"))
-    assert len(files) == 34  # 33 + analysis/patching.py
+    assert len(files) == 36  # 34 + analysis/features.py + analysis/geometry.py
     banned = ("neutrox", "NEUTROX_PUBLIC", "gradio", "fonts.googleapis.com")
     hits = [(f.relative_to(REPO).as_posix(), b) for f in files for b in banned
             if b.lower() in f.read_text(encoding="utf-8").lower()]
@@ -621,7 +621,7 @@ def test_all_examples_and_cli_commands_registered():
     sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
     expected_cmds = {
         "audit", "ablate", "steer", "phase", "interactions", "decompose", "oscilloscope", "verify",
-        "transplant", "serve", "ui", "prereg", "scan", "erase", "trajectory", "patch", "report", "compare",
-        "info", "doctor", "cache",
+        "transplant", "serve", "ui", "prereg", "scan", "erase", "trajectory", "patch", "features", "geometry",
+        "report", "compare", "info", "doctor", "cache",
     }
     assert expected_cmds <= set(sub.choices)

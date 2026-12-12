@@ -59,6 +59,8 @@ PREREG_VERBS: tuple[str, ...] = (
     "erasure",
     "trajectory",
     "patch",
+    "features",
+    "geometry",
 )
 
 DETERMINISTIC_VERBS: frozenset[str] = frozenset({
@@ -540,17 +542,27 @@ def infer_result_kind(result: Mapping[str, Any]) -> str | None:
     if "trajectory_mode" in result and ("layer_stats" in result or "grid" in result):
         return "trajectory"
     if "patch_mode" in result and any(
-        k in result for k in ("head_attributions", "top_components", "faithfulness_spearman_rho", "circuit_heads")
+        k in result for k in ("head_attributions", "top_components", "faithfulness_spearman_rho", "circuit_heads", "pair_matrix")
     ):
         return "patch"
+    if "features_mode" in result and any(
+        k in result for k in ("sae_d_sae", "verdict_matrix", "pairwise_cosines")
+    ):
+        return "features"
+    if "geometry_mode" in result and any(
+        k in result for k in ("debiased_cka_matrix", "mean_kl_reduction", "layers")
+    ):
+        return "geometry"
     return None
 
 
 def _is_deterministic_result(verb: str, result: Mapping[str, Any]) -> bool:
     if verb in DETERMINISTIC_VERBS:
         return True
-    return (verb == "scan" and result.get("scan_mode") in ("weight", "outliers")) or (
-        verb == "patch" and result.get("patch_mode") == "dla"
+    return (
+        (verb == "scan" and result.get("scan_mode") in ("weight", "outliers"))
+        or (verb == "patch" and result.get("patch_mode") == "dla")
+        or (verb == "geometry" and result.get("geometry_mode") == "spectrum")
     )
 
 
@@ -637,6 +649,20 @@ def _extract_n_controls(result: Mapping[str, Any], verb: str) -> int | None:
             if isinstance(first, Mapping) and isinstance(first.get("n_rotations"), int):
                 return int(first["n_rotations"])
     if verb == "scan":
+        v = result.get("n_perm")
+        if isinstance(v, int) and not isinstance(v, bool):
+            return int(v)
+    if verb == "features" and result.get("features_mode") == "sae":
+        counts_f: list[int] = []
+        for k_f in ("n_controls", "n_mixtures"):
+            v = result.get(k_f)
+            if isinstance(v, int) and not isinstance(v, bool):
+                counts_f.append(int(v))
+        if counts_f:
+            return min(counts_f)
+    if verb == "geometry":
+        if result.get("geometry_mode") == "spectrum":
+            return 0
         v = result.get("n_perm")
         if isinstance(v, int) and not isinstance(v, bool):
             return int(v)

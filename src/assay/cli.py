@@ -713,7 +713,7 @@ def _load_pair_fresh(args: argparse.Namespace):
     target_common = {**common, "dtype": str(base.dtype).replace("torch.", "")}
     # When --chat-template is requested with --target and no --target-tokenizer, let target load its own tokenizer
     # (for its chat_template) while token ids still always come from the Base tokenizer inside TransplantScorer.
-    tok_t = args.target_tokenizer or (None if (args.chat_template and args.target) else base.tokenizer)
+    tok_t = args.target_tokenizer or (None if (getattr(args, "chat_template", False) and args.target) else base.tokenizer)
     if args.adapter:
         target = load_model(args.model, revision=args.revision, tokenizer=tok_t, adapter=args.adapter,
                             adapter_revision=args.adapter_revision, **target_common)
@@ -1074,6 +1074,35 @@ def _cmd_trajectory(args: argparse.Namespace) -> int:
     from assay.analysis import trajectory as TR
 
     spec = _read_recipe(args.recipe) if args.recipe else None
+    if args.tuned_lens:
+        if spec is not None:
+            raise CLIError("--tuned-lens cannot be combined with --recipe")
+        if args.token_grid:
+            raise CLIError("--tuned-lens cannot be combined with --token-grid")
+        h = _load(args)
+        texts = [t for t in (args.text or []) if t.strip()] or None
+        r = TR.trace_tuned_lens_trajectory(
+            h,
+            texts,
+            ridge_alpha=args.ridge_alpha,
+            n_perm=args.n_perm,
+            seed=args.seed,
+            chunk_rows=args.chunk_rows,
+        )
+        lines = [
+            f"Tuned Lens trajectory on {_model_label(args, h)} (alpha={r.ridge_alpha:g}, "
+            f"train {r.n_train_tokens} tok / eval {r.n_eval_tokens} tok, mean KL red={r.mean_kl_reduction:+.4g}):"
+        ]
+        for ls in r.layers:
+            lines.append(
+                f"  L{ls.layer:<3} raw_KL={ls.raw_kl_to_final:.4g}  tuned_KL={ls.tuned_kl_to_final:.4g}  "
+                f"red={ls.kl_reduction:+.4g}  top1 {ls.raw_top1_agree:.1%}->{ls.tuned_top1_agree:.1%}  "
+                f"p={_f(ls.p_kl_reduction, '.3g')}  p_holm={_f(ls.p_kl_reduction_holm, '.3g')}"
+            )
+        lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+        _emit(args, r, "\n".join(lines))
+        return 0
+
     h = _load(args)
     if spec is not None:
         _warn_mismatch(args, spec.model, h)
@@ -1191,7 +1220,7 @@ def _cmd_patch(args: argparse.Namespace) -> int:
 
     if args.preset and args.prompts_json:
         raise CLIError("give either --preset or --prompts-json, not both")
-    if args.mode == "circuit" and not (0.0 < args.train_frac < 1.0):
+    if args.mode in ("circuit", "mediators") and not (0.0 < args.train_frac < 1.0):
         raise CLIError(f"--train-frac must lie strictly in (0, 1), got {args.train_frac!r}")
     if args.compile_check and args.mode != "circuit":
         raise CLIError("--compile-check is supported with --mode circuit")
@@ -1291,6 +1320,49 @@ def _cmd_patch(args: argparse.Namespace) -> int:
         _emit(args, r, "\n".join(lines))
         return 0
 
+    if args.mode == "mediators":
+        explicit_heads = None
+        if args.heads:
+            raw_heads = [tok.strip() for item in args.heads for tok in item.split(",") if tok.strip()]
+            explicit_heads = raw_heads
+        r = PA.mediator_interaction_audit(
+            h,
+            clean,
+            corrupt,
+            targets,
+            foils,
+            heads=explicit_heads,
+            k_heads=args.k_heads,
+            mode=args.direction,
+            train_frac=args.train_frac,
+            discovery=args.discovery,
+            layers=layers,
+            positions=args.positions,
+            n_controls=args.n_controls,
+            seed=args.seed,
+            preset=preset_name,
+        )
+        heads_s = ", ".join(e.ref for e in r.candidate_heads)
+        lines = [
+            f"Mediator interaction audit ({r.direction}, {r.discovery}, k={r.k_heads}) on {_model_label(args, h)} "
+            f"({r.n_train} TRAIN / {r.n_eval} EVAL, preset={r.preset}):",
+            f"  heads:          {heads_s}",
+            f"  joint effect:   {r.joint_effect:+.4g} (95% CI [{r.joint_effect_ci_95[0]:+.4g}, {r.joint_effect_ci_95[1]:+.4g}])",
+            f"  sum marginals:  {r.sum_of_marginals:+.4g}  surplus {r.interaction_surplus:+.4g}  "
+            f"ratio {_f(r.additivity_ratio, '.3f')}  regime={r.interaction_regime}",
+            f"  |surplus| null: rank {r.rank_interaction}/{r.n_controls + 1}, p={r.p_interaction:.3g}; "
+            f"backup pairs={r.n_backup_pairs}/{len(r.pair_matrix)}",
+        ]
+        for pair in r.pair_matrix[:12]:
+            lines.append(
+                f"    {pair.ref_a} -> {pair.ref_b}: dB={pair.delta_b_marginal:+.4g}  "
+                f"dB|!A={pair.delta_b_given_not_a:+.4g}  amp={pair.backup_amplification:+.4g}"
+                f"{'  [BACKUP]' if pair.backup_detected else ''}"
+            )
+        lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+        _emit(args, r, "\n".join(lines))
+        return 0
+
     # circuit mode (default)
     r = PA.discover_and_verify_circuit(
         h,
@@ -1335,6 +1407,237 @@ def _cmd_patch(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+    return 0
+
+
+# ============================================================================ 12c. features
+def _cmd_features(args: argparse.Namespace) -> int:
+    from assay.analysis import features as FT
+
+    if not (0.0 < args.train_frac < 1.0):
+        raise CLIError(f"--train-frac must lie strictly in (0, 1), got {args.train_frac!r}")
+    if args.preset and (args.pos_file or args.neg_file):
+        raise CLIError("give either --preset or --pos-file/--neg-file, not both")
+    if bool(args.pos_file) != bool(args.neg_file):
+        raise CLIError("--pos-file and --neg-file go together")
+
+    h = _load(args)
+
+    if args.mode == "sae":
+        if not args.sae:
+            raise CLIError("--mode sae requires --sae PATH or --sae tiny")
+        if args.sae.strip().lower() == "tiny":
+            layer_i = args.layer if args.layer is not None else min(1, h.n_layers - 1)
+            sae = FT.tiny_sae(h, layer=layer_i, seed=args.seed)
+        else:
+            sae = FT.load_sae(args.sae, layer=args.layer)
+        target_texts = _texts(args)[:6] if not args.text else [t for t in args.text if t.strip()]
+        sae_pos = "all" if args.position == "all" else "last"
+        r = FT.audit_sae_feature(
+            h,
+            sae,
+            feature_idx=args.feature_idx,
+            target_texts=target_texts,
+            dose=args.dose,
+            n_controls=args.n_controls,
+            n_mixtures=args.n_mixtures,
+            seed=args.seed,
+            position=sae_pos,
+        )
+        lines = [
+            f"SAE feature audit L{r.layer} F{r.feature_idx} ({r.sae_activation}, d_sae={r.sae_d_sae}) on "
+            f"{_model_label(args, h)}:",
+            f"  recon:   L0={r.mean_l0:.2f}  R^2={r.explained_variance_r2:+.3f}  recon_KL={r.recon_kl:.4g}  "
+            f"max_sibling={r.max_sibling_cosine:.3f} (warn={r.absorption_warning})",
+            f"  ablate:  target_KL={r.ablation_target_kl:.4g} (p={r.p_ablation_kl:.3g}, holm={r.p_ablation_kl_holm:.3g})  "
+            f"sel={r.ablation_selectivity:.3g} (p={r.p_ablation_selectivity:.3g})  err_id={r.error_term_identity_max_diff:.2e}",
+            f"  steer:   target_KL={r.steering_target_kl:.4g} (p_sae={r.p_steer_random_features:.3g}, "
+            f"p_haar={r.p_steer_haar_directions:.3g})",
+            f"  align:   max_mlp_cos={r.max_mlp_cosine:.3f}  eta_u={r.eta_u:.3f}",
+        ] + [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+        _emit(args, r, "\n".join(lines))
+        return 0
+
+    layer_i = args.layer if args.layer is not None else min(1, h.n_layers - 1)
+    lrh_pos = "mean" if args.position == "mean" else "last"
+
+    if args.mode == "lrh":
+        if args.pos_file:
+            pos_t = _read_lines(args.pos_file, "--pos-file")
+            neg_t = _read_lines(args.neg_file, "--neg-file")
+            r = FT.audit_linear_representation(
+                h,
+                layer_i,
+                pos_texts=pos_t,
+                neg_texts=neg_t,
+                dose=args.dose,
+                n_controls=args.n_controls,
+                n_perm=args.n_perm,
+                train_frac=args.train_frac,
+                seed=args.seed,
+                position=lrh_pos,
+            )
+        else:
+            preset_key = args.preset or "factual_vs_math"
+            if preset_key not in FT.LRH_PRESETS:
+                raise CLIError(f"--mode lrh supports presets {tuple(FT.LRH_PRESETS)}, got {preset_key!r}")
+            r = FT.audit_linear_representation(
+                h,
+                layer_i,
+                preset=preset_key,
+                dose=args.dose,
+                n_controls=args.n_controls,
+                n_perm=args.n_perm,
+                train_frac=args.train_frac,
+                seed=args.seed,
+                position=lrh_pos,
+            )
+        vm = r.verdict_matrix
+        lines = [
+            f"4-Axis LRH audit at L{r.layer} on {_model_label(args, h)} ({r.preset}, {r.position}, dose={r.dose:g}):",
+            f"  READ:           AUROC={r.read_auroc:.3f}  d={r.read_cohens_d:+.3f}  p={r.p_read:.3g}  holm={r.p_read_holm:.3g}  pass={vm['read_passes']}",
+            f"  ERASE:          drop={r.erase_proj_drop:.1%}  KL={r.erase_target_kl:.4g}  sel={r.erase_selectivity:.3g}  "
+            f"p_t={r.p_erase_target:.3g}  p_sel={r.p_erase_selectivity:.3g}  pass={vm['erase_passes']}",
+            f"  STEER:          mean_KL={r.steer_mean_kl:.4g}  JS={r.steer_bidirectional_js:.4g}  mono={r.steer_monotonic}  "
+            f"p_kl={r.p_steer_kl:.3g}  p_sh={r.p_steer_shift:.3g}  pass={vm['steer_passes']}",
+            f"  CROSS-TEMPLATE: cos={_f(r.cross_template_cosine, '+.3f')}  A->B={_f(r.transfer_auroc_a_to_b, '.3f')}  "
+            f"B->A={_f(r.transfer_auroc_b_to_a, '.3f')}  pass={vm['cross_template_passes']}",
+            f"  dissociation:   {r.lrh_dissociation}",
+        ] + [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+        _emit(args, r, "\n".join(lines))
+        return 0
+
+    # compare (4-way basis showdown)
+    sae_obj = None
+    if args.sae:
+        if args.sae.strip().lower() == "tiny":
+            sae_obj = FT.tiny_sae(h, layer=layer_i, seed=args.seed)
+        else:
+            sae_obj = FT.load_sae(args.sae, layer=layer_i)
+    if args.pos_file:
+        pos_t = _read_lines(args.pos_file, "--pos-file")
+        neg_t = _read_lines(args.neg_file, "--neg-file")
+        r = FT.compare_concept_bases(
+            h,
+            layer_i,
+            sae=sae_obj,
+            preset=None,
+            pos_texts=pos_t,
+            neg_texts=neg_t,
+            n_ica_components=args.n_ica,
+            n_controls=args.n_controls,
+            dose=args.dose,
+            train_frac=args.train_frac,
+            seed=args.seed,
+            position=lrh_pos,
+        )
+    else:
+        r = FT.compare_concept_bases(
+            h,
+            layer_i,
+            sae=sae_obj,
+            preset=args.preset or "factual_vs_math",
+            n_ica_components=args.n_ica,
+            n_controls=args.n_controls,
+            dose=args.dose,
+            train_frac=args.train_frac,
+            seed=args.seed,
+            position=lrh_pos,
+        )
+    lines = [
+        f"Concept-basis showdown at L{r.layer} on {_model_label(args, h)} ({r.preset}, "
+        f"{r.n_pos_train}+{r.n_neg_train} TRAIN / {r.n_pos_eval}+{r.n_neg_eval} EVAL):",
+    ]
+    for b in r.bases:
+        lines.append(
+            f"  {b.basis:<18} ({b.selection_info:<20}) AUROC={b.heldout_auroc:.3f}  "
+            f"er_sel={b.erasure_selectivity:.3g} (p={b.p_erasure_selectivity:.3g})  "
+            f"st_KL={b.steering_kl:.4g} (p={b.p_steering_kl:.3g})"
+        )
+    lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+    _emit(args, r, "\n".join(lines))
+    return 0
+
+
+# ============================================================================ 12d. geometry
+def _cmd_geometry(args: argparse.Namespace) -> int:
+    from assay.analysis import geometry as GE
+
+    texts = [t for t in (args.text or []) if t.strip()] or None
+    if args.mode == "spectrum":
+        if args.target:
+            raise CLIError("--target is only valid with --mode align")
+        h = _load(args)
+        r = GE.layer_spectral_profile(h, texts=texts, skip_bos=not args.include_bos)
+        lines = [
+            f"Layerwise spectral & anisotropy profile on {_model_label(args, h)} "
+            f"({r.n_layers} layers, {r.n_passages} passage(s), {r.n_tokens} tokens):"
+        ]
+        for ls in r.layers:
+            lines.append(
+                f"  L{ls.layer:<3} eff_rank={ls.effective_rank:6.2f}  stable={ls.stable_rank:5.2f}  "
+                f"PR={ls.participation_ratio:5.2f}  top1={ls.top1_variance_share:.1%}  "
+                f"cos={ls.mean_pairwise_cosine:+.3f}  ||r||={ls.median_resid_norm:.4g}"
+            )
+        lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+        _emit(args, r, "\n".join(lines))
+        return 0
+
+    if args.mode == "align":
+        h_base, h_target = _load_pair(args)
+        r = GE.representation_alignment_matrix(
+            h_base,
+            h_target,
+            texts=texts,
+            n_perm=args.n_perm,
+            seed=args.seed,
+            skip_bos=not args.include_bos,
+            include_procrustes=not args.no_procrustes,
+        )
+        lines = [
+            f"Representation alignment: {r.model_base} ({r.n_layers_base}L) x {r.model_target} ({r.n_layers_target}L) "
+            f"({r.n_passages} passage(s), {r.n_tokens} tokens, {r.n_perm} perms):"
+        ]
+        for L in range(len(r.diag_debiased_cka)):
+            proc_s = (
+                f"  R_rot={_f(r.diag_procrustes_r_rot[L], '+.3f')}"
+                if r.diag_procrustes_r_rot is not None
+                else ""
+            )
+            lines.append(
+                f"  L{L:<3} CKA_u={_f(r.diag_debiased_cka[L], '+.4f')}  CKA_b={_f(r.diag_biased_cka[L], '+.4f')}  "
+                f"peak=L{r.peak_target_layer[L]} (shift={r.depth_shifts[L]})  "
+                f"p={_f(r.p_diag_cka[L], '.3g')}  holm={_f(r.p_diag_cka_holm[L], '.3g')}{proc_s}"
+            )
+        lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+        _emit(args, r, "\n".join(lines))
+        return 0
+
+    # tuned-lens
+    if args.target:
+        raise CLIError("--target is only valid with --mode align")
+    h = _load(args)
+    r = GE.evaluate_tuned_lens(
+        h,
+        eval_texts=texts,
+        ridge_alpha=args.ridge_alpha,
+        n_perm=args.n_perm,
+        seed=args.seed,
+        skip_bos=not args.include_bos,
+        chunk_rows=args.chunk_rows,
+    )
+    lines = [
+        f"Closed-form Tuned Lens on {_model_label(args, h)} (alpha={r.ridge_alpha:g}, "
+        f"train {r.n_train_tokens} tok / eval {r.n_eval_tokens} tok, mean KL red={r.mean_kl_reduction:+.4g}):"
+    ]
+    for ls in r.layers:
+        lines.append(
+            f"  L{ls.layer:<3} raw_KL={ls.raw_kl_to_final:.4g}  tuned_KL={ls.tuned_kl_to_final:.4g}  "
+            f"red={ls.kl_reduction:+.4g}  top1 {ls.raw_top1_agree:.1%}->{ls.tuned_top1_agree:.1%}  "
+            f"p={_f(ls.p_kl_reduction, '.3g')}  holm={_f(ls.p_kl_reduction_holm, '.3g')}"
+        )
+    lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+    _emit(args, r, "\n".join(lines))
     return 0
 
 
@@ -1776,7 +2079,7 @@ def _cmd_prereg(args: argparse.Namespace) -> int:
             norm_verb = _normalize_verb(args.verb)
         except ValueError as e:
             raise CLIError(str(e)) from None
-        default_zero_verbs = DETERMINISTIC_VERBS | {"scan", "patch"}
+        default_zero_verbs = DETERMINISTIC_VERBS | {"scan", "patch", "geometry"}
         n_controls = (0 if norm_verb in default_zero_verbs else 19) if args.n_controls is None else args.n_controls
         try:
             spec = PreregSpec(
@@ -2161,11 +2464,18 @@ def build_parser() -> argparse.ArgumentParser:
     model_flags(er)
     er.set_defaults(func=_cmd_erase)
 
-    tr = sub.add_parser("trajectory", help="chunked layerwise logit-lens trajectory (clean, steered, or token grid)")
+    tr = sub.add_parser("trajectory", help="chunked layerwise logit-lens trajectory (clean, steered, token grid, or tuned lens)")
     tr.add_argument("--recipe", default=None, help='optional steering recipe to compare, e.g. "L2 N5 +1.0"')
     tr.add_argument("--text", action="append", help="passage (repeatable; default: 6 built-in held-out passages)")
     tr.add_argument("--token-grid", action="store_true",
                     help="emit per-token layerwise top-1 probability grid for one prompt")
+    tr.add_argument("--tuned-lens", action="store_true",
+                    help="fit closed-form ridge Tuned Lens on TRAIN and evaluate KL reduction vs raw logit lens on EVAL")
+    tr.add_argument("--ridge-alpha", type=_positive_float, default=1.0,
+                    help="ridge regularization strength for --tuned-lens (default 1.0)")
+    tr.add_argument("--n-perm", type=_int_in(0, 10_000), default=19,
+                    help="row-shuffled target permutations for --tuned-lens (default 19)")
+    tr.add_argument("--seed", type=int, default=0)
     tr.add_argument("--max-tokens", type=_int_in(1, 256), default=32, help="token cap for --token-grid (default 32)")
     tr.add_argument("--chunk-rows", type=_int_in(1, 1_000_000), default=64, help=chunk_help)
     model_flags(tr)
@@ -2173,14 +2483,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     pt = sub.add_parser(
         "patch",
-        help="DLA, null-calibrated activation patching, Attribution Patching (AtP), and split circuit discovery",
+        help="DLA, null-calibrated activation patching, Attribution Patching (AtP), split circuit discovery, and mediator audit",
     )
     pt.add_argument("--preset", choices=["ioi", "factual", "arithmetic", "syntax"], default=None,
                     help="built-in counterfactual prompt suite (default: ioi when --prompts-json is omitted)")
     pt.add_argument("--prompts-json", metavar="PATH", default=None,
                     help="local JSON file with clean_prompts, corrupt_prompts, targets, foils (2 MiB cap)")
-    pt.add_argument("--mode", choices=["denoise", "noise", "atp", "circuit", "dla"], default="circuit",
-                    help="circuit (default), denoise, noise, atp, or dla")
+    pt.add_argument("--mode", choices=["denoise", "noise", "atp", "circuit", "dla", "mediators"], default="circuit",
+                    help="circuit (default), denoise, noise, atp, dla, or mediators")
+    pt.add_argument("--direction", choices=["denoise", "noise"], default="denoise",
+                    help="patching direction for --mode mediators (default: denoise)")
+    pt.add_argument("--heads", action="append", default=None,
+                    help='explicit head ref(s) for --mode mediators, e.g. "L0 H0,L0 H1" (repeatable)')
     pt.add_argument("--granularity", choices=["head", "mlp", "resid"], default="head",
                     help="patching unit for denoise/noise mode (default: head)")
     pt.add_argument("--layer", type=_int_in(0, 100_000), action="append",
@@ -2188,7 +2502,7 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--positions", choices=["auto", "all", "last"], default="auto",
                     help="token alignment mode for patching (default: auto)")
     pt.add_argument("--discovery", choices=["atp", "exact"], default="atp",
-                    help="TRAIN discovery method for circuit mode (default: atp)")
+                    help="TRAIN discovery method for circuit/mediators mode (default: atp)")
     pt.add_argument("--k-heads", type=_int_in(1, 10_000), default=4,
                     help="circuit size / top-k heads to report (default: 4)")
     pt.add_argument("--verify-top-k", type=_int_in(1, 10_000), default=6,
@@ -2196,12 +2510,63 @@ def build_parser() -> argparse.ArgumentParser:
     pt.add_argument("--n-controls", type=_int_in(0, 10_000), default=19,
                     help="matched random controls / random circuits (default: 19)")
     pt.add_argument("--train-frac", type=_finite_float, default=0.5,
-                    help="TRAIN split fraction for circuit mode (default: 0.5)")
+                    help="TRAIN split fraction for circuit/mediators mode (default: 0.5)")
     pt.add_argument("--compile-check", action="store_true",
                     help="verify zeroing discovered circuit heads via hooks matches compiled o_proj weights")
     pt.add_argument("--seed", type=int, default=0)
     model_flags(pt)
     pt.set_defaults(func=_cmd_patch)
+
+    ft = sub.add_parser(
+        "features",
+        help="4-axis LRH decomposition, 5-axis SAE falsification audit, and 4-way concept-basis showdown (Probe/MLP/ICA/SAE)",
+    )
+    ft.add_argument("--mode", choices=["lrh", "sae", "compare"], default="lrh",
+                    help="lrh (default), sae, or compare")
+    ft.add_argument("--layer", type=_int_in(0, 100_000), default=None,
+                    help="target decoder layer (default: inferred from SAE cfg.json in sae mode, else 1)")
+    ft.add_argument("--sae", metavar="PATH_OR_TINY", default=None,
+                    help="pure-safetensors SAE path/HF repo id, or 'tiny' for an offline synthetic SAE")
+    ft.add_argument("--feature-idx", type=_int_in(0, 10_000_000), default=0,
+                    help="SAE feature index to audit (--mode sae, default: 0)")
+    ft.add_argument("--preset", choices=["factual_vs_math", "formal_vs_casual", "sentiment", "injection"], default=None,
+                    help="built-in contrastive preset (default: factual_vs_math)")
+    ft.add_argument("--pos-file", metavar="PATH", default=None, help="positive prompts file, one per non-empty line")
+    ft.add_argument("--neg-file", metavar="PATH", default=None, help="negative prompts file, one per non-empty line")
+    ft.add_argument("--text", action="append", help="target passage for --mode sae (repeatable)")
+    ft.add_argument("--position", choices=["last", "mean", "all"], default="last")
+    ft.add_argument("--dose", type=_positive_float, default=1.0, help="steering dose in residual-norm units (default 1.0)")
+    ft.add_argument("--n-controls", type=_int_in(1, 10_000), default=19, help="matched random/Haar controls (default 19)")
+    ft.add_argument("--n-mixtures", type=_int_in(1, 10_000), default=19, help="Haar-rotated steering nulls for --mode sae")
+    ft.add_argument("--n-perm", type=_int_in(1, 10_000), default=49, help="label permutations for --mode lrh (default 49)")
+    ft.add_argument("--n-ica", type=_int_in(1, 1024), default=8, help="FastICA components for --mode compare (default 8)")
+    ft.add_argument("--train-frac", type=_finite_float, default=0.5, help="TRAIN split fraction (default 0.5)")
+    ft.add_argument("--seed", type=int, default=0)
+    model_flags(ft)
+    ft.set_defaults(func=_cmd_features)
+
+    gm = sub.add_parser(
+        "geometry",
+        help="layerwise spectral anisotropy, debiased linear CKA Base x Target alignment, and closed-form Tuned Lens",
+    )
+    gm.add_argument("--mode", choices=["spectrum", "align", "tuned-lens"], default="spectrum",
+                    help="spectrum (default), align, or tuned-lens")
+    gm.add_argument("--target", metavar="HF_ID_URL_OR_PATH", default=None,
+                    help="target checkpoint for --mode align (omitted with --tiny to build a synthetic pair)")
+    gm.add_argument("--target-revision", metavar="REV", default=None, help="revision of --target")
+    gm.add_argument("--target-tokenizer", metavar="HF_ID_URL_OR_PATH", default=None,
+                    help="tokenizer for --target in --mode align")
+    gm.add_argument("--text", action="append", help="passage (repeatable; default: built-in held-out passages)")
+    gm.add_argument("--ridge-alpha", type=_positive_float, default=1.0,
+                    help="ridge regularization for --mode tuned-lens (default 1.0)")
+    gm.add_argument("--n-perm", type=_int_in(0, 10_000), default=19,
+                    help="row permutations for align / tuned-lens nulls (default 19)")
+    gm.add_argument("--no-procrustes", action="store_true", help="skip diagonal Procrustes in --mode align")
+    gm.add_argument("--include-bos", action="store_true", help="include position-0 BOS tokens (default: skipped)")
+    gm.add_argument("--chunk-rows", type=_int_in(1, 1_000_000), default=64, help=chunk_help)
+    gm.add_argument("--seed", type=int, default=0)
+    model_flags(gm)
+    gm.set_defaults(func=_cmd_geometry)
 
     rp = sub.add_parser("report", help="render any saved `assay --json` output as Markdown or standalone HTML")
     rp.add_argument("input", metavar="INPUT.json", help="path to a saved `assay --json` output file")
@@ -2246,7 +2611,7 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
-_NUMERIC_FLAGS = ("--scales", "--doses-a", "--doses-b", "--value", "--scale", "--dose", "--recipe-dose", "--strength")
+_NUMERIC_FLAGS = ("--scales", "--doses-a", "--doses-b", "--value", "--scale", "--dose", "--recipe-dose", "--strength", "--ridge-alpha")
 _NEGATIVE_VALUE = re.compile(r"^-(?:[0-9.]|inf|nan)", re.IGNORECASE)
 
 
