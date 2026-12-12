@@ -8,10 +8,12 @@ import pytest
 
 from assay.analysis.patching import (
     PATCHING_PRESETS,
+    AtPResult,
     DLAResult,
     HeadEqualityResult,
     PatchingResult,
     activation_patching,
+    attribution_patching,
     compile_head_edit,
     direct_logit_attribution,
     get_patching_preset,
@@ -232,5 +234,70 @@ def test_activation_patching_near_zero_gap_and_unequal_length_prompts():
     assert r_fac.effective_positions == "last"
     assert any("unequal token lengths" in w for w in r_fac.warnings)
     json.dumps(r_fac.to_dict(), allow_nan=False)
+
+
+@pytest.mark.parametrize("mode", ("denoise", "noise"))
+def test_attribution_patching_faithfulness_and_zero_param_grads(mode: str):
+    # Smooth moderate init keeps first-order AtP strongly correlated with exact causal patching
+    h = tiny_model("gpt2", n_layers=3, d_model=48, d_mlp=96, dtype="float64", init_std=0.08)
+    preset = get_patching_preset("arithmetic")
+    hooks_before = count_hooks(h)
+    rg_before = [p.requires_grad for p in h.model.parameters()]
+
+    res = attribution_patching(
+        h,
+        preset["clean_prompts"][:4],
+        preset["corrupt_prompts"][:4],
+        preset["targets"][:4],
+        preset["foils"][:4],
+        mode=mode,
+        verify_top_k=4,
+        n_controls=6,
+        seed=0,
+        preset="arithmetic",
+    )
+    assert isinstance(res, AtPResult)
+    assert count_hooks(h) == hooks_before
+    # Zero parameter gradients allocated and requires_grad flags untouched
+    assert all(p.grad is None for p in h.model.parameters())
+    assert [p.requires_grad for p in h.model.parameters()] == rg_before
+
+    assert res.patch_mode == "atp" and res.direction == mode
+    assert len(res.top_heads) == 4 and len(res.control_heads) == 6
+    assert res.faithfulness_spearman_rho is not None and res.faithfulness_spearman_rho >= 0.8
+    assert res.faithfulness_pearson_r is not None and res.faithfulness_pearson_r >= 0.8
+    assert res.faithfulness_passed is True
+    assert not any("Low AtP causal faithfulness" in w for w in res.warnings)
+    d = res.to_dict()
+    assert d["kind"] == "patch"
+    json.dumps(d, allow_nan=False)
+
+
+def test_attribution_patching_exact_final_layer_and_low_faithfulness_warning():
+    # On unequal-length prompts (factual) and qwen3, AtP matches causal patching with zero param grad allocation
+    h = tiny_model("qwen3", n_layers=2, d_model=48, d_mlp=96, dtype="float64", init_std=0.08)
+    fac = get_patching_preset("factual")
+    res = attribution_patching(
+        h,
+        fac["clean_prompts"][:4],
+        fac["corrupt_prompts"][:4],
+        fac["targets"][:4],
+        fac["foils"][:4],
+        mode="denoise",
+        verify_top_k=3,
+        n_controls=4,
+        seed=1,
+    )
+    assert res.effective_positions == "last"
+    assert all(p.grad is None for p in h.model.parameters())
+    assert res.faithfulness_spearman_rho is not None and res.faithfulness_spearman_rho >= 0.7
+
+    # Degenerate clean == corrupt produces constant 0 deltas -> faithfulness_spearman_rho is None -> warning emitted!
+    p = ["2 + 2 =", "3 + 4 ="]
+    res_deg = attribution_patching(h, p, p, [" 4", " 7"], [" 5", " 8"], verify_top_k=2, n_controls=2, seed=0)
+    assert res_deg.faithfulness_passed is False
+    assert any("Low AtP causal faithfulness" in w for w in res_deg.warnings)
+    json.dumps(res_deg.to_dict(), allow_nan=False)
+
 
 
