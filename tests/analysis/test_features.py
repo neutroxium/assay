@@ -282,39 +282,46 @@ def test_audit_sae_feature_full_axes_planted_alignment_and_sibling_warning(layer
 
 
 def _make_planted_lrh_model(*, causal_readout: bool = True):
-    """Build a tiny qwen3 model where 'P'/'N' separate linearly along e_0 across templates.
+    """Build a tiny qwen3 model where positive tokens ('A'..'N') and negative tokens ('a'..'n') separate linearly
+    along e_0 with distinct per-token orthogonal backgrounds on coordinates 1..d-1.
 
-    When ``causal_readout=True``, ``lm_head`` strongly reads ``e_0`` (all 4 LRH axes respond); when
-    ``causal_readout=False``, ``e_0`` sits in the unembedding nullspace (Read + Cross-Template pass while
-    Erase + Steer fail -> ``lrh_dissociation=True``).
+    When ``causal_readout=True``, ``lm_head`` strongly reads ``e_0`` (all 4 LRH axes pass at default alpha=0.05);
+    when ``causal_readout=False``, ``e_0`` sits in the unembedding nullspace (Read + Cross-Template pass while
+    Erase + Steer fail -> ``lrh_dissociation=True`` when sufficiently powered).
     """
     h = tiny_model("qwen3", seed=21, n_layers=2, d_model=24, d_mlp=48, dtype="float64")
-    p_id = h.tokenizer.encode("P", add_special_tokens=False)[0]
-    n_id = h.tokenizer.encode("N", add_special_tokens=False)[0]
+    pos_chars = "ABCDEFGHIJKLMN"
+    neg_chars = "OPQRSTUVWXYZ!?"
+    pos_ids = [h.tokenizer.encode(ch, add_special_tokens=False)[0] for ch in pos_chars]
+    neg_ids = [h.tokenizer.encode(ch, add_special_tokens=False)[0] for ch in neg_chars]
 
     with torch.no_grad():
         for p in h.model.parameters():
             p.zero_()
         emb = h.adapter.embed().weight
-        # Non-trivial orthogonal background on coordinates 1..d-1 so e_0 stays in RMSNorm's tangent (unsaturated) regime
+        # Constant anchor on last coord keeps final RMSNorm unsaturated; distinct small variation on 1..d-2
+        # ensures TRAIN label-permutation directions span orthogonal coordinates rather than collapsing onto e_0.
         g = torch.Generator().manual_seed(22)
-        emb[:, 1:] = torch.randn(emb.shape[0], emb.shape[1] - 1, generator=g, dtype=torch.float64) * 1.2
-        # Clean linear concept along e_0: 'P' and 'N' share orthogonal background and differ purely along e_0
-        emb[n_id, 1:] = emb[p_id, 1:]
-        emb[p_id, 0] = 2.0
-        emb[n_id, 0] = -2.0
+        emb[:, 1:-1] = torch.randn(emb.shape[0], emb.shape[1] - 2, generator=g, dtype=torch.float64) * 0.25
+        emb[:, -1] = 5.0
+        for pid in pos_ids:
+            emb[pid, 0] = 0.8
+        for nid in neg_ids:
+            emb[nid, 0] = -0.8
 
         h.adapter.final_norm().weight.fill_(1.0)
         lm = h.adapter.lm_head()
         if lm.weight.data_ptr() == emb.data_ptr():
             lm.weight = torch.nn.Parameter(lm.weight.detach().clone())
         lm.weight.zero_()
-        # Moderate random readout on orthogonal coordinates
-        lm.weight[:, 1:] = torch.randn(lm.weight.shape[0], lm.weight.shape[1] - 1, generator=g, dtype=torch.float64) * 0.2
+        # Moderate random readout on orthogonal coordinates 1..d-2
+        lm.weight[:, 1:-1] = (
+            torch.randn(lm.weight.shape[0], lm.weight.shape[1] - 2, generator=g, dtype=torch.float64) * 0.1
+        )
         if causal_readout:
-            # Strong causal readout on e_0 so erasing/steering e_0 dominates orthogonal controls
-            lm.weight[:10, 0] = 6.0
-            lm.weight[10:20, 0] = -6.0
+            # Unsaturated causal readout on e_0 so both erasing and +-steering e_0 dominate label-perm controls
+            lm.weight[:10, 0] = 2.0
+            lm.weight[10:20, 0] = -2.0
     return h
 
 
@@ -350,14 +357,23 @@ def test_lrh_presets_and_audit_end_to_end():
 
 
 def test_audit_linear_representation_planted_all_axes_and_dissociation_and_zero_leakage():
-    # Template A and Template B end on 'P' vs 'N' with completely distinct lexical prefixes
-    pos_a = [f"alpha prefix {i} P" for i in range(10)]
-    neg_a = [f"alpha prefix {i} N" for i in range(10)]
-    pos_b = [f"omega context {i} P" for i in range(10)]
-    neg_b = [f"omega context {i} N" for i in range(10)]
-    collateral = [f"unrelated text {i} Q" for i in range(6)]
+    # Template A and Template B end on distinct pos ('A'..'N') vs neg ('O'..'Z','!','?') cue tokens with disjoint prefixes
+    pos_chars = "ABCDEFGHIJKLMN"
+    neg_chars = "OPQRSTUVWXYZ!?"
+    pos_a = [f"alpha prefix {i} {pos_chars[i]}" for i in range(14)]
+    neg_a = [f"alpha prefix {i} {neg_chars[i]}" for i in range(14)]
+    pos_b = [f"omega context {i} {pos_chars[i]}" for i in range(14)]
+    neg_b = [f"omega context {i} {neg_chars[i]}" for i in range(14)]
+    collateral = [
+        "unrelated lower passage one",
+        "unrelated lower passage two",
+        "unrelated lower passage three",
+        "unrelated lower passage four",
+        "unrelated lower passage five",
+        "unrelated lower passage six",
+    ]
 
-    # Case 1: Causal linear representation -> all 4 axes strongly respond!
+    # Case 1: Causal linear representation -> all 4 axes PASS at DEFAULT alpha=0.05 (no alpha=0.35 workaround!)
     h_causal = _make_planted_lrh_model(causal_readout=True)
     hooks_before = count_hooks(h_causal)
     r_all = audit_linear_representation(
@@ -369,26 +385,29 @@ def test_audit_linear_representation_planted_all_axes_and_dissociation_and_zero_
         neg_template_b=neg_b,
         collateral_texts=collateral,
         dose=0.5,
-        n_controls=19,
-        n_perm=49,
-        alpha=0.35,  # Holm over 7 tests with 19 controls has min p_holm = 7/20 = 0.35
         seed=0,
+        include_orthogonal_diagnostic=True,
     )
     assert count_hooks(h_causal) == hooks_before
-    assert r_all.read_auroc == 1.0 and r_all.p_read == pytest.approx(1.0 / 50.0, abs=1e-12)
-    assert r_all.erase_proj_drop > 0.99 and r_all.p_erase_target == pytest.approx(1.0 / 20.0, abs=1e-12)
-    assert r_all.p_erase_selectivity == pytest.approx(1.0 / 20.0, abs=1e-12)
+    assert r_all.alpha == 0.05 and r_all.n_controls == 79 and r_all.n_perm == 99
+    assert r_all.power_sufficient is True
+    assert not any("UNDERPOWERED" in w for w in r_all.warnings)
+    assert r_all.calibration_null == "exchangeable_label_permutation"
+    assert r_all.read_auroc == 1.0 and r_all.p_read == pytest.approx(1.0 / 100.0, abs=1e-12)
+    assert r_all.erase_proj_drop > 0.90
+    assert r_all.p_erase_holm <= 0.05 + 1e-12
     assert r_all.steer_monotonic is True
     assert r_all.steer_proj_shift_pos > 0.0 and r_all.steer_proj_shift_neg < 0.0
-    assert r_all.p_steer_kl == pytest.approx(1.0 / 20.0, abs=1e-12)
-    assert r_all.p_steer_shift == pytest.approx(1.0 / 20.0, abs=1e-12)
-    assert r_all.cross_template_cosine is not None and r_all.cross_template_cosine > 0.99
+    assert r_all.p_steer_holm <= 0.05 + 1e-12
+    assert r_all.cross_template_cosine is not None and r_all.cross_template_cosine > 0.85
     assert r_all.transfer_auroc_a_to_b == 1.0 and r_all.transfer_auroc_b_to_a == 1.0
+    assert r_all.p_cross_template == pytest.approx(1.0 / 100.0, abs=1e-12)
     assert all(v is True for v in r_all.verdict_matrix.values())
     assert r_all.lrh_dissociation is False
+    assert r_all.orthogonal_diagnostic is not None and r_all.p_erase_vs_orthogonal is not None
     json.dumps(r_all.to_dict(), allow_nan=False)
 
-    # Case 2: Nullspace linear direction -> Read & Cross-Template PASS, Erase & Steer FAIL -> lrh_dissociation=True!
+    # Case 2: Nullspace linear direction at DEFAULT alpha=0.05 -> Read & Cross-Template PASS, Erase & Steer FAIL -> dissociation=True
     h_null = _make_planted_lrh_model(causal_readout=False)
     r_dis = audit_linear_representation(
         h_null,
@@ -399,26 +418,48 @@ def test_audit_linear_representation_planted_all_axes_and_dissociation_and_zero_
         neg_template_b=neg_b,
         collateral_texts=collateral,
         dose=0.5,
-        n_controls=9,
-        n_perm=49,
-        alpha=0.2,
         seed=0,
     )
+    assert r_dis.power_sufficient is True
     assert r_dis.read_auroc == 1.0 and r_dis.verdict_matrix["read_passes"] is True
     assert r_dis.verdict_matrix["cross_template_passes"] is True
     assert r_dis.verdict_matrix["erase_passes"] is False
     assert r_dis.verdict_matrix["steer_passes"] is False
     assert r_dis.lrh_dissociation is True
 
-    # Case 3: Zero eval leakage: mutating ONLY eval split leaves train_split_sha256, direction_norm, train_auroc identical
+    # Case 3: Underpowered causal axes -> emits UNDERPOWERED warning and forces lrh_dissociation=False!
+    r_under = audit_linear_representation(
+        h_null,
+        layer=0,
+        pos_texts=pos_a,
+        neg_texts=neg_a,
+        pos_template_b=pos_b,
+        neg_template_b=neg_b,
+        collateral_texts=collateral,
+        dose=0.5,
+        n_controls=9,
+        n_perm=99,
+        alpha=0.05,
+        seed=0,
+    )
+    assert r_under.power_sufficient is False
+    assert r_under.axis_power["erase"]["underpowered"] is True
+    assert r_under.axis_power["steer"]["underpowered"] is True
+    assert r_under.axis_power["erase"]["min_attainable_p_holm"] == pytest.approx(0.4, abs=1e-12)
+    assert r_under.verdict_matrix["read_passes"] is True
+    assert r_under.verdict_matrix["erase_passes"] is False
+    assert r_under.lrh_dissociation is False
+    assert any("UNDERPOWERED:" in w for w in r_under.warnings)
+
+    # Case 4: Zero eval leakage: mutating ONLY eval split leaves train_split_sha256, direction_norm, train_auroc identical
     s_split_a = np.random.SeedSequence(0).spawn(7)[0]
     rng = np.random.default_rng(s_split_a)
     pos_ord = rng.permutation(len(pos_a)).tolist()
     neg_ord = rng.permutation(len(neg_a)).tolist()
-    pos_eval_idx = set(pos_ord[5:])
-    neg_eval_idx = set(neg_ord[5:])
-    pos_a_mut = [f"mutated eval pos {i} Q" if i in pos_eval_idx else pos_a[i] for i in range(10)]
-    neg_a_mut = [f"mutated eval neg {i} Z" if i in neg_eval_idx else neg_a[i] for i in range(10)]
+    pos_eval_idx = set(pos_ord[7:])
+    neg_eval_idx = set(neg_ord[7:])
+    pos_a_mut = [f"mutated eval pos {i} Q" if i in pos_eval_idx else pos_a[i] for i in range(14)]
+    neg_a_mut = [f"mutated eval neg {i} Z" if i in neg_eval_idx else neg_a[i] for i in range(14)]
 
     r_mut = audit_linear_representation(
         h_causal,
@@ -436,6 +477,121 @@ def test_audit_linear_representation_planted_all_axes_and_dissociation_and_zero_
     assert r_mut.direction_norm == r_all.direction_norm
     assert r_mut.train_auroc == r_all.train_auroc
     assert r_mut.has_template_b is False and r_mut.verdict_matrix["cross_template_passes"] is None
+
+
+def test_lrh_60trial_random_label_calibration_tiny_qwen3():
+    """Exchangeable TRAIN label-permutation calibration keeps random-label p_erase <= 0.05 rate <= 0.15 (not 34-55%)."""
+    h = tiny_model("qwen3", seed=3, n_layers=2, d_model=32, d_mlp=64, dtype="float32")
+    pool = [
+        "The river rose quietly above the stone bridge at dawn.",
+        "Three copper coins rested inside the dusty drawer.",
+        "A pale cloud drifted over the northern pine ridge.",
+        "She measured the wooden shelf before cutting the board.",
+        "Bright lanterns swayed along the narrow harbor walk.",
+        "Old maps showed two creeks meeting near the mill.",
+        "He folded the letter twice and sealed the envelope.",
+        "Fresh snow covered the roof tiles before sunrise.",
+        "A small sparrow perched on the iron garden fence.",
+        "They carried heavy baskets down the gravel road.",
+        "Warm steam rose from the kettle on the iron stove.",
+        "Four tall windows faced the quiet stone courtyard.",
+        "The baker dusted flour across the long maple table.",
+        "A silver compass pointed steadily toward the peak.",
+        "Dry leaves gathered beside the weathered oak gate.",
+        "Two cyclists paused at the bend above the valley.",
+    ]
+    collateral = [
+        "Evening shadows stretched across the quiet square.",
+        "Glass jars lined the upper cupboard in neat rows.",
+    ]
+
+    rng = np.random.default_rng(12345)
+    p_erases: list[float] = []
+    p_er_targets: list[float] = []
+    p_er_sels: list[float] = []
+    p_steers: list[float] = []
+    for trial in range(60):
+        perm = rng.permutation(len(pool)).tolist()
+        pos_t = [pool[i] for i in perm[:8]]
+        neg_t = [pool[i] for i in perm[8:]]
+        res = audit_linear_representation(
+            h,
+            layer=1,
+            pos_texts=pos_t,
+            neg_texts=neg_t,
+            collateral_texts=collateral,
+            dose=0.5,
+            n_controls=19,
+            n_perm=19,
+            seed=trial,
+        )
+        p_erases.append(res.p_erase)
+        p_er_targets.append(res.p_erase_target)
+        p_er_sels.append(res.p_erase_selectivity)
+        p_steers.append(res.p_steer)
+
+    fpr_erase = sum(1 for p in p_erases if p <= 0.05 + 1e-12) / 60.0
+    fpr_target = sum(1 for p in p_er_targets if p <= 0.05 + 1e-12) / 60.0
+    fpr_sel = sum(1 for p in p_er_sels if p <= 0.05 + 1e-12) / 60.0
+    fpr_steer = sum(1 for p in p_steers if p <= 0.05 + 1e-12) / 60.0
+    assert fpr_erase <= 0.15, f"p_erase FPR={fpr_erase:.3f} > 0.15"
+    assert fpr_target <= 0.15, f"p_erase_target FPR={fpr_target:.3f} > 0.15"
+    assert fpr_sel <= 0.15, f"p_erase_selectivity FPR={fpr_sel:.3f} > 0.15"
+    assert fpr_steer <= 0.15, f"p_steer FPR={fpr_steer:.3f} > 0.15"
+
+
+def test_lrh_and_compare_strict_unique_prompt_disjointness_and_overlap():
+    h = tiny_model("qwen3", seed=0, n_layers=2, d_model=32, d_mlp=64, dtype="float32")
+    good_pos = [f"positive unique sentence {i}" for i in range(6)]
+    good_neg = [f"negative unique sentence {i}" for i in range(6)]
+
+    # 1. Bare str/bytes rejected with TypeError
+    with pytest.raises(TypeError, match="not a bare str"):
+        audit_linear_representation(h, 0, pos_texts="not a list", neg_texts=good_neg, n_controls=2, n_perm=2)
+    with pytest.raises(TypeError, match="not a bare bytes"):
+        compare_concept_bases(h, 0, pos_texts=b"bytes", neg_texts=good_neg, n_controls=2)  # type: ignore[arg-type]
+
+    # 2. Repeated prompt ["apple"] * 12 collapses to 1 unique prompt -> ValueError
+    with pytest.raises(ValueError, match="at least 4 unique"):
+        audit_linear_representation(h, 0, pos_texts=["apple"] * 12, neg_texts=good_neg, n_controls=2, n_perm=2)
+    with pytest.raises(ValueError, match="at least 4 unique"):
+        compare_concept_bases(h, 0, pos_texts=["apple"] * 12, neg_texts=good_neg, n_controls=2)
+
+    # 3. Class overlap between pos and neg rejected
+    with pytest.raises(ValueError, match="identical prompt"):
+        audit_linear_representation(
+            h, 0, pos_texts=good_pos, neg_texts=[good_pos[0], *good_neg[:5]], n_controls=2, n_perm=2
+        )
+
+    # 4. Template A / Template B overlap rejected unless allow_overlap=True (which forces exploratory & blocks passes)
+    tpl_b_pos_overlap = [good_pos[0], *[f"tpl b pos {i}" for i in range(5)]]
+    tpl_b_neg = [f"tpl b neg {i}" for i in range(6)]
+    with pytest.raises(ValueError, match="Template A and Template B share"):
+        audit_linear_representation(
+            h,
+            0,
+            pos_texts=good_pos,
+            neg_texts=good_neg,
+            pos_template_b=tpl_b_pos_overlap,
+            neg_template_b=tpl_b_neg,
+            n_controls=2,
+            n_perm=2,
+        )
+    r_ov = audit_linear_representation(
+        h,
+        0,
+        pos_texts=good_pos,
+        neg_texts=good_neg,
+        pos_template_b=tpl_b_pos_overlap,
+        neg_template_b=tpl_b_neg,
+        n_controls=2,
+        n_perm=2,
+        allow_overlap=True,
+    )
+    assert r_ov.exploratory is True
+    assert all(v is False for v in r_ov.verdict_matrix.values())
+    assert r_ov.lrh_dissociation is False
+    assert any("EXPLORATORY:" in w for w in r_ov.warnings)
 
 
 @pytest.mark.parametrize("mixing_kind", ("orthogonal", "invertible"))
@@ -665,7 +821,3 @@ def test_features_cli_all_modes_prereg_report_compare_and_exports(capsys, tmp_pa
         rc = cli.main(bad_argv)
         err = capsys.readouterr().err
         assert rc == 2 and "Traceback" not in err, (bad_argv, rc, err)
-
-
-
-

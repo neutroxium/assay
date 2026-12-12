@@ -436,15 +436,27 @@ rotation from genuine late computation.
 ## 14. Features: 4-axis LRH, 5-axis SAE audit & 4-way basis showdown (`assay features`; `assay.analysis.features`)
 
 - **4-Axis LRH decomposition (`audit_linear_representation`, `--mode lrh`):** tests four operational axes of a
-  train-fit linear concept direction at layer `L` with disjoint TRAIN/EVAL splits and Holm-adjusted p-values across
-  axes:
+  train-fit linear concept direction at layer `L` with strictly deduplicated, unique-prompt disjoint TRAIN/EVAL splits
+  (`>= 4` unique prompts per class, `>= 2` per split; Template A/B overlap rejected unless `allow_overlap=True`, which
+  marks `exploratory=True` and blocks passing verdicts) and Holm-Bonferroni FWER control across the **4 primary axis
+  p-values** (`read`, `erase`, `steer`, `cross_template` — 3 axes if Template B is absent; defaults `n_perm=99`,
+  `n_controls=79` so `4/80 = 0.05 <= alpha` is genuinely reachable):
   1. **READ:** held-out linear AUROC and Cohen's d vs. label-permutation null (`n_perm`).
-  2. **ERASE:** residual projection RMS drop, target KL, and selectivity ratio vs. `n_controls` Haar-orthogonal nulls.
-  3. **STEER:** bidirectional `±dose` steering KL, Jensen-Shannon divergence, and monotonic projection shift vs.
-     norm-matched Haar directions.
-  4. **CROSS-TEMPLATE:** cosine similarity and cross-template transfer AUROC (`A -> B` and `B -> A`) on paired template
-     suites (`factual_vs_math`, `formal_vs_casual`, `sentiment`).
-  Flags `lrh_dissociation = True` whenever linear readability passes without matching causal erasure or steering.
+  2. **ERASE:** residual projection RMS drop, target KL, and selectivity ratio calibrated against `n_controls`
+     **exchangeable TRAIN label-permutation directions** `u_perm^{(j)}` (fitted on the exact same training activations
+     under permuted labels and evaluated with the identical `ResidProjectOut` intervention on EVAL; geometric
+     Haar-orthogonal p-values are available strictly as optional secondary metadata via
+     `include_orthogonal_diagnostic=True`).
+  3. **STEER:** bidirectional `±dose` steering KL, Jensen-Shannon divergence, and monotonic projection shift calibrated
+     against the same `n_controls` exchangeable TRAIN label-permutation directions under identical `ResidAdd`
+     interventions on EVAL.
+  4. **CROSS-TEMPLATE:** cosine similarity and cross-template transfer AUROC (`A -> B` and `B -> A`, combined via
+     intersection-union `max(p_a_to_b, p_b_to_a)`) on paired disjoint template suites (`factual_vs_math`,
+     `formal_vs_casual`, `sentiment`).
+  Computes per-axis `min_attainable_p_holm` and `power_sufficient`, emitting an `UNDERPOWERED:` warning whenever any
+  axis cannot reach `alpha`. Flags `lrh_dissociation = True` strictly as `read_passes and not (erase_passes and steer_passes)`
+  only when causal axes (`erase`, `steer`) are sufficiently powered (forcing `lrh_dissociation = False` with a warning
+  otherwise).
 - **5-Axis SAE feature falsification (`audit_sae_feature`, `--mode sae`):** loads pure-safetensors `SAEWeights`
   (`relu`, `topk`, `jumprelu`) and audits feature `j` across five axes: (1) reconstruction L0, explained variance `R^2`,
   and reconstruction KL; (2) decoder sibling cosine absorption warning (`max_sibling_cosine`); (3) **error-term-preserving

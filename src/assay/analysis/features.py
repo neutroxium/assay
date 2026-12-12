@@ -13,7 +13,7 @@ import math
 import os
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +28,7 @@ from assay.core.engine import (
     next_token_sel,
     unembed_rows,
 )
-from assay.core.hooks import ResidAdd, intervene, suspended
+from assay.core.hooks import ResidAdd, ResidProjectOut, intervene, suspended
 from assay.core.model import (
     ModelHandle,
     _check_text,
@@ -1492,14 +1492,60 @@ def _label_perm_p(
     return empirical_p_upper(obs, nulls)
 
 
+def _clean_unique_prompt_seq(
+    seq: Sequence[str],
+    name: str,
+    *,
+    warnings: list[str],
+    require_min_unique: int = 1,
+) -> list[str]:
+    """Validate a prompt sequence: reject bare str/bytes, deduplicate strings, and enforce minimum unique count."""
+    if isinstance(seq, (str, bytes)):
+        raise TypeError(f"{name} must be a sequence of strings, not a bare {type(seq).__name__}")
+    if not isinstance(seq, Sequence):
+        raise TypeError(f"{name} must be a sequence of strings, got {type(seq).__name__}")
+    raw = list(seq)
+    cleaned: list[str] = []
+    for idx, item in enumerate(raw):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{name}[{idx}] must be a non-empty string")
+        cleaned.append(item)
+    unique = list(dict.fromkeys(cleaned))
+    if len(unique) < len(cleaned):
+        n_dup = len(cleaned) - len(unique)
+        warnings.append(
+            f"Deduplicated {n_dup} duplicate prompt string(s) in {name} before splitting to prevent TRAIN/EVAL leakage."
+        )
+    if len(unique) < require_min_unique:
+        raise ValueError(
+            f"{name} requires at least {require_min_unique} unique non-empty prompt string(s), got {len(unique)}"
+        )
+    return unique
+
+
 def _split_pos_neg(
     pos: Sequence[str],
     neg: Sequence[str],
     train_frac: float,
     rng: np.random.Generator,
 ) -> tuple[list[str], list[str], list[str], list[str]]:
-    n_pos_tr = max(1, min(len(pos) - 1, int(round(len(pos) * train_frac))))
-    n_neg_tr = max(1, min(len(neg) - 1, int(round(len(neg) * train_frac))))
+    if len(pos) < 4 or len(neg) < 4:
+        raise ValueError(
+            f"need at least 4 unique positive and 4 unique negative prompts for a >=2/split train/eval partition "
+            f"(got {len(pos)} pos, {len(neg)} neg)"
+        )
+    overlap = set(pos) & set(neg)
+    if overlap:
+        raise ValueError(
+            f"pos_texts and neg_texts share {len(overlap)} identical prompt string(s); classes must be strictly disjoint"
+        )
+    n_pos_tr = int(round(len(pos) * train_frac))
+    n_neg_tr = int(round(len(neg) * train_frac))
+    if n_pos_tr < 2 or (len(pos) - n_pos_tr) < 2 or n_neg_tr < 2 or (len(neg) - n_neg_tr) < 2:
+        raise ValueError(
+            f"train_frac={train_frac:g} leaves fewer than 2 unique prompts in TRAIN or EVAL "
+            f"(pos: {n_pos_tr}/{len(pos) - n_pos_tr}, neg: {n_neg_tr}/{len(neg) - n_neg_tr})"
+        )
     pos_ord = rng.permutation(len(pos)).tolist()
     neg_ord = rng.permutation(len(neg)).tolist()
     return (
@@ -1602,6 +1648,19 @@ class LRHAuditResult:
     seed: int
     warnings: list[str]
     caveat: str
+    # Primary 4-axis Holm summary, power metadata, and optional orthogonal diagnostic
+    p_erase: float = 1.0
+    p_erase_holm: float = 1.0
+    p_steer: float = 1.0
+    p_steer_holm: float = 1.0
+    p_cross_template: float | None = None
+    p_cross_template_holm: float | None = None
+    axis_power: dict[str, dict[str, Any]] = field(default_factory=dict)
+    power_sufficient: bool = False
+    exploratory: bool = False
+    calibration_null: str = "exchangeable_label_permutation"
+    p_erase_vs_orthogonal: float | None = None
+    orthogonal_diagnostic: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
@@ -1620,18 +1679,22 @@ def audit_linear_representation(
     neg_template_b: Sequence[str] | None = None,
     collateral_texts: Sequence[str] | None = None,
     dose: float = 1.0,
-    n_controls: int = 19,
-    n_perm: int = 49,
+    n_controls: int = 79,
+    n_perm: int = 99,
     alpha: float = 0.05,
     train_frac: float = 0.5,
     seed: int = 0,
     position: str = "last",
     chunk_rows: int = UNEMBED_ROW_CHUNK,
+    allow_overlap: bool = False,
+    include_orthogonal_diagnostic: bool = False,
 ) -> LRHAuditResult:
     """Decouple Read vs Erase vs Steer vs Cross-Template claims for a linear concept direction at ``layer``.
 
-    Operationalizes the 4-axis LRH falsification protocol with strict TRAIN/EVAL separation (zero eval leakage),
-    matched Haar-rotated/orthogonal nulls, exact label-permutation p-values, and Holm-Bonferroni FWER adjustment.
+    Operationalizes the 4-axis LRH falsification protocol with strict unique-prompt TRAIN/EVAL separation,
+    exchangeable TRAIN label-permutation nulls for ERASE and STEER (preventing Haar-orthogonal false-positive
+    inflation under residual anisotropy), 4-axis Holm-Bonferroni FWER control, explicit statistical power guards
+    (``min_attainable_p_holm <= alpha``), and power-gated ``lrh_dissociation``.
     """
     if isinstance(layer, bool) or not isinstance(layer, (int, np.integer)):
         raise TypeError(f"layer must be an integer, got {type(layer).__name__}")
@@ -1652,50 +1715,72 @@ def audit_linear_representation(
         raise ValueError(f"train_frac must lie strictly in (0, 1), got {train_frac!r}")
     if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
         raise ValueError(f"seed must be an integer, got {seed!r}")
+    if not isinstance(allow_overlap, bool):
+        raise TypeError(f"allow_overlap must be a bool, got {type(allow_overlap).__name__}")
+    if not isinstance(include_orthogonal_diagnostic, bool):
+        raise TypeError(
+            f"include_orthogonal_diagnostic must be a bool, got {type(include_orthogonal_diagnostic).__name__}"
+        )
 
+    warnings: list[str] = []
     if preset is not None:
         if pos_texts is not None or neg_texts is not None:
             raise ValueError("give either preset or pos_texts/neg_texts, not both")
         p_data = get_lrh_preset(preset)
-        pos_a_raw, neg_a_raw = p_data["pos_a"], p_data["neg_a"]
-        pos_b_raw = list(pos_template_b) if pos_template_b is not None else p_data["pos_b"]
-        neg_b_raw = list(neg_template_b) if neg_template_b is not None else p_data["neg_b"]
+        pos_a_in: Sequence[str] = p_data["pos_a"]
+        neg_a_in: Sequence[str] = p_data["neg_a"]
+        if (pos_template_b is None) != (neg_template_b is None):
+            raise ValueError("pos_template_b and neg_template_b must either both be provided or both be omitted")
+        pos_b_in: Sequence[str] | None = pos_template_b if pos_template_b is not None else p_data["pos_b"]
+        neg_b_in: Sequence[str] | None = neg_template_b if neg_template_b is not None else p_data["neg_b"]
         preset_name = p_data["name"]
     else:
         if pos_texts is None or neg_texts is None:
             raise ValueError("give both pos_texts and neg_texts, or pass preset=...")
-        pos_a_raw, neg_a_raw = list(pos_texts), list(neg_texts)
-        pos_b_raw = list(pos_template_b) if pos_template_b is not None else None
-        neg_b_raw = list(neg_template_b) if neg_template_b is not None else None
+        pos_a_in, neg_a_in = pos_texts, neg_texts
+        pos_b_in, neg_b_in = pos_template_b, neg_template_b
         preset_name = "custom"
 
-    if (pos_b_raw is None) != (neg_b_raw is None):
+    if (pos_b_in is None) != (neg_b_in is None):
         raise ValueError("pos_template_b and neg_template_b must either both be provided or both be omitted")
 
-    pos_a = [t for t in pos_a_raw if isinstance(t, str) and t.strip()]
-    neg_a = [t for t in neg_a_raw if isinstance(t, str) and t.strip()]
-    if len(pos_a) < 2 or len(neg_a) < 2:
-        raise ValueError("need at least 2 positive and 2 negative non-empty texts for a train/eval split")
+    pos_a = _clean_unique_prompt_seq(pos_a_in, "pos_texts", warnings=warnings, require_min_unique=4)
+    neg_a = _clean_unique_prompt_seq(neg_a_in, "neg_texts", warnings=warnings, require_min_unique=4)
 
-    has_b = pos_b_raw is not None and neg_b_raw is not None
+    has_b = pos_b_in is not None and neg_b_in is not None
     pos_b: list[str] = []
     neg_b: list[str] = []
+    exploratory = False
     if has_b:
-        assert pos_b_raw is not None and neg_b_raw is not None
-        pos_b = [t for t in pos_b_raw if isinstance(t, str) and t.strip()]
-        neg_b = [t for t in neg_b_raw if isinstance(t, str) and t.strip()]
-        if len(pos_b) < 2 or len(neg_b) < 2:
-            raise ValueError("Template B needs at least 2 positive and 2 negative non-empty texts")
+        assert pos_b_in is not None and neg_b_in is not None
+        pos_b = _clean_unique_prompt_seq(pos_b_in, "pos_template_b", warnings=warnings, require_min_unique=4)
+        neg_b = _clean_unique_prompt_seq(neg_b_in, "neg_template_b", warnings=warnings, require_min_unique=4)
+        ab_overlap = (set(pos_a) | set(neg_a)) & (set(pos_b) | set(neg_b))
+        if ab_overlap:
+            if not allow_overlap:
+                raise ValueError(
+                    f"Template A and Template B share {len(ab_overlap)} overlapping prompt string(s); "
+                    "pass disjoint templates or allow_overlap=True for exploratory analysis."
+                )
+            exploratory = True
+            warnings.append(
+                f"EXPLORATORY: Template A and Template B share {len(ab_overlap)} overlapping prompt string(s) "
+                "(allow_overlap=True); all passing verdicts and lrh_dissociation are blocked."
+            )
+
+    if collateral_texts is not None:
+        col_txts = _clean_unique_prompt_seq(collateral_texts, "collateral_texts", warnings=warnings, require_min_unique=1)
+    else:
+        col_txts = heldout_passages(0, max_chars=100)[:6]
 
     dose_f = float(dose)
     nc_i = int(n_controls)
     np_i = int(n_perm)
     alpha_f = float(alpha)
     seed_i = int(seed)
-    warnings: list[str] = []
 
     ss = np.random.SeedSequence(seed_i)
-    s_split_a, s_perm_read, s_erase, s_steer_haar, s_split_b, s_perm_ab, s_perm_ba = ss.spawn(7)
+    s_split_a, s_perm_read, s_perm_dirs, s_orth_diag, s_split_b, s_perm_ab, s_perm_ba = ss.spawn(7)
 
     # ---- Disjoint TRAIN / EVAL split on Template A (separate forwards, zero eval leakage)
     pos_tr, pos_ev, neg_tr, neg_ev = _split_pos_neg(pos_a, neg_a, float(train_frac), np.random.default_rng(s_split_a))
@@ -1711,6 +1796,29 @@ def audit_linear_representation(
     u_read = diff_a / dir_norm
     train_auc = float(auroc((r_pos_tr @ u_read).numpy(), (r_neg_tr @ u_read).numpy()))
 
+    # Generate n_controls exchangeable TRAIN label-permutation directions on the EXACT SAME training activations
+    r_tr_all = torch.cat([r_pos_tr, r_neg_tr], dim=0)
+    n_p_tr = len(pos_tr)
+    n_tr_tot = int(r_tr_all.shape[0])
+    n_label_comb = math.comb(n_tr_tot, n_p_tr)
+    if n_label_comb < nc_i:
+        warnings.append(
+            f"TRAIN label-permutation pool has C({n_tr_tot}, {n_p_tr})={n_label_comb} partitions (< n_controls={nc_i}); "
+            "duplicate null directions reduce effective causal null resolution."
+        )
+    rng_perm_dirs = np.random.default_rng(s_perm_dirs)
+    perm_dirs: list[torch.Tensor | None] = []
+    for _ in range(nc_i):
+        perm_idx = rng_perm_dirs.permutation(n_tr_tot)
+        p_idx = torch.as_tensor(perm_idx[:n_p_tr], dtype=torch.long)
+        n_idx = torch.as_tensor(perm_idx[n_p_tr:], dtype=torch.long)
+        diff_p = r_tr_all[p_idx].mean(dim=0) - r_tr_all[n_idx].mean(dim=0)
+        dn_p = float(torch.linalg.vector_norm(diff_p))
+        if math.isfinite(dn_p) and dn_p > 1e-12:
+            perm_dirs.append(diff_p / dn_p)
+        else:
+            perm_dirs.append(None)
+
     # ---- Axis 1: READ on disjoint EVAL
     r_pos_ev = _capture_resid_vecs(h, pos_ev, layer_i, position)
     r_neg_ev = _capture_resid_vecs(h, neg_ev, layer_i, position)
@@ -1720,28 +1828,77 @@ def audit_linear_representation(
     read_d = _safe_cohens_d_arr(ev_pos_proj, ev_neg_proj)
     rank_read, p_read = _label_perm_p(ev_pos_proj, ev_neg_proj, np_i, np.random.default_rng(s_perm_read))
 
-    # ---- Axis 2: ERASE on EVAL via causal_erasure_test
+    # ---- Axis 2: ERASE on EVAL calibrated against exchangeable TRAIN label-permutation directions
     eval_all = pos_ev + neg_ev
-    erase_seed = int(s_erase.generate_state(1)[0])
-    er = causal_erasure_test(
-        h,
-        u_read,
-        layer=layer_i,
-        target_texts=eval_all,
-        collateral_texts=collateral_texts,
-        n_controls=nc_i,
-        strength=1.0,
-        seed=erase_seed,
-        position=position,
-        chunk_rows=chunk_rows,
-    )
-    warnings.extend(w for w in er.warnings if w not in warnings)
-
-    # ---- Axis 3: STEER (+dose / -dose along u_read vs n_controls Haar-rotated unit directions)
     ev_batch = h.model_inputs(eval_all)
     ev_sel = last_token_sel(ev_batch["attention_mask"])
     hs_clean = _hidden_with_resid_transform(h, ev_batch, ev_sel)
 
+    col_batch = h.model_inputs(col_txts)
+    col_sel = next_token_sel(col_batch["attention_mask"])
+    hs_col_clean = _hidden_with_resid_transform(h, col_batch, col_sel)
+
+    r_ev_all = torch.cat([r_pos_ev, r_neg_ev], dim=0)
+    proj_before = (r_ev_all @ u_read).numpy()
+    rms_before = float(np.sqrt(np.mean(proj_before ** 2)))
+    iv_erase = ResidProjectOut(layer_i, u_read, strength=1.0)
+    with intervene(h, [iv_erase]):
+        cap_erased = _capture(h, ev_batch, resid=[layer_i], clean=False)
+    r_ev_erased = _vec_at(cap_erased["resid"][layer_i], cap_erased["mask"], position)
+    proj_after = (r_ev_erased @ u_read).numpy()
+    rms_after = float(np.sqrt(np.mean(proj_after ** 2)))
+    erase_proj_drop = float(1.0 - rms_after / rms_before) if rms_before > 1e-12 else 0.0
+
+    hs_ev_erased = _hidden_with_resid_transform(h, ev_batch, ev_sel, ivs=[iv_erase])
+    hs_col_erased = _hidden_with_resid_transform(h, col_batch, col_sel, ivs=[iv_erase])
+    erase_target_kl = float(_chunked_kl_rows(h, hs_clean, hs_ev_erased, chunk_rows=chunk_rows).mean())
+    erase_collateral_kl = float(_chunked_kl_rows(h, hs_col_clean, hs_col_erased, chunk_rows=chunk_rows).mean())
+    erase_selectivity = float(erase_target_kl / max(erase_collateral_kl, 1e-8))
+
+    ctrl_erase_t_kls: list[float] = []
+    ctrl_erase_sels: list[float] = []
+    for u_perm in perm_dirs:
+        if u_perm is None:
+            ctrl_erase_t_kls.append(0.0)
+            ctrl_erase_sels.append(0.0)
+            continue
+        iv_p = ResidProjectOut(layer_i, u_perm, strength=1.0)
+        hs_ev_p = _hidden_with_resid_transform(h, ev_batch, ev_sel, ivs=[iv_p])
+        hs_col_p = _hidden_with_resid_transform(h, col_batch, col_sel, ivs=[iv_p])
+        t_kl_p = float(_chunked_kl_rows(h, hs_clean, hs_ev_p, chunk_rows=chunk_rows).mean())
+        c_kl_p = float(_chunked_kl_rows(h, hs_col_clean, hs_col_p, chunk_rows=chunk_rows).mean())
+        ctrl_erase_t_kls.append(t_kl_p)
+        ctrl_erase_sels.append(float(t_kl_p / max(c_kl_p, 1e-8)))
+
+    _, p_er_t = empirical_p_upper(erase_target_kl, ctrl_erase_t_kls)
+    _, p_er_s = empirical_p_upper(erase_selectivity, ctrl_erase_sels)
+    p_erase = float(max(p_er_t, p_er_s))
+
+    # Optional geometric Haar-orthogonal diagnostic (strictly secondary metadata, never primary inference)
+    p_erase_vs_orth: float | None = None
+    orth_diag: dict[str, Any] | None = None
+    if include_orthogonal_diagnostic:
+        er_orth = causal_erasure_test(
+            h,
+            u_read,
+            layer=layer_i,
+            target_texts=eval_all,
+            collateral_texts=col_txts,
+            n_controls=nc_i,
+            strength=1.0,
+            seed=int(s_orth_diag.generate_state(1)[0]),
+            position=position,
+            chunk_rows=chunk_rows,
+        )
+        p_erase_vs_orth = float(er_orth.p_selectivity)
+        orth_diag = {
+            "n_controls": nc_i,
+            "p_erase_target_vs_orthogonal": float(er_orth.p_target_kl),
+            "p_erase_selectivity_vs_orthogonal": float(er_orth.p_selectivity),
+            "note": "Secondary geometric Haar-orthogonal diagnostic; primary inference uses exchangeable label permutations.",
+        }
+
+    # ---- Axis 3: STEER (+dose / -dose along u_read vs exchangeable TRAIN label-permutation directions)
     iv_pos = ResidAdd(layer_i, u_read, scale=dose_f, units="resid")
     iv_neg = ResidAdd(layer_i, u_read, scale=-dose_f, units="resid")
     hs_pos = _hidden_with_resid_transform(h, ev_batch, ev_sel, ivs=[iv_pos])
@@ -1760,12 +1917,15 @@ def audit_linear_representation(
     shift_neg = float(((r_neg_fin - r_clean_fin) @ u_read).mean())
     steer_mono = bool(shift_pos > 0.0 and shift_neg < 0.0)
 
-    haar_dirs = _haar_unit_directions(h.d_model, nc_i, np.random.default_rng(s_steer_haar))
     ctrl_steer_kls: list[float] = []
     ctrl_steer_shifts: list[float] = []
-    for w_dir in haar_dirs:
-        hs_wp = _hidden_with_resid_transform(h, ev_batch, ev_sel, ivs=[ResidAdd(layer_i, w_dir, scale=dose_f, units="resid")])
-        hs_wn = _hidden_with_resid_transform(h, ev_batch, ev_sel, ivs=[ResidAdd(layer_i, w_dir, scale=-dose_f, units="resid")])
+    for u_perm in perm_dirs:
+        if u_perm is None:
+            ctrl_steer_kls.append(0.0)
+            ctrl_steer_shifts.append(0.0)
+            continue
+        hs_wp = _hidden_with_resid_transform(h, ev_batch, ev_sel, ivs=[ResidAdd(layer_i, u_perm, scale=dose_f, units="resid")])
+        hs_wn = _hidden_with_resid_transform(h, ev_batch, ev_sel, ivs=[ResidAdd(layer_i, u_perm, scale=-dose_f, units="resid")])
         kl_p = float(_chunked_kl_rows(h, hs_clean, hs_wp, chunk_rows=chunk_rows).mean())
         kl_n = float(_chunked_kl_rows(h, hs_clean, hs_wn, chunk_rows=chunk_rows).mean())
         ctrl_steer_kls.append(0.5 * (kl_p + kl_n))
@@ -1773,6 +1933,7 @@ def audit_linear_representation(
 
     r_st_kl, p_st_kl = empirical_p_upper(steer_mean_kl, ctrl_steer_kls)
     r_st_sh, p_st_sh = empirical_p_upper(steer_bidir_js, ctrl_steer_shifts)
+    p_steer = float(max(p_st_kl, p_st_sh))
 
     # ---- Axis 4: CROSS-TEMPLATE INVARIANCE (when Template B is provided)
     tb_train_sha: str | None = None
@@ -1782,6 +1943,7 @@ def audit_linear_representation(
     auc_b2a: float | None = None
     p_a2b: float | None = None
     p_b2a: float | None = None
+    p_cross: float | None = None
 
     if has_b:
         pos_b_tr, pos_b_ev, neg_b_tr, neg_b_ev = _split_pos_neg(
@@ -1810,25 +1972,61 @@ def audit_linear_representation(
         p_b2a_neg = (r_neg_ev @ u_b).numpy()
         auc_b2a = float(auroc(p_b2a_pos, p_b2a_neg))
         _, p_b2a = _label_perm_p(p_b2a_pos, p_b2a_neg, np_i, np.random.default_rng(s_perm_ba))
+        p_cross = float(max(p_a2b, p_b2a))
 
-    # ---- Holm-Bonferroni FWER across all tested axes
-    raw_ps = [p_read, er.p_target_kl, er.p_selectivity, p_st_kl, p_st_sh]
+    # ---- Holm-Bonferroni FWER across the 4 primary axis p-values (or 3 when Template B is absent)
+    axis_null_counts: dict[str, int] = {
+        "read": np_i,
+        "erase": nc_i,
+        "steer": nc_i,
+    }
+    primary_raw_ps: list[float] = [float(p_read), p_erase, p_steer]
     if has_b:
-        assert p_a2b is not None and p_b2a is not None
-        raw_ps.extend([p_a2b, p_b2a])
-    holm_ps = holm_bonferroni(raw_ps)
-    p_read_h, p_er_t_h, p_er_s_h, p_st_kl_h, p_st_sh_h = holm_ps[:5]
-    p_a2b_h = holm_ps[5] if has_b else None
-    p_b2a_h = holm_ps[6] if has_b else None
+        assert p_cross is not None
+        axis_null_counts["cross_template"] = np_i
+        primary_raw_ps.append(p_cross)
 
-    read_passes = bool(p_read_h <= alpha_f and read_auc > 0.5)
-    erase_passes = bool(p_er_t_h <= alpha_f and p_er_s_h <= alpha_f and er.projection_drop_fraction > 0.5)
-    steer_passes = bool(p_st_kl_h <= alpha_f and p_st_sh_h <= alpha_f and steer_mono)
-    if has_b:
-        assert p_a2b_h is not None and p_b2a_h is not None and cross_cos is not None
-        cross_passes: bool | None = bool(p_a2b_h <= alpha_f and p_b2a_h <= alpha_f and cross_cos > 0.0)
+    n_axes = len(primary_raw_ps)
+    primary_holm_ps = holm_bonferroni(primary_raw_ps)
+    p_read_h = float(primary_holm_ps[0])
+    p_erase_h = float(primary_holm_ps[1])
+    p_steer_h = float(primary_holm_ps[2])
+    p_cross_h: float | None = float(primary_holm_ps[3]) if has_b else None
+
+    # Power analysis per axis: worst-case Holm-adjusted minimum attainable p-value is n_axes / (n_null + 1)
+    axis_power: dict[str, dict[str, Any]] = {}
+    for ax_name, ax_n in axis_null_counts.items():
+        min_raw = 1.0 / float(ax_n + 1)
+        min_holm = min(1.0, float(n_axes) * min_raw)
+        underpowered = bool(min_holm > alpha_f + 1e-12)
+        axis_power[ax_name] = {
+            "n_null": int(ax_n),
+            "min_attainable_p_raw": min_raw,
+            "min_attainable_p_holm": min_holm,
+            "underpowered": underpowered,
+        }
+        if underpowered:
+            needed = math.ceil(float(n_axes) / alpha_f) - 1
+            warnings.append(
+                f"UNDERPOWERED: axis {ax_name!r} has min_attainable_p_holm={min_holm:.4g} > alpha={alpha_f:g} "
+                f"(n_null={ax_n}, n_axes={n_axes}); use at least {needed} null draws to make significance reachable."
+            )
+    power_sufficient = bool(all(not info["underpowered"] for info in axis_power.values()))
+
+    if exploratory:
+        read_passes = False
+        erase_passes = False
+        steer_passes = False
+        cross_passes: bool | None = False if has_b else None
     else:
-        cross_passes = None
+        read_passes = bool(p_read_h <= alpha_f and read_auc > 0.5)
+        erase_passes = bool(p_erase_h <= alpha_f and erase_proj_drop > 0.5)
+        steer_passes = bool(p_steer_h <= alpha_f and steer_mono)
+        if has_b:
+            assert p_cross_h is not None and cross_cos is not None
+            cross_passes = bool(p_cross_h <= alpha_f and cross_cos > 0.0)
+        else:
+            cross_passes = None
 
     verdict_matrix: dict[str, bool | None] = {
         "read_passes": read_passes,
@@ -1836,25 +2034,51 @@ def audit_linear_representation(
         "steer_passes": steer_passes,
         "cross_template_passes": cross_passes,
     }
-    eval_bools = [v for v in verdict_matrix.values() if v is not None]
-    dissociation = bool(any(eval_bools) and not all(eval_bools))
+    causal_powered = not axis_power["erase"]["underpowered"] and not axis_power["steer"]["underpowered"]
+    if exploratory:
+        dissociation = False
+    elif read_passes and not (erase_passes and steer_passes):
+        if causal_powered:
+            dissociation = True
+        else:
+            dissociation = False
+            warnings.append(
+                "UNDERPOWERED: causal axes (erase/steer) have min_attainable_p_holm > alpha; "
+                "lrh_dissociation is forced to False rather than claiming a dissociation without causal power."
+            )
+    else:
+        dissociation = False
 
     _check_finite(
-        dir_norm, train_auc, read_auc, read_d, steer_pos_kl, steer_neg_kl, steer_mean_kl, steer_bidir_js, shift_pos, shift_neg
+        dir_norm,
+        train_auc,
+        read_auc,
+        read_d,
+        erase_proj_drop,
+        erase_target_kl,
+        erase_collateral_kl,
+        erase_selectivity,
+        steer_pos_kl,
+        steer_neg_kl,
+        steer_mean_kl,
+        steer_bidir_js,
+        shift_pos,
+        shift_neg,
     )
 
     cross_txt = (
-        f"Cross-template: cos={cross_cos:+.3f}, A->B AUROC={auc_a2b:.3f} (Holm p={p_a2b_h:.3g}), "
-        f"B->A AUROC={auc_b2a:.3f} (Holm p={p_b2a_h:.3g}). "
+        f"Cross-template: cos={cross_cos:+.3f}, A->B AUROC={auc_a2b:.3f}, B->A AUROC={auc_b2a:.3f} "
+        f"(p={p_cross:.3g}, Holm p={p_cross_h:.3g}). "
         if has_b
         else "Cross-template: omitted (no Template B provided). "
     )
     caveat = (
         f"4-axis LRH decomposition at L{layer_i} ({preset_name}, {position}, dose={dose_f:g} resid) on {h.name} "
-        f"({h.dtype}). Read AUROC={read_auc:.3f} (Holm p={p_read_h:.3g}); Erase drop={er.projection_drop_fraction:.1%}, "
-        f"sel={er.selectivity_ratio:.3g} (Holm p_t={p_er_t_h:.3g}, p_sel={p_er_s_h:.3g}); Steer mean KL="
-        f"{steer_mean_kl:.4g}, monotonic={steer_mono} (Holm p_kl={p_st_kl_h:.3g}, p_shift={p_st_sh_h:.3g}). "
-        f"{cross_txt}Dissociation={dissociation}. {EXPLORATORY}"
+        f"({h.dtype}), calibrated via exchangeable TRAIN label permutations across {n_axes} primary axes. "
+        f"Read AUROC={read_auc:.3f} (Holm p={p_read_h:.3g}); Erase drop={erase_proj_drop:.1%}, "
+        f"sel={erase_selectivity:.3g} (p={p_erase:.3g}, Holm p={p_erase_h:.3g}); Steer mean KL="
+        f"{steer_mean_kl:.4g}, monotonic={steer_mono} (p={p_steer:.3g}, Holm p={p_steer_h:.3g}). "
+        f"{cross_txt}Power sufficient={power_sufficient}, Dissociation={dissociation}. {EXPLORATORY}"
     )
 
     return LRHAuditResult(
@@ -1880,15 +2104,15 @@ def audit_linear_representation(
         read_cohens_d=read_d,
         rank_read=int(rank_read),
         p_read=float(p_read),
-        p_read_holm=float(p_read_h),
-        erase_proj_drop=float(er.projection_drop_fraction),
-        erase_target_kl=float(er.target_kl),
-        erase_collateral_kl=float(er.collateral_kl),
-        erase_selectivity=float(er.selectivity_ratio),
-        p_erase_target=float(er.p_target_kl),
-        p_erase_target_holm=float(p_er_t_h),
-        p_erase_selectivity=float(er.p_selectivity),
-        p_erase_selectivity_holm=float(p_er_s_h),
+        p_read_holm=p_read_h,
+        erase_proj_drop=erase_proj_drop,
+        erase_target_kl=erase_target_kl,
+        erase_collateral_kl=erase_collateral_kl,
+        erase_selectivity=erase_selectivity,
+        p_erase_target=float(p_er_t),
+        p_erase_target_holm=p_erase_h,
+        p_erase_selectivity=float(p_er_s),
+        p_erase_selectivity_holm=p_erase_h,
         steer_pos_kl=steer_pos_kl,
         steer_neg_kl=steer_neg_kl,
         steer_mean_kl=steer_mean_kl,
@@ -1898,10 +2122,10 @@ def audit_linear_representation(
         steer_monotonic=steer_mono,
         rank_steer_kl=int(r_st_kl),
         p_steer_kl=float(p_st_kl),
-        p_steer_kl_holm=float(p_st_kl_h),
+        p_steer_kl_holm=p_steer_h,
         rank_steer_shift=int(r_st_sh),
         p_steer_shift=float(p_st_sh),
-        p_steer_shift_holm=float(p_st_sh_h),
+        p_steer_shift_holm=p_steer_h,
         has_template_b=has_b,
         template_b_train_sha256=tb_train_sha,
         template_b_eval_sha256=tb_eval_sha,
@@ -1909,9 +2133,9 @@ def audit_linear_representation(
         transfer_auroc_a_to_b=auc_a2b,
         transfer_auroc_b_to_a=auc_b2a,
         p_transfer_a_to_b=p_a2b,
-        p_transfer_a_to_b_holm=p_a2b_h,
+        p_transfer_a_to_b_holm=p_cross_h,
         p_transfer_b_to_a=p_b2a,
-        p_transfer_b_to_a_holm=p_b2a_h,
+        p_transfer_b_to_a_holm=p_cross_h,
         verdict_matrix=verdict_matrix,
         lrh_dissociation=dissociation,
         n_controls=nc_i,
@@ -1919,6 +2143,18 @@ def audit_linear_representation(
         seed=seed_i,
         warnings=warnings,
         caveat=caveat,
+        p_erase=p_erase,
+        p_erase_holm=p_erase_h,
+        p_steer=p_steer,
+        p_steer_holm=p_steer_h,
+        p_cross_template=p_cross,
+        p_cross_template_holm=p_cross_h,
+        axis_power=axis_power,
+        power_sufficient=power_sufficient,
+        exploratory=exploratory,
+        calibration_null="exchangeable_label_permutation",
+        p_erase_vs_orthogonal=p_erase_vs_orth,
+        orthogonal_diagnostic=orth_diag,
     )
 
 
@@ -2206,10 +2442,12 @@ def compare_concept_bases(
         if sae.layer != layer_i:
             raise ValueError(f"SAE layer {sae.layer} does not match requested layer {layer_i}")
 
+    warnings: list[str] = []
     if pos_texts is not None or neg_texts is not None:
         if pos_texts is None or neg_texts is None:
             raise ValueError("give both pos_texts and neg_texts, or use preset=...")
-        pos_raw, neg_raw = list(pos_texts), list(neg_texts)
+        pos_in: Sequence[str] = pos_texts
+        neg_in: Sequence[str] = neg_texts
         preset_name = "custom"
     else:
         if preset is None:
@@ -2217,24 +2455,27 @@ def compare_concept_bases(
         key = preset.strip().lower()
         if key in LRH_PRESETS:
             p_info = get_lrh_preset(key)
-            pos_raw, neg_raw = p_info["pos_a"], p_info["neg_a"]
+            pos_in, neg_in = p_info["pos_a"], p_info["neg_a"]
             preset_name = key
         elif key in SCAN_PRESETS:
-            pos_raw, neg_raw = get_scan_preset(key)
+            pos_in, neg_in = get_scan_preset(key)
             preset_name = key
         else:
             valid = tuple(sorted(set(LRH_PRESETS) | set(SCAN_PRESETS)))
             raise ValueError(f"unknown preset {preset!r}; expected one of {valid}")
 
-    pos = [t for t in pos_raw if isinstance(t, str) and t.strip()]
-    neg = [t for t in neg_raw if isinstance(t, str) and t.strip()]
-    if len(pos) < 2 or len(neg) < 2:
-        raise ValueError("need at least 2 positive and 2 negative non-empty texts for a train/eval split")
+    pos = _clean_unique_prompt_seq(pos_in, "pos_texts", warnings=warnings, require_min_unique=4)
+    neg = _clean_unique_prompt_seq(neg_in, "neg_texts", warnings=warnings, require_min_unique=4)
+    if collateral_texts is not None:
+        col_clean: Sequence[str] | None = _clean_unique_prompt_seq(
+            collateral_texts, "collateral_texts", warnings=warnings, require_min_unique=1
+        )
+    else:
+        col_clean = None
 
     nc_i = int(n_controls)
     dose_f = float(dose)
     seed_i = int(seed)
-    warnings: list[str] = []
 
     ss = np.random.SeedSequence(seed_i)
     s_split, s_ica, s_steer_haar, s_erase_root = ss.spawn(4)
@@ -2353,7 +2594,7 @@ def compare_concept_bases(
             u_b,
             layer=layer_i,
             target_texts=eval_all,
-            collateral_texts=collateral_texts,
+            collateral_texts=col_clean,
             n_controls=nc_i,
             strength=1.0,
             seed=int(erase_seeds[idx_b].generate_state(1)[0]),
