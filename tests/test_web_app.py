@@ -335,6 +335,31 @@ def test_malformed_requests_are_400(server):
     assert not server.runner.jobs()
 
 
+def test_duplicate_json_keys_are_rejected_with_400_on_all_post_endpoints(server):
+    dup_run_top = b'{"verb": "info", "verb": "steer", "params": {"tiny": true}}'
+    dup_run_nested = b'{"verb": "info", "params": {"tiny": true, "tiny": false}}'
+    dup_compare_nested = (
+        b'{"a": {"equality": {"equal": true, "restored": true}, "verified": false, "verified": true}, '
+        b'"b": {"equality": {"equal": true, "restored": true}, "verified": true}}'
+    )
+    dup_compare_top = b'{"a": {"kind": "info"}, "a": {"kind": "info"}, "b": {"kind": "info"}}'
+    dup_report = b'{"format": "md", "format": "html", "data": {"kind": "info"}}'
+    dup_inspect = b'{"x": 1, "x": 2}'
+
+    for path, raw_body in (
+        ("/api/run", dup_run_top),
+        ("/api/run", dup_run_nested),
+        ("/api/compare", dup_compare_nested),
+        ("/api/compare", dup_compare_top),
+        ("/api/report", dup_report),
+        ("/api/inspect-json", dup_inspect),
+    ):
+        st, resp = post(server, path, raw_body)
+        assert st == 400, (path, raw_body, st, resp)
+        assert resp["ok"] is False and "valid JSON" in resp["error"]
+    assert not server.runner.jobs()
+
+
 def test_inspect_json_returns_strict_json(server):
     status, payload = post(server, "/api/inspect-json", b'{"a": NaN, "b": [-Infinity, 1.5]}')
     assert status == 200 and payload["data"] == {"a": "nan", "b": ["-inf", 1.5]}

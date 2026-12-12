@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 
 from assay import __version__, cli
+from assay.core.prereg import _no_duplicate_object_pairs
 from assay.core.stats import json_safe
 from assay.web.runner import VERBS, JobFinished, JobRunner, QueueFull, sanitize_message
 
@@ -294,7 +295,8 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             body = json.loads(raw.decode("utf-8"),
                               parse_constant=_reject_constant if strict_json else None,
-                              parse_float=_parse_finite_float if strict_json else None)
+                              parse_float=_parse_finite_float if strict_json else None,
+                              object_pairs_hook=_no_duplicate_object_pairs)
         except (UnicodeDecodeError, ValueError, RecursionError):
             self._error(400, "the request body is not valid JSON")
             return

@@ -627,7 +627,10 @@ class ErasureEqualityResult:
     dtype: str
     tolerance: float
     mlp_hook_max_abs_diff: float  # max |logit_compiled - logit_down_proj_hook|
+    mlp_hook_kl: float  # mean KL(P_mlp_hook || P_compiled)
+    mlp_hook_top1_agree: float  # share of real tokens where greedy top-1 agrees
     equal: bool  # mlp_hook_max_abs_diff <= tolerance
+    distribution_equal: bool  # mlp_hook_kl <= 0.01 and write_leakage_after <= 0.02 * max(write_leakage_before, 1e-12)
     compiled_edit_effect: float  # max |logit_compiled - logit_clean|
     write_leakage_before: float  # max |u . y_down_proj| on real tokens before compilation
     write_leakage_after: float  # max |u . y_down_proj| while compiled (near 0 at strength=1)
@@ -724,12 +727,19 @@ def erasure_equality_check(
     mlp_diff = float((compiled_logits - mlp_hook_logits).abs().max())
     edit_eff = float((compiled_logits - base_logits).abs().max())
     resid_diff = float((compiled_logits - resid_hook_logits).abs().max())
+    lp_mlp = torch.log_softmax(mlp_hook_logits, dim=-1)
     lp_resid = torch.log_softmax(resid_hook_logits, dim=-1)
     lp_comp = torch.log_softmax(compiled_logits, dim=-1)
+    mlp_hook_kl = float(kl_rows(lp_mlp, lp_comp).mean())
+    mlp_hook_top1_agree = float((mlp_hook_logits.argmax(-1) == compiled_logits.argmax(-1)).float().mean())
     resid_kl = float(kl_rows(lp_resid, lp_comp).mean())
-    _check_finite(mlp_diff, edit_eff, leak_before, leak_after, resid_diff, resid_kl)
+    _check_finite(
+        mlp_diff, mlp_hook_kl, mlp_hook_top1_agree, edit_eff, leak_before, leak_after, resid_diff, resid_kl
+    )
 
     tol = tolerance(h.dtype)
+    equal = bool(mlp_diff <= tol)
+    distribution_equal = bool(mlp_hook_kl <= 0.01 and leak_after <= 0.02 * max(leak_before, 1e-12))
     has_post = bool(h.adapter.has_post_mlp_norm)
     warnings: list[str] = []
     if has_post:
@@ -738,10 +748,19 @@ def erasure_equality_check(
             "along u (matching the down_proj hook), but the post-MLP norm rescales and couples coordinates before "
             "entering the residual stream, so compiled weights will not match ResidProjectOut after the block."
         )
+    if equal:
+        parity_msg = (
+            f"Compiled down_proj orthogonalization matches the down_proj projection hook within tolerance {tol:g} "
+            f"(observed {mlp_diff:.3e}, KL {mlp_hook_kl:.3e}, top-1 agreement {mlp_hook_top1_agree:.4f})"
+        )
+    else:
+        parity_msg = (
+            f"Compiled down_proj orthogonalization vs the down_proj projection hook exceeds raw-logit tolerance "
+            f"{tol:g} (observed {mlp_diff:.3e}, KL {mlp_hook_kl:.3e}, top-1 agreement {mlp_hook_top1_agree:.4f})"
+        )
     caveat = (
         f"Compared logits on every real token of {len(txts)} passage(s) in {h.dtype}. "
-        f"Compiled down_proj orthogonalization matches the down_proj projection hook within tolerance {tol:g} "
-        f"(observed {mlp_diff:.3e}) and drops down_proj write leakage along u from {leak_before:.3e} to "
+        f"{parity_msg} and drops down_proj write leakage along u from {leak_before:.3e} to "
         f"{leak_after:.3e}. Because compile_erasure edits only layer {layer}'s MLP write (not earlier residual "
         "components or attention output), its logits naturally differ from full-residual ResidProjectOut "
         f"(max |diff| {resid_diff:.3e}, KL {resid_kl:.3e})."
@@ -757,7 +776,10 @@ def erasure_equality_check(
         dtype=str(h.dtype),
         tolerance=tol,
         mlp_hook_max_abs_diff=mlp_diff,
-        equal=bool(mlp_diff <= tol),
+        mlp_hook_kl=mlp_hook_kl,
+        mlp_hook_top1_agree=mlp_hook_top1_agree,
+        equal=equal,
+        distribution_equal=distribution_equal,
         compiled_edit_effect=edit_eff,
         write_leakage_before=leak_before,
         write_leakage_after=leak_after,

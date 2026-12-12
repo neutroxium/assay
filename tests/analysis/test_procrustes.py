@@ -366,3 +366,88 @@ def test_procrustes_bos_free_tokenizer_token_count_matches_geometry():
     assert prof_nb.n_train_tokens == prof_nb_keep.n_train_tokens == expected_tr
     assert prof_nb.n_train_tokens == spec_nb.n_tokens == align_nb.n_tokens == expected_tr
     assert prof_nb.n_test_tokens == prof_nb_keep.n_test_tokens == expected_te
+
+
+def test_cuda_has_fast_fp64_datacenter_vs_1_over_64_gpus(monkeypatch: pytest.MonkeyPatch):
+    import torch
+
+    import assay.analysis.procrustes as proc_mod
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert proc_mod._cuda_has_fast_fp64() is False
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    slow_gpus = [
+        ("NVIDIA L4", (8, 9)),
+        ("Tesla T4", (7, 5)),
+        ("NVIDIA GeForce RTX 4090", (8, 9)),
+        ("NVIDIA RTX PRO 6000 Blackwell Server Edition", (12, 0)),
+        ("NVIDIA G4", (12, 0)),
+        ("NVIDIA L40S", (8, 9)),
+        ("NVIDIA A10G", (8, 6)),
+    ]
+    for name, cap in slow_gpus:
+        monkeypatch.setattr(torch.cuda, "get_device_name", lambda _idx=0, _n=name: _n)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _idx=0, _c=cap: _c)
+        assert proc_mod._cuda_has_fast_fp64() is False, (name, cap)
+
+    fast_gpus = [
+        ("NVIDIA A100-SXM4-40GB", (8, 0)),
+        ("NVIDIA H100 80GB HBM3", (9, 0)),
+        ("NVIDIA H200", (9, 0)),
+        ("NVIDIA B200", (10, 0)),
+        ("Tesla V100-SXM2-16GB", (7, 0)),
+        ("NVIDIA GH200 480GB", (9, 0)),
+    ]
+    for name, cap in fast_gpus:
+        monkeypatch.setattr(torch.cuda, "get_device_name", lambda _idx=0, _n=name: _n)
+        monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _idx=0, _c=cap: _c)
+        assert proc_mod._cuda_has_fast_fp64() is True, (name, cap)
+
+    # Verify evaluate_procrustes dispatches NVIDIA L4 to CPU LAPACK (never calling _solve_subspace_q_sub_torch)
+    monkeypatch.setattr(torch.cuda, "get_device_name", lambda _idx=0: "NVIDIA L4")
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _idx=0: (8, 9))
+    monkeypatch.setattr(
+        proc_mod,
+        "_solve_subspace_q_sub_torch",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("L4 must not invoke CUDA FP64 torch SVD")),
+    )
+    rng = np.random.default_rng(77)
+    X_tr = rng.standard_normal((16, 24))
+    Y_tr = X_tr + 0.25 * rng.standard_normal((16, 24))
+    X_te = rng.standard_normal((12, 24))
+    Y_te = X_te + 0.25 * rng.standard_normal((12, 24))
+    ev_l4 = evaluate_procrustes(X_tr, Y_tr, X_te, Y_te, n_permutations=5, seed=3)
+    assert len(ev_l4.null_heldout_r_rot) == 5
+
+
+def test_multithreaded_cpu_procrustes_permutations_match_single_threaded():
+    rng = np.random.default_rng(909)
+    n_train, n_test, d = 80, 40, 192  # joint train span m = 160 >= 128
+    Q_true = _subspace_rotation(d, k=32, rng=rng)
+    shift = rng.standard_normal(d) * 0.3
+    X_tr = rng.standard_normal((n_train, d))
+    Y_tr = 0.85 * (X_tr @ Q_true) + 0.25 * rng.standard_normal((n_train, d)) + shift
+    X_te = rng.standard_normal((n_test, d))
+    Y_te = 0.85 * (X_te @ Q_true) + 0.25 * rng.standard_normal((n_test, d)) + shift
+
+    ev_single = evaluate_procrustes(
+        X_tr, Y_tr, X_te, Y_te, n_permutations=24, seed=42, _use_torch_svd=False, _cpu_workers=1
+    )
+    ev_multi = evaluate_procrustes(
+        X_tr, Y_tr, X_te, Y_te, n_permutations=24, seed=42, _use_torch_svd=False, _cpu_workers=4
+    )
+    ev_auto = evaluate_procrustes(X_tr, Y_tr, X_te, Y_te, n_permutations=24, seed=42, _use_torch_svd=False)
+
+    assert ev_single.subspace_dim >= 128
+    for cand in (ev_multi, ev_auto):
+        assert cand.rank_heldout_r_rot == ev_single.rank_heldout_r_rot
+        assert cand.rank_heldout_centered_r_rot == ev_single.rank_heldout_centered_r_rot
+        assert cand.p_heldout_r_rot == ev_single.p_heldout_r_rot
+        assert cand.p_heldout_centered_r_rot == ev_single.p_heldout_centered_r_rot
+        assert len(cand.null_heldout_r_rot) == len(ev_single.null_heldout_r_rot) == 24
+        assert len(cand.null_heldout_centered_r_rot) == len(ev_single.null_heldout_centered_r_rot) == 24
+        max_u = max(abs(a - b) for a, b in zip(cand.null_heldout_r_rot, ev_single.null_heldout_r_rot))
+        max_c = max(abs(a - b) for a, b in zip(cand.null_heldout_centered_r_rot, ev_single.null_heldout_centered_r_rot))
+        assert max_u < 1e-13, max_u
+        assert max_c < 1e-13, max_c

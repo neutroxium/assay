@@ -19,7 +19,9 @@ matrix during evaluation.
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -42,6 +44,34 @@ __all__ = [
 ]
 
 ZERO_DIFF_FLOOR = 1e-12
+
+_FAST_FP64_CAPS: frozenset[tuple[int, int]] = frozenset({(7, 0), (8, 0), (9, 0), (10, 0)})
+_FAST_FP64_NAMES: tuple[str, ...] = ("A100", "A800", "H100", "H200", "H800", "B100", "B200", "GB200", "V100")
+_SLOW_FP64_NAMES: tuple[str, ...] = ("L4", "T4", "RTX", "G4", "GEFORCE")
+
+
+def _cuda_has_fast_fp64() -> bool:
+    """Return ``True`` only for native-FP64 datacenter CUDA GPUs (V100, A100, H100/H200, B200).
+
+    1/64-rate FP64 GPUs (L4, T4, RTX/Ada/Blackwell consumer and G4 workstation SKUs) execute small-to-medium
+    float64 ``cusolverDnDgesvd`` SVDs far slower than CPU LAPACK ``dgesdd``.
+    """
+    if not torch.cuda.is_available():
+        return False
+    try:
+        name = str(torch.cuda.get_device_name(0)).upper()
+    except Exception:  # noqa: BLE001
+        name = ""
+    try:
+        raw_cap = torch.cuda.get_device_capability(0)
+        cap: tuple[int, int] | None = (int(raw_cap[0]), int(raw_cap[1]))
+    except Exception:  # noqa: BLE001
+        cap = None
+    if any(tok in name for tok in _SLOW_FP64_NAMES):
+        return False
+    if any(tok in name for tok in _FAST_FP64_NAMES):
+        return True
+    return cap in _FAST_FP64_CAPS
 
 
 def _as_2d_float64(x: Any, what: str) -> np.ndarray:
@@ -287,6 +317,7 @@ def evaluate_procrustes(
     seed: int = 0,
     zero_diff_tol: float = ZERO_DIFF_FLOOR,
     _use_torch_svd: bool | None = None,
+    _cpu_workers: int | None = None,
 ) -> ProcrustesEval:
     """Fit uncentered and centered minimum-norm Procrustes on train, evaluate on held-out test, and run a
     drift-permutation null.
@@ -348,81 +379,114 @@ def evaluate_procrustes(
         perms = [rng.permutation(xtr.shape[0]) for _ in range(n_perm)]
         delta_tr = ytr - xtr
         delta_c_tr = delta_tr - mean_shift
-        use_torch = torch.cuda.is_available() if _use_torch_svd is None else bool(_use_torch_svd)
+        use_torch = _cuda_has_fast_fp64() if _use_torch_svd is None else bool(_use_torch_svd)
         svd_dev = torch.device("cuda" if torch.cuda.is_available() and use_torch else "cpu")
+        cpu_threads = (
+            min(4, os.cpu_count() or 1)
+            if _cpu_workers is None
+            else max(1, int(_cpu_workers))
+        )
+        pool_u = (
+            not use_torch
+            and ho_r is not None
+            and cpu_threads > 1
+            and ((n_perm >= 16 and fit_u.subspace_dim >= 128) if _cpu_workers is None else fit_u.subspace_dim > 0)
+        )
+        pool_c = (
+            not use_torch
+            and ho_c_r is not None
+            and cpu_threads > 1
+            and ((n_perm >= 16 and fit_c.subspace_dim >= 128) if _cpu_workers is None else fit_c.subspace_dim > 0)
+        )
+        pool = ThreadPoolExecutor(max_workers=cpu_threads) if (pool_u or pool_c) else None
+        try:
+            if ho_r is not None:
+                if fit_u.subspace_dim == 0:
+                    null_u = [0.0] * n_perm
+                else:
+                    V_u = fit_u.V
+                    A_tr_u = xtr @ V_u
+                    D_tr_u = delta_tr @ V_u
+                    A_te_u = xte @ V_u
+                    Y_te_Vu = yte @ V_u
+                    perp_u = (yte - xte) - (Y_te_Vu - A_te_u) @ V_u.T
+                    e_perp_u = float(np.sum(perp_u * perp_u))
+                    if use_torch:
+                        with torch.no_grad():
+                            A_tr_ut = torch.from_numpy(A_tr_u).to(device=svd_dev, dtype=torch.float64)
+                            D_tr_ut = torch.from_numpy(D_tr_u).to(device=svd_dev, dtype=torch.float64)
+                            A_te_ut = torch.from_numpy(A_te_u).to(device=svd_dev, dtype=torch.float64)
+                            Y_te_Vut = torch.from_numpy(Y_te_Vu).to(device=svd_dev, dtype=torch.float64)
+                            for perm in perms:
+                                perm_t = torch.from_numpy(perm).to(device=svd_dev, dtype=torch.long)
+                                M_ut = A_tr_ut.T @ (A_tr_ut + D_tr_ut.index_select(0, perm_t))
+                                Q_ut, _ = _solve_subspace_q_sub_torch(M_ut)
+                                diff_ut = Y_te_Vut - A_te_ut @ Q_ut
+                                e_null_u = e_perp_u + float((diff_ut * diff_ut).sum().item())
+                                r_nu = _r_rot(ho_e_raw, e_null_u, zero_diff_tol)
+                                assert r_nu is not None
+                                null_u.append(r_nu)
+                    else:
 
-        if ho_r is not None:
-            if fit_u.subspace_dim == 0:
-                null_u = [0.0] * n_perm
-            else:
-                V_u = fit_u.V
-                A_tr_u = xtr @ V_u
-                D_tr_u = delta_tr @ V_u
-                A_te_u = xte @ V_u
-                Y_te_Vu = yte @ V_u
-                perp_u = (yte - xte) - (Y_te_Vu - A_te_u) @ V_u.T
-                e_perp_u = float(np.sum(perp_u * perp_u))
-                if use_torch:
-                    with torch.no_grad():
-                        A_tr_ut = torch.from_numpy(A_tr_u).to(device=svd_dev, dtype=torch.float64)
-                        D_tr_ut = torch.from_numpy(D_tr_u).to(device=svd_dev, dtype=torch.float64)
-                        A_te_ut = torch.from_numpy(A_te_u).to(device=svd_dev, dtype=torch.float64)
-                        Y_te_Vut = torch.from_numpy(Y_te_Vu).to(device=svd_dev, dtype=torch.float64)
-                        for perm in perms:
-                            perm_t = torch.from_numpy(perm).to(device=svd_dev, dtype=torch.long)
-                            M_ut = A_tr_ut.T @ (A_tr_ut + D_tr_ut.index_select(0, perm_t))
-                            Q_ut, _ = _solve_subspace_q_sub_torch(M_ut)
-                            diff_ut = Y_te_Vut - A_te_ut @ Q_ut
-                            e_null_u = e_perp_u + float((diff_ut * diff_ut).sum().item())
+                        def _solve_perm_u(perm: np.ndarray) -> float:
+                            M_u = A_tr_u.T @ (A_tr_u + D_tr_u[perm])
+                            Q_u, _ = _solve_subspace_q_sub_np(M_u)
+                            e_null_u = e_perp_u + _sq_err(Y_te_Vu, A_te_u @ Q_u)
                             r_nu = _r_rot(ho_e_raw, e_null_u, zero_diff_tol)
                             assert r_nu is not None
-                            null_u.append(r_nu)
-                else:
-                    for perm in perms:
-                        M_u = A_tr_u.T @ (A_tr_u + D_tr_u[perm])
-                        Q_u, _ = _solve_subspace_q_sub_np(M_u)
-                        e_null_u = e_perp_u + _sq_err(Y_te_Vu, A_te_u @ Q_u)
-                        r_nu = _r_rot(ho_e_raw, e_null_u, zero_diff_tol)
-                        assert r_nu is not None
-                        null_u.append(r_nu)
+                            return r_nu
 
-        if ho_c_r is not None:
-            if fit_c.subspace_dim == 0:
-                null_c = [0.0] * n_perm
-            else:
-                V_c = fit_c.V
-                xw_tr = xtr - fit_c.mean_x
-                A_tr_c = xw_tr @ V_c
-                D_tr_c = delta_c_tr @ V_c
-                xw_te = xte - fit_c.mean_x
-                yw_te = yte - fit_c.mean_y
-                A_te_c = xw_te @ V_c
-                Y_te_Vc = yw_te @ V_c
-                perp_c = (yw_te - xw_te) - (Y_te_Vc - A_te_c) @ V_c.T
-                e_perp_c = float(np.sum(perp_c * perp_c))
-                if use_torch:
-                    with torch.no_grad():
-                        A_tr_ct = torch.from_numpy(A_tr_c).to(device=svd_dev, dtype=torch.float64)
-                        D_tr_ct = torch.from_numpy(D_tr_c).to(device=svd_dev, dtype=torch.float64)
-                        A_te_ct = torch.from_numpy(A_te_c).to(device=svd_dev, dtype=torch.float64)
-                        Y_te_Vct = torch.from_numpy(Y_te_Vc).to(device=svd_dev, dtype=torch.float64)
-                        for perm in perms:
-                            perm_t = torch.from_numpy(perm).to(device=svd_dev, dtype=torch.long)
-                            M_ct = A_tr_ct.T @ (A_tr_ct + D_tr_ct.index_select(0, perm_t))
-                            Q_ct, _ = _solve_subspace_q_sub_torch(M_ct)
-                            diff_ct = Y_te_Vct - A_te_ct @ Q_ct
-                            e_null_c = e_perp_c + float((diff_ct * diff_ct).sum().item())
+                        if pool is not None and pool_u:
+                            null_u = list(pool.map(_solve_perm_u, perms))
+                        else:
+                            null_u = [_solve_perm_u(perm) for perm in perms]
+
+            if ho_c_r is not None:
+                if fit_c.subspace_dim == 0:
+                    null_c = [0.0] * n_perm
+                else:
+                    V_c = fit_c.V
+                    xw_tr = xtr - fit_c.mean_x
+                    A_tr_c = xw_tr @ V_c
+                    D_tr_c = delta_c_tr @ V_c
+                    xw_te = xte - fit_c.mean_x
+                    yw_te = yte - fit_c.mean_y
+                    A_te_c = xw_te @ V_c
+                    Y_te_Vc = yw_te @ V_c
+                    perp_c = (yw_te - xw_te) - (Y_te_Vc - A_te_c) @ V_c.T
+                    e_perp_c = float(np.sum(perp_c * perp_c))
+                    if use_torch:
+                        with torch.no_grad():
+                            A_tr_ct = torch.from_numpy(A_tr_c).to(device=svd_dev, dtype=torch.float64)
+                            D_tr_ct = torch.from_numpy(D_tr_c).to(device=svd_dev, dtype=torch.float64)
+                            A_te_ct = torch.from_numpy(A_te_c).to(device=svd_dev, dtype=torch.float64)
+                            Y_te_Vct = torch.from_numpy(Y_te_Vc).to(device=svd_dev, dtype=torch.float64)
+                            for perm in perms:
+                                perm_t = torch.from_numpy(perm).to(device=svd_dev, dtype=torch.long)
+                                M_ct = A_tr_ct.T @ (A_tr_ct + D_tr_ct.index_select(0, perm_t))
+                                Q_ct, _ = _solve_subspace_q_sub_torch(M_ct)
+                                diff_ct = Y_te_Vct - A_te_ct @ Q_ct
+                                e_null_c = e_perp_c + float((diff_ct * diff_ct).sum().item())
+                                r_nc = _r_rot(ho_c_e_raw, e_null_c, zero_diff_tol)
+                                assert r_nc is not None
+                                null_c.append(r_nc)
+                    else:
+
+                        def _solve_perm_c(perm: np.ndarray) -> float:
+                            M_c = A_tr_c.T @ (A_tr_c + D_tr_c[perm])
+                            Q_c, _ = _solve_subspace_q_sub_np(M_c)
+                            e_null_c = e_perp_c + _sq_err(Y_te_Vc, A_te_c @ Q_c)
                             r_nc = _r_rot(ho_c_e_raw, e_null_c, zero_diff_tol)
                             assert r_nc is not None
-                            null_c.append(r_nc)
-                else:
-                    for perm in perms:
-                        M_c = A_tr_c.T @ (A_tr_c + D_tr_c[perm])
-                        Q_c, _ = _solve_subspace_q_sub_np(M_c)
-                        e_null_c = e_perp_c + _sq_err(Y_te_Vc, A_te_c @ Q_c)
-                        r_nc = _r_rot(ho_c_e_raw, e_null_c, zero_diff_tol)
-                        assert r_nc is not None
-                        null_c.append(r_nc)
+                            return r_nc
+
+                        if pool is not None and pool_c:
+                            null_c = list(pool.map(_solve_perm_c, perms))
+                        else:
+                            null_c = [_solve_perm_c(perm) for perm in perms]
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
 
         if ho_r is not None:
             rank_u, p_u = empirical_p_upper(ho_r, null_u)

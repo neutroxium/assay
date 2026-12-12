@@ -687,7 +687,7 @@ def _frozen_logprobs(h):
             y = functional_call(head, ph, (functional_call(norm, pn, (x,)),))
             if cap:
                 y = torch.tanh(y / cap) * cap
-        return torch.log_softmax(_hp(y.detach()).cpu(), -1)
+        return torch.log_softmax(_hp(y.detach()), -1).cpu()
 
     return fn
 
@@ -1303,6 +1303,8 @@ def audit_transplant(
     recruitment_passages: int = 24,
     procrustes_permutations: int = 19,
     procrustes_layers: Sequence[int] | None = None,
+    procrustes_train_texts: Sequence[str] | None = None,
+    procrustes_test_texts: Sequence[str] | None = None,
     chunk_rows: int = UNEMBED_ROW_CHUNK,
     ut_step: int | None = None,
     allow_dtype_mismatch: bool = False,
@@ -1343,6 +1345,10 @@ def audit_transplant(
                 proc_layers.append(li)
         if not proc_layers:
             raise ValueError("procrustes_layers is empty")
+    if procrustes_train_texts is not None and isinstance(procrustes_train_texts, (str, bytes)):
+        raise TypeError("procrustes_train_texts must be a sequence of strings, not a bare str or bytes")
+    if procrustes_test_texts is not None and isinstance(procrustes_test_texts, (str, bytes)):
+        raise TypeError("procrustes_test_texts must be a sequence of strings, not a bare str or bytes")
     tp = list(DEFAULT_TARGET_PROMPTS) if target_prompts is None else list(target_prompts)
     bt = heldout_passages(0) if base_texts is None else list(base_texts)
     warnings: list[str] = []
@@ -1557,6 +1563,8 @@ def audit_transplant(
         proc = layerwise_procrustes_profile(
             h_base,
             h_target,
+            train_texts=procrustes_train_texts,
+            test_texts=procrustes_test_texts,
             layers=proc_layers,
             n_permutations=procrustes_permutations,
             ut_step=ut_step,

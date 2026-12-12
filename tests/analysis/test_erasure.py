@@ -204,6 +204,10 @@ def test_erasure_equality_check_compiled_vs_hook_and_post_mlp_caveat(family):
     assert isinstance(eq, ErasureEqualityResult)
     assert eq.equal is True, (family, eq.mlp_hook_max_abs_diff)
     assert eq.mlp_hook_max_abs_diff < 1e-11
+    assert eq.mlp_hook_kl < 1e-12
+    assert eq.mlp_hook_top1_agree == pytest.approx(1.0)
+    assert eq.distribution_equal is True
+    assert "matches the down_proj projection hook within tolerance" in eq.caveat
     assert eq.compiled_edit_effect > 1e-6
     assert eq.write_leakage_before > 1e-4
     assert eq.write_leakage_after < 1e-12
@@ -216,6 +220,49 @@ def test_erasure_equality_check_compiled_vs_hook_and_post_mlp_caveat(family):
         assert eq.has_post_mlp_norm is False
         assert eq.warnings == []
     json.dumps(eq.to_dict(), allow_nan=False)
+
+
+def test_erasure_equality_check_bf16_distribution_equal_and_honest_not_equal_caveat(monkeypatch: pytest.MonkeyPatch):
+    import assay.analysis.erasure as erasure_mod
+
+    texts = ["The river rose over its banks today.", "A small creek feeds the lake below.."]
+    h = tiny_model("qwen3", dtype="bfloat16", n_layers=4, d_model=64, d_mlp=256)
+    g = torch.Generator().manual_seed(19)
+    u = torch.randn(h.d_model, generator=g, dtype=torch.float64)
+    u = u / torch.linalg.vector_norm(u)
+
+    eq_bf16 = erasure_equality_check(h, 1, u, texts, strength=1.0)
+    assert eq_bf16.restored is True
+    assert eq_bf16.mlp_hook_kl >= 0.0 and eq_bf16.mlp_hook_kl <= 0.01
+    assert 0.0 <= eq_bf16.mlp_hook_top1_agree <= 1.0
+    assert eq_bf16.write_leakage_after <= 0.02 * max(eq_bf16.write_leakage_before, 1e-12)
+    assert eq_bf16.distribution_equal is True
+
+    # At strength=0.0, raw logits match identically (equal=True) while write leakage is not reduced -> distribution_equal=False
+    eq_zero = erasure_equality_check(h, 1, u, texts, strength=0.0)
+    assert eq_zero.equal is True and eq_zero.mlp_hook_max_abs_diff == 0.0
+    assert eq_zero.mlp_hook_kl == 0.0 and eq_zero.mlp_hook_top1_agree == 1.0
+    assert eq_zero.distribution_equal is False
+
+    # Honest not-equal case: raw-logit diff exceeds tolerance (e.g. BF16 ~2-ULP drift with large unembedding scale)
+    # while KL <= 0.01, top-1 agreement stays high, and >=98% write leakage is eliminated.
+    with torch.no_grad():
+        h.adapter.lm_head().weight.mul_(32.0)
+    eq_exceed = erasure_equality_check(h, 1, u, texts, strength=1.0)
+    if eq_exceed.equal:
+        # Guarantee we also test the strict not-equal branch deterministically if random tiny init stayed <= 0.05
+        monkeypatch.setattr(erasure_mod, "tolerance", lambda _dt: 1e-12)
+        eq_exceed = erasure_equality_check(h, 1, u, texts, strength=1.0)
+    assert eq_exceed.equal is False
+    assert eq_exceed.restored is True
+    assert eq_exceed.distribution_equal is True
+    assert "exceeds raw-logit tolerance" in eq_exceed.caveat
+    assert "matches the down_proj projection hook within tolerance" not in eq_exceed.caveat
+    assert "KL " in eq_exceed.caveat and "top-1 agreement " in eq_exceed.caveat
+    payload = eq_exceed.to_dict()
+    assert payload["equal"] is False and payload["distribution_equal"] is True
+    assert isinstance(payload["mlp_hook_kl"], float) and isinstance(payload["mlp_hook_top1_agree"], float)
+    json.dumps(payload, allow_nan=False)
 
 
 def test_erasure_public_exports():

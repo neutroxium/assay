@@ -934,6 +934,43 @@ def test_audit_transplant_with_procrustes_geometry():
         with pytest.raises(err_cls):
             T.audit_transplant(b, t, **{**FAST, "run_procrustes": True, "procrustes_layers": bad_layers})
 
+    # Custom compact procrustes_train_texts and procrustes_test_texts forward cleanly and match direct profile
+    from assay.analysis.procrustes import layerwise_procrustes_profile
+
+    custom_tr = ["Alpha beta gamma delta.", "Epsilon zeta eta theta."]
+    custom_te = ["Iota kappa lambda mu.", "Nu xi omicron pi.", "Rho sigma tau upsilon."]
+    r_custom = T.audit_transplant(
+        b,
+        t,
+        **{
+            **FAST,
+            "run_neuron_transplant": False,
+            "run_depth_quartiles": False,
+            "run_necessity": False,
+            "run_procrustes": True,
+            "procrustes_permutations": 4,
+            "procrustes_layers": [1, 2],
+            "procrustes_train_texts": custom_tr,
+            "procrustes_test_texts": custom_te,
+        },
+    )
+    direct_prof = layerwise_procrustes_profile(
+        b,
+        t,
+        train_texts=custom_tr,
+        test_texts=custom_te,
+        layers=[1, 2],
+        n_permutations=4,
+        seed=FAST.get("seed", 0),
+    )
+    assert r_custom.procrustes is not None
+    assert r_custom.procrustes.n_train_passages == 2 and r_custom.procrustes.n_test_passages == 3
+    assert r_custom.procrustes.to_dict() == direct_prof.to_dict()
+    with pytest.raises(TypeError, match="procrustes_train_texts"):
+        T.audit_transplant(b, t, **{**FAST, "run_procrustes": True, "procrustes_train_texts": "bare-string"})
+    with pytest.raises(TypeError, match="procrustes_test_texts"):
+        T.audit_transplant(b, t, **{**FAST, "run_procrustes": True, "procrustes_test_texts": "bare-string"})
+
 
 def test_domain_sliced_scoring_with_prompt_domains():
     b, t = _pair()
