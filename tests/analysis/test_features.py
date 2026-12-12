@@ -204,6 +204,180 @@ def test_load_sae_security_boundary_rejections(tmp_path: Path):
             load_sae(bad_src)
 
 
+def test_load_sae_rejects_unsupported_architecture_and_activation(tmp_path: Path):
+    base_dir = tmp_path / "arch_check"
+    base_dir.mkdir()
+    save_file(
+        {
+            "W_enc": torch.randn(32, 16, dtype=torch.float32),
+            "W_dec": torch.randn(16, 32, dtype=torch.float32),
+            "b_enc": torch.zeros(32, dtype=torch.float32),
+            "b_dec": torch.zeros(16, dtype=torch.float32),
+        },
+        str(base_dir / "sae_weights.safetensors"),
+    )
+
+    for bad_cfg in (
+        {"layer": 0, "architecture": "gated"},
+        {"layer": 0, "architecture": "transcoder"},
+        {"layer": 0, "architecture": "standard"},
+        {"layer": 0, "architecture": "gated", "activation": "relu"},
+        {"layer": 0, "activation": "gelu"},
+        {"layer": 0, "activation": "unknown_variant"},
+        {"layer": 0, "activation": ""},
+        {"layer": 0, "activation": 123},
+        {"layer": 0, "architecture": "relu", "activation": "topk", "k": 4},
+    ):
+        (base_dir / "cfg.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+        with pytest.raises(ValueError, match="unsupported|conflicting"):
+            load_sae(base_dir)
+
+    # Valid aliases ("top_k", "jump_relu") remain accepted
+    (base_dir / "cfg.json").write_text(
+        json.dumps({"layer": 0, "activation": "top_k", "k": 4}),
+        encoding="utf-8",
+    )
+    loaded = load_sae(base_dir)
+    assert loaded.activation == "topk" and loaded.k == 4
+
+
+def test_load_sae_validates_declared_dims_all_branches_including_square(tmp_path: Path):
+    # Square matrix (16x16) MUST reject declared d_in / d_sae mismatches
+    sq_dir = tmp_path / "sq_dim_check"
+    sq_dir.mkdir()
+    save_file(
+        {
+            "W_enc": torch.eye(16, dtype=torch.float32),
+            "W_dec": torch.eye(16, dtype=torch.float32),
+            "b_enc": torch.zeros(16, dtype=torch.float32),
+            "b_dec": torch.zeros(16, dtype=torch.float32),
+        },
+        str(sq_dir / "sae_weights.safetensors"),
+    )
+    for bad_cfg in (
+        {"layer": 0, "activation": "relu", "weight_layout": "col_feature", "d_in": 8, "d_sae": 16},
+        {"layer": 0, "activation": "relu", "weight_layout": "col_feature", "d_in": 16, "d_sae": 32},
+        {"layer": 0, "activation": "relu", "weight_layout": "col_feature", "d_model": 12},
+        {"layer": 0, "activation": "relu", "weight_layout": "col_feature", "d_in": 16, "d_model": 8},
+        {"layer": 0, "activation": "relu", "weight_layout": "col_feature", "d_in": True},
+    ):
+        (sq_dir / "cfg.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_sae(sq_dir)
+
+    # Matching square dims succeed
+    (sq_dir / "cfg.json").write_text(
+        json.dumps({"layer": 0, "activation": "relu", "weight_layout": "col_feature", "d_in": 16, "d_sae": 16}),
+        encoding="utf-8",
+    )
+    ok_sq = load_sae(sq_dir)
+    assert ok_sq.d_model == 16 and ok_sq.d_sae == 16
+
+    # Non-square matrix without biases MUST also reject wrong declared d_in / d_sae
+    rect_dir = tmp_path / "rect_dim_check"
+    rect_dir.mkdir()
+    save_file(
+        {
+            "encoder.weight": torch.randn(32, 16, dtype=torch.float32),
+            "decoder.weight": torch.randn(16, 32, dtype=torch.float32),
+        },
+        str(rect_dir / "sae_weights.safetensors"),
+    )
+    for bad_cfg in (
+        {"layer": 0, "activation": "relu", "d_in": 12, "d_sae": 32},
+        {"layer": 0, "activation": "relu", "d_in": 16, "d_sae": 64},
+        {"layer": 0, "activation": "relu", "d_in": 16, "d_sae": 16},
+    ):
+        (rect_dir / "cfg.json").write_text(json.dumps(bad_cfg), encoding="utf-8")
+        with pytest.raises(ValueError):
+            load_sae(rect_dir)
+
+
+def test_load_sae_strict_apply_b_dec_to_input_parsing(tmp_path: Path):
+    d = tmp_path / "bool_parse"
+    d.mkdir()
+    save_file(
+        {
+            "W_enc": torch.randn(24, 12, dtype=torch.float32),
+            "W_dec": torch.randn(12, 24, dtype=torch.float32),
+            "b_enc": torch.zeros(24, dtype=torch.float32),
+            "b_dec": torch.zeros(12, dtype=torch.float32),
+        },
+        str(d / "sae_weights.safetensors"),
+    )
+    for raw_val, expected in (
+        (False, False),
+        (True, True),
+        ("false", False),
+        ("False", False),
+        ("0", False),
+        ("no", False),
+        ("true", True),
+        ("TRUE", True),
+        ("1", True),
+        ("yes", True),
+    ):
+        (d / "cfg.json").write_text(
+            json.dumps({"layer": 0, "activation": "relu", "apply_b_dec_to_input": raw_val}),
+            encoding="utf-8",
+        )
+        loaded = load_sae(d)
+        assert loaded.apply_b_dec_to_input is expected, (raw_val, loaded.apply_b_dec_to_input)
+
+    for bad_val in ("maybe", "", "2", 1, 0, ["false"]):
+        (d / "cfg.json").write_text(
+            json.dumps({"layer": 0, "activation": "relu", "apply_b_dec_to_input": bad_val}),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="apply_b_dec_to_input"):
+            load_sae(d)
+
+
+def test_load_sae_expected_sha256_and_config_provenance_binding(tmp_path: Path):
+    h = tiny_model("qwen3", seed=9, n_layers=2, d_model=16, d_mlp=32, dtype="float32")
+    sae = tiny_sae(h, layer=0, n_features=32, activation="relu", seed=3)
+    d = tmp_path / "prov_sae"
+    wts_path = save_sae(sae, d, layout="col_feature")
+    true_sha = hashlib.sha256(wts_path.read_bytes()).hexdigest()
+
+    # Exact expected_sha256 passes (case-insensitive)
+    loaded_ok = load_sae(d, expected_sha256=true_sha.upper())
+    assert loaded_ok.sha256 == true_sha
+    assert len(loaded_ok.config_sha256) == 64
+    assert len(loaded_ok.provenance_sha256) == 64
+
+    # Mismatched or malformed expected_sha256 fails closed
+    wrong_sha = ("0" if true_sha[0] != "0" else "1") + true_sha[1:]
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        load_sae(d, expected_sha256=wrong_sha)
+    with pytest.raises(ValueError, match="64-character hex"):
+        load_sae(d, expected_sha256="not-a-sha")
+
+    # Different configs on IDENTICAL weight bytes MUST yield distinct config_sha256 and provenance_sha256
+    cfg_orig = json.loads((d / "cfg.json").read_text(encoding="utf-8"))
+    cfg_bdec = dict(cfg_orig, apply_b_dec_to_input=True)
+    (d / "cfg.json").write_text(json.dumps(cfg_bdec), encoding="utf-8")
+    loaded_bdec = load_sae(d, expected_sha256=true_sha)
+    assert loaded_bdec.sha256 == loaded_ok.sha256
+    assert loaded_bdec.config_sha256 != loaded_ok.config_sha256
+    assert loaded_bdec.provenance_sha256 != loaded_ok.provenance_sha256
+
+    cfg_topk = dict(cfg_orig, activation="topk", k=4)
+    (d / "cfg.json").write_text(json.dumps(cfg_topk), encoding="utf-8")
+    loaded_topk = load_sae(d, expected_sha256=true_sha)
+    assert loaded_topk.sha256 == loaded_ok.sha256
+    assert loaded_topk.provenance_sha256 not in {loaded_ok.provenance_sha256, loaded_bdec.provenance_sha256}
+
+    # Identical config on DIFFERENT weight bytes shares config_sha256 but has distinct provenance_sha256
+    sae2 = tiny_sae(h, layer=0, n_features=32, activation="relu", seed=4)
+    d2 = tmp_path / "prov_sae_2"
+    save_sae(sae2, d2, layout="col_feature")
+    loaded_other_wts = load_sae(d2)
+    assert loaded_other_wts.sha256 != loaded_ok.sha256
+    assert loaded_other_wts.config_sha256 == loaded_ok.config_sha256
+    assert loaded_other_wts.provenance_sha256 != loaded_ok.provenance_sha256
+
+
 @pytest.mark.parametrize("activation", ("relu", "topk", "jumprelu"))
 def test_sae_error_term_preserving_ablation_identity_float64(activation: str):
     h = tiny_model("qwen3", seed=3, n_layers=2, d_model=24, d_mlp=48, dtype="float64")

@@ -8,6 +8,8 @@ Zero-dependency pure-PyTorch + NumPy + safetensors implementation:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 import json
 import math
 import os
@@ -78,6 +80,90 @@ _W_DEC_KEYS = ("W_dec", "decoder.weight", "w_dec", "dec.weight")
 _B_DEC_KEYS = ("b_dec", "decoder.bias", "b_d", "dec.bias")
 _THRESH_KEYS = ("threshold", "jumprelu.threshold", "activation_fn.threshold")
 _LOG_THRESH_KEYS = ("log_threshold", "jumprelu.log_threshold")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_SAE_ACTIVATION_ALIASES: dict[str, str] = {
+    "relu": "relu",
+    "topk": "topk",
+    "top_k": "topk",
+    "top-k": "topk",
+    "jumprelu": "jumprelu",
+    "jump_relu": "jumprelu",
+    "jump-relu": "jumprelu",
+}
+_VALID_WEIGHT_LAYOUTS = frozenset(
+    {"col_feature", "linear", "canonical", "assay", "row_feature", "saelens", "gemma_scope"}
+)
+
+
+def _sae_canonical_config(
+    *,
+    activation: str,
+    k: int | None,
+    d_in: int,
+    d_sae: int,
+    layer: int,
+    dtype: str,
+    apply_b_dec_to_input: bool,
+    has_threshold: bool,
+    weight_layout: str | None = None,
+) -> dict[str, Any]:
+    cfg_canon: dict[str, Any] = {
+        "activation": activation,
+        "apply_b_dec_to_input": apply_b_dec_to_input,
+        "d_in": d_in,
+        "d_sae": d_sae,
+        "dtype": dtype,
+        "has_threshold": has_threshold,
+        "k": k,
+        "layer": layer,
+    }
+    if weight_layout is not None:
+        cfg_canon["weight_layout"] = weight_layout
+    return cfg_canon
+
+
+def _compute_sae_provenance(canonical_cfg: dict[str, Any], weight_sha256: str) -> tuple[str, str]:
+    canon_cfg_json = json.dumps(canonical_cfg, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    config_sha256 = hashlib.sha256(canon_cfg_json.encode("utf-8")).hexdigest()
+    prov_payload = {
+        "config_sha256": config_sha256,
+        "weight_sha256": weight_sha256,
+    }
+    prov_json = json.dumps(prov_payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    provenance_sha256 = hashlib.sha256(prov_json.encode("utf-8")).hexdigest()
+    return config_sha256, provenance_sha256
+
+
+def _parse_strict_bool(value: Any, name: str, *, default: bool = False) -> bool:
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes"):
+            return True
+        if low in ("false", "0", "no"):
+            return False
+    raise ValueError(f"{name} must be a bool or 'true'/'false'/'1'/'0'/'yes'/'no', got {value!r}")
+
+
+def _parse_cfg_dim(cfg: dict[str, Any], keys: tuple[str, ...], label: str) -> int | None:
+    seen: list[tuple[str, int]] = []
+    for key in keys:
+        if key not in cfg or cfg[key] is None:
+            continue
+        val = cfg[key]
+        if isinstance(val, bool) or not isinstance(val, int) or val < 1:
+            raise ValueError(f"SAE config {key!r} must be a positive integer, got {val!r}")
+        seen.append((key, int(val)))
+    if not seen:
+        return None
+    distinct = {v for _, v in seen}
+    if len(distinct) > 1:
+        raise ValueError(f"conflicting SAE config {label} declarations: {seen}")
+    return seen[0][1]
 
 
 def _validate_finite_tensor(t: torch.Tensor, name: str, expected_ndim: int) -> torch.Tensor:
@@ -111,6 +197,8 @@ class SAEWeights:
     sha256: str = ""
     dtype: str = "float32"
     apply_b_dec_to_input: bool = False
+    config_sha256: str = ""
+    provenance_sha256: str = ""
 
     def __post_init__(self) -> None:
         self.W_enc = _validate_finite_tensor(self.W_enc, "W_enc", 2)
@@ -166,6 +254,24 @@ class SAEWeights:
         if not isinstance(self.apply_b_dec_to_input, bool):
             raise TypeError(f"apply_b_dec_to_input must be bool, got {type(self.apply_b_dec_to_input).__name__}")
         self.dtype = str(self.W_dec.dtype).replace("torch.", "")
+        if not self.config_sha256 or not self.provenance_sha256:
+            cfg_sha, prov_sha = _compute_sae_provenance(
+                _sae_canonical_config(
+                    activation=self.activation,
+                    k=self.k,
+                    d_in=d_model,
+                    d_sae=d_sae,
+                    layer=self.layer,
+                    dtype=self.dtype,
+                    apply_b_dec_to_input=self.apply_b_dec_to_input,
+                    has_threshold=(self.threshold is not None),
+                ),
+                self.sha256,
+            )
+            if not self.config_sha256:
+                self.config_sha256 = cfg_sha
+            if not self.provenance_sha256:
+                self.provenance_sha256 = prov_sha
 
     @property
     def d_sae(self) -> int:
@@ -268,23 +374,40 @@ def _parse_layer_from_cfg(cfg: dict[str, Any]) -> int | None:
 
 
 def _parse_activation_from_cfg(cfg: dict[str, Any], has_threshold: bool) -> tuple[str, int | None]:
-    raw_act = cfg.get("activation") or cfg.get("activation_fn") or cfg.get("architecture")
     k_val = cfg.get("k")
     if k_val is None:
         k_val = cfg.get("top_k")
     act_kw = cfg.get("activation_fn_kwargs")
     if k_val is None and isinstance(act_kw, dict):
         k_val = act_kw.get("k", act_kw.get("top_k"))
-    k_int = int(k_val) if isinstance(k_val, int) and not isinstance(k_val, bool) else None
+    if k_val is not None:
+        if isinstance(k_val, bool) or not isinstance(k_val, int) or int(k_val) < 1:
+            raise ValueError(f"SAE config k/top_k must be a positive integer, got {k_val!r}")
+        k_int: int | None = int(k_val)
+    else:
+        k_int = None
 
-    if isinstance(raw_act, str):
-        low = raw_act.strip().lower()
-        if "jump" in low:
-            return "jumprelu", k_int
-        if "topk" in low or "top_k" in low or "top-k" in low:
-            return "topk", k_int
-        if "relu" in low or low in ("standard", "gated"):
-            return "relu", k_int
+    parsed: list[tuple[str, str]] = []
+    for key in ("architecture", "activation", "activation_fn"):
+        if key not in cfg or cfg[key] is None:
+            continue
+        val = cfg[key]
+        if not isinstance(val, str) or not val.strip():
+            raise ValueError(f"unsupported SAE {key} {val!r}; expected one of {SAE_ACTIVATIONS}")
+        low = val.strip().lower()
+        canon = _SAE_ACTIVATION_ALIASES.get(low)
+        if canon is None:
+            raise ValueError(
+                f"unsupported SAE {key} {val!r}; only {SAE_ACTIVATIONS} are supported "
+                "(gated, transcoder, and custom architectures are refused rather than silently treated as ReLU)"
+            )
+        parsed.append((key, canon))
+
+    if parsed:
+        distinct = {v for _, v in parsed}
+        if len(distinct) > 1:
+            raise ValueError(f"conflicting SAE architecture/activation fields in config: {parsed}")
+        return parsed[0][1], k_int
     if has_threshold:
         return "jumprelu", k_int
     if k_int is not None:
@@ -420,17 +543,30 @@ def _normalize_sae_matrices(
     _validate_finite_tensor(w_enc, w_enc_key, 2)
     _validate_finite_tensor(w_dec, w_dec_key, 2)
 
-    cfg_d_model = cfg.get("d_model", cfg.get("d_in"))
-    cfg_d_sae = cfg.get("d_sae", cfg.get("dict_size", cfg.get("n_features")))
-    layout = cfg.get("weight_layout") or cfg.get("convention")
-    if isinstance(layout, str):
-        layout = layout.strip().lower()
+    cfg_d_model = _parse_cfg_dim(cfg, ("d_model", "d_in"), "d_in/d_model")
+    cfg_d_sae = _parse_cfg_dim(cfg, ("d_sae", "dict_size", "n_features"), "d_sae")
+    raw_layout = cfg.get("weight_layout") if "weight_layout" in cfg else cfg.get("convention")
+    layout: str | None = None
+    if raw_layout is not None:
+        if not isinstance(raw_layout, str) or raw_layout.strip().lower() not in _VALID_WEIGHT_LAYOUTS:
+            raise ValueError(
+                f"unsupported SAE weight_layout/convention {raw_layout!r}; expected one of {sorted(_VALID_WEIGHT_LAYOUTS)}"
+            )
+        layout = raw_layout.strip().lower()
 
     if w_enc.shape[0] == w_enc.shape[1] and w_dec.shape[0] == w_dec.shape[1]:
         # Ambiguous square shape (d_sae == d_model): require an explicit convention
         if w_enc.shape[0] != w_dec.shape[0]:
             raise ValueError(f"incompatible square SAE weight shapes: {tuple(w_enc.shape)} vs {tuple(w_dec.shape)}")
         d_sae = d_model = int(w_enc.shape[0])
+        if cfg_d_model is not None and cfg_d_model != d_model:
+            raise ValueError(
+                f"config d_in/d_model={cfg_d_model} does not match square SAE weight shape {tuple(w_enc.shape)}"
+            )
+        if cfg_d_sae is not None and cfg_d_sae != d_sae:
+            raise ValueError(
+                f"config d_sae={cfg_d_sae} does not match square SAE weight shape {tuple(w_enc.shape)}"
+            )
         is_linear_keys = w_enc_key in ("encoder.weight", "enc.weight") and w_dec_key in (
             "decoder.weight",
             "dec.weight",
@@ -448,12 +584,23 @@ def _normalize_sae_matrices(
             )
     else:
         # Determine (d_sae, d_model) from explicit config, biases, or matrix orientation
-        d_sae_hint: int | None = (
-            int(cfg_d_sae) if isinstance(cfg_d_sae, int) and not isinstance(cfg_d_sae, bool) else None
-        )
-        d_model_hint: int | None = (
-            int(cfg_d_model) if isinstance(cfg_d_model, int) and not isinstance(cfg_d_model, bool) else None
-        )
+        dims_enc = {int(w_enc.shape[0]), int(w_enc.shape[1])}
+        dims_dec = {int(w_dec.shape[0]), int(w_dec.shape[1])}
+        if dims_enc != dims_dec:
+            raise ValueError(f"W_enc shape {tuple(w_enc.shape)} and W_dec shape {tuple(w_dec.shape)} are incompatible")
+        if cfg_d_model is not None and cfg_d_model not in dims_enc:
+            raise ValueError(
+                f"config d_in/d_model={cfg_d_model} does not match SAE weight shapes "
+                f"W_enc={tuple(w_enc.shape)}, W_dec={tuple(w_dec.shape)}"
+            )
+        if cfg_d_sae is not None and cfg_d_sae not in dims_enc:
+            raise ValueError(
+                f"config d_sae={cfg_d_sae} does not match SAE weight shapes "
+                f"W_enc={tuple(w_enc.shape)}, W_dec={tuple(w_dec.shape)}"
+            )
+
+        d_sae_hint: int | None = cfg_d_sae
+        d_model_hint: int | None = cfg_d_model
         if b_enc is not None:
             _validate_finite_tensor(b_enc, "b_enc", 1)
             if d_sae_hint is not None and b_enc.shape[0] != d_sae_hint:
@@ -464,11 +611,6 @@ def _normalize_sae_matrices(
             if d_model_hint is not None and b_dec.shape[0] != d_model_hint:
                 raise ValueError(f"b_dec length {b_dec.shape[0]} disagrees with config d_model={d_model_hint}")
             d_model_hint = int(b_dec.shape[0])
-
-        dims_enc = {int(w_enc.shape[0]), int(w_enc.shape[1])}
-        dims_dec = {int(w_dec.shape[0]), int(w_dec.shape[1])}
-        if dims_enc != dims_dec:
-            raise ValueError(f"W_enc shape {tuple(w_enc.shape)} and W_dec shape {tuple(w_dec.shape)} are incompatible")
 
         if d_sae_hint is None and d_model_hint is not None and d_model_hint in dims_enc:
             other = [d for d in dims_enc if d != d_model_hint]
@@ -568,19 +710,31 @@ def load_sae(
     k: int | None = None,
     revision: str | None = None,
     cache_dir: str | None = None,
+    expected_sha256: str | None = None,
 ) -> SAEWeights:
     """Load an SAE in pure safetensors format under Assay's exact untrusted-source security boundary.
 
     Enforces :func:`assay.core.model.normalize_model_source`, refuses pickled ``.bin``/``.pt`` files unconditionally,
     caps ``cfg.json``/``config.json`` at 2 MiB regular files, preflights the safetensors header against the 100 MiB
-    limit, normalizes common weight naming and transpose conventions, and records the exact file SHA-256 digest.
+    limit, validates ``expected_sha256`` fail-closed before reading tensors, strictly validates architecture/dimensions/
+    booleans, and binds canonical config + weight SHA-256 into ``config_sha256`` and ``provenance_sha256``.
     """
     from safetensors.torch import load_file
+
+    exp_sha: str | None = None
+    if expected_sha256 is not None:
+        if not isinstance(expected_sha256, str):
+            raise ValueError(f"expected_sha256 must be a 64-character hex string, got {type(expected_sha256).__name__}")
+        exp_sha = expected_sha256.strip().lower()
+        if not _SHA256_HEX_RE.match(exp_sha):
+            raise ValueError(f"expected_sha256 must be a 64-character hex SHA-256 digest, got {expected_sha256!r}")
 
     wts_path, cfg_path, canon_src = _resolve_sae_files(source, revision=revision, cache_dir=cache_dir)
     cfg = _read_json(cfg_path, cfg_path.name) if cfg_path is not None else {}
 
     sha = _sha256(wts_path)
+    if exp_sha is not None and not hmac.compare_digest(sha.lower(), exp_sha):
+        raise ValueError(f"SAE weight SHA-256 mismatch for {wts_path.name!r}: expected {exp_sha}, got {sha}")
     tensors = load_file(str(wts_path), device="cpu")
     if not tensors:
         raise ValueError(f"SAE safetensors file {wts_path.name!r} holds no tensors")
@@ -616,7 +770,12 @@ def load_sae(
         _validate_finite_tensor(threshold, "exp(log_threshold)", 1)
 
     cfg_act, cfg_k = _parse_activation_from_cfg(cfg, has_threshold=(threshold is not None))
-    eff_act = activation.strip().lower() if isinstance(activation, str) else cfg_act
+    if activation is not None:
+        if not isinstance(activation, str) or activation.strip().lower() not in SAE_ACTIVATIONS:
+            raise ValueError(f"activation must be one of {SAE_ACTIVATIONS}, got {activation!r}")
+        eff_act = activation.strip().lower()
+    else:
+        eff_act = cfg_act
     if eff_act not in SAE_ACTIVATIONS:
         raise ValueError(f"activation must be one of {SAE_ACTIVATIONS}, got {eff_act!r}")
     eff_k = k if k is not None else cfg_k
@@ -627,7 +786,24 @@ def load_sae(
     if eff_layer is None:
         raise ValueError("SAE layer could not be inferred from cfg.json; pass layer=... explicitly")
 
-    apply_b_dec = bool(cfg.get("apply_b_dec_to_input", False))
+    apply_b_dec = _parse_strict_bool(cfg.get("apply_b_dec_to_input"), "apply_b_dec_to_input", default=False)
+    raw_layout = cfg.get("weight_layout") if "weight_layout" in cfg else cfg.get("convention")
+    layout_norm = raw_layout.strip().lower() if isinstance(raw_layout, str) else None
+    dtype_str = str(w_dec.dtype).replace("torch.", "")
+    cfg_sha, prov_sha = _compute_sae_provenance(
+        _sae_canonical_config(
+            activation=eff_act,
+            k=eff_k,
+            d_in=int(w_enc.shape[1]),
+            d_sae=int(w_enc.shape[0]),
+            layer=int(eff_layer),
+            dtype=dtype_str,
+            apply_b_dec_to_input=apply_b_dec,
+            has_threshold=(threshold is not None),
+            weight_layout=layout_norm,
+        ),
+        sha,
+    )
     return SAEWeights(
         W_enc=w_enc,
         b_enc=b_enc,
@@ -639,8 +815,10 @@ def load_sae(
         threshold=threshold,
         source=canon_src,
         sha256=sha,
-        dtype=str(w_dec.dtype).replace("torch.", ""),
+        dtype=dtype_str,
         apply_b_dec_to_input=apply_b_dec,
+        config_sha256=cfg_sha,
+        provenance_sha256=prov_sha,
     )
 
 
@@ -923,6 +1101,8 @@ class SAEFeatureAuditResult:
     seed: int
     warnings: list[str]
     caveat: str
+    sae_config_sha256: str = ""
+    sae_provenance_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
@@ -1274,6 +1454,8 @@ def audit_sae_feature(
         seed=seed_i,
         warnings=warnings,
         caveat=caveat,
+        sae_config_sha256=sae.config_sha256,
+        sae_provenance_sha256=sae.provenance_sha256,
     )
 
 
