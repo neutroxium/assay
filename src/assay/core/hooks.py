@@ -70,21 +70,27 @@ from .model import ModelHandle
 
 __all__ = [
     "NeuronRef",
+    "HeadRef",
     "Intervention",
+    "HeadIntervention",
     "ResidAdd",
     "ResidProjectOut",
     "record",
+    "record_heads",
     "record_residual",
     "intervene",
+    "intervene_heads",
     "count_hooks",
     "neuron_dose_scale",
     "suspended",
     "position_mask",
     "PositionGate",
     "POSITION_GATE_MODES",
+    "HEAD_MODES",
 ]
 
 MODES = ("add", "mul", "clamp", "mean", "project_out")
+HEAD_MODES = ("zero", "scale", "mean", "patch")
 POSITION_GATE_MODES = ("all_tokens", "prefix_only", "generation_only")
 
 
@@ -189,6 +195,70 @@ class NeuronRef:
         return Intervention(layer=self.layer, neuron=self.neuron, mode=mode, value=value, positions=positions)
 
 
+_HEAD_REF_RE = re.compile(
+    r"^\s*(?:(?P<model>[^\s]+)\s+)??L(?P<layer>\d+)(?:\s*[/:]\s*|\s+)?H(?P<head>\d+)\s*$",
+    re.ASCII,
+)
+
+
+@dataclass(frozen=True)
+class HeadRef:
+    """Identity of one attention head: ``HeadRef(model, layer, head)``.
+
+    ``str(ref)`` -> ``"L10 H3"``. Accepts ``"L10 H3"``, ``"L10H3"``, ``"L10/H3"``, ``"L10:H3"`` and optional
+    model prefix ``"Qwen/Qwen3-0.6B L10 H3"``.
+    """
+
+    model: str | None
+    layer: int
+    head: int
+
+    def __post_init__(self) -> None:
+        for name, val in (("layer", self.layer), ("head", self.head)):
+            if isinstance(val, bool) or not isinstance(val, (int, np.integer)) or int(val) < 0:
+                raise ValueError(f"{name} must be a non-negative integer, got {val!r}")
+        object.__setattr__(self, "layer", int(self.layer))
+        object.__setattr__(self, "head", int(self.head))
+
+    @property
+    def key(self) -> tuple[int, int]:
+        return (self.layer, self.head)
+
+    def __str__(self) -> str:
+        return f"L{self.layer} H{self.head}"
+
+    @classmethod
+    def parse(cls, s: str, model: str | None = None) -> HeadRef:
+        """Parse ``"L10 H3"``, ``"L10H3"``, ``"L10/H3"``, optionally prefixed by a model name."""
+        if not isinstance(s, str) or len(s) > 512:
+            raise ValueError(f"cannot parse head ref {s!r}; expected like 'L10 H3'")
+        m = _HEAD_REF_RE.match(s)
+        if not m:
+            raise ValueError(f"cannot parse head ref {s!r}; expected like 'L10 H3', 'L10H3', or 'L10/H3'")
+        return cls(
+            model=m.group("model") or model,
+            layer=int(m.group("layer")),
+            head=int(m.group("head")),
+        )
+
+    def intervention(
+        self,
+        mode: str = "zero",
+        value: float | None = None,
+        replacement: Any = None,
+        positions: Any = None,
+    ) -> HeadIntervention:
+        """Build a :class:`HeadIntervention` targeting this attention head."""
+        return HeadIntervention(
+            layer=self.layer,
+            head=self.head,
+            mode=mode,
+            value=value,
+            replacement=replacement,
+            positions=positions,
+        )
+
+
 # ------------------------------------------------------------------ interventions
 @dataclass
 class Intervention:
@@ -222,6 +292,49 @@ class Intervention:
         if torch.is_tensor(n):
             return [int(x) for x in n.flatten().tolist()]
         return [int(x) for x in n]
+
+
+@dataclass
+class HeadIntervention:
+    """Edit one attention head's activation slice at the ``o_proj`` input of ``layer``.
+
+    Modes:
+      * ``"zero"``: zeroes the head slice ``[..., h*d_h : (h+1)*d_h]``.
+      * ``"scale"``: multiplies the head slice by finite float ``value``.
+      * ``"mean"``: replaces the head slice with its mean over real tokens, or provided ``replacement`` vector ``[d_h]``.
+      * ``"patch"``: replaces the head slice with ``replacement`` (``[B, T, d_h]``, ``[B, d_h]``, or ``[d_h]``).
+
+    Supports ``positions`` (int, list of ints, bool mask, or :class:`PositionGate`).
+    """
+
+    layer: int
+    head: int
+    mode: str = "zero"
+    value: float | None = None
+    replacement: torch.Tensor | np.ndarray | Sequence[float] | None = None
+    positions: Any = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.layer, bool) or not isinstance(self.layer, (int, np.integer)) or int(self.layer) < 0:
+            raise ValueError(f"layer must be a non-negative integer, got {self.layer!r}")
+        if isinstance(self.head, bool) or not isinstance(self.head, (int, np.integer)) or int(self.head) < 0:
+            raise ValueError(f"head must be a non-negative integer, got {self.head!r}")
+        self.layer = int(self.layer)
+        self.head = int(self.head)
+        if self.mode not in HEAD_MODES:
+            raise ValueError(f"HeadIntervention.mode must be one of {HEAD_MODES}, got {self.mode!r}")
+        if self.mode == "scale":
+            if (
+                self.value is None
+                or isinstance(self.value, bool)
+                or not isinstance(self.value, (int, float, np.integer, np.floating))
+                or not math.isfinite(float(self.value))
+            ):
+                raise ValueError(f"mode='scale' requires a finite float value, got {self.value!r}")
+            self.value = float(self.value)
+        elif self.mode == "patch":
+            if self.replacement is None:
+                raise ValueError("mode='patch' requires a replacement tensor")
 
 
 @dataclass
@@ -459,6 +572,100 @@ def _apply(x: torch.Tensor, prep: _Prepared, pm: torch.Tensor | None) -> torch.T
     return x
 
 
+@dataclass
+class _PreparedHead:
+    layer: int
+    head: int
+    head_dim: int
+    mode: str
+    scale: float | None
+    replacement: torch.Tensor | None
+    positions: Any
+
+
+def _prepare_head(h: ModelHandle, iv: HeadIntervention) -> _PreparedHead:
+    if not 0 <= iv.layer < h.n_layers:
+        raise IndexError(f"HeadIntervention layer {iv.layer} out of range [0, {h.n_layers})")
+    # Raises a clear ValueError on hybrid linear-attention layers lacking o_proj
+    h.adapter.o_proj(iv.layer)
+    nh = h.adapter.n_heads(iv.layer)
+    if not 0 <= iv.head < nh:
+        raise IndexError(f"HeadIntervention head {iv.head} out of range [0, {nh}) at layer {iv.layer}")
+    hd = h.adapter.head_dim(iv.layer)
+    rep_t: torch.Tensor | None = None
+    if iv.replacement is not None:
+        raw = iv.replacement
+        if torch.is_tensor(raw):
+            rep_t = raw.detach()
+        else:
+            rep_t = torch.as_tensor(np.asarray(raw, dtype=np.float64))
+        if not bool(torch.isfinite(rep_t).all()):
+            raise ValueError("HeadIntervention.replacement must contain only finite values")
+        if iv.mode == "mean":
+            if rep_t.dim() != 1 or rep_t.shape[0] != hd:
+                raise ValueError(
+                    f"mode='mean' replacement must be 1-D of length head_dim={hd}, got {tuple(rep_t.shape)}"
+                )
+        elif iv.mode == "patch":
+            if rep_t.dim() not in (1, 2, 3) or rep_t.shape[-1] != hd:
+                raise ValueError(
+                    f"mode='patch' replacement must have shape [B, T, {hd}], [B, {hd}], or [{hd}], "
+                    f"got {tuple(rep_t.shape)}"
+                )
+    return _PreparedHead(
+        layer=iv.layer,
+        head=iv.head,
+        head_dim=hd,
+        mode=iv.mode,
+        scale=iv.value if iv.mode == "scale" else None,
+        replacement=rep_t,
+        positions=iv.positions,
+    )
+
+
+def _apply_head(h: ModelHandle, x3: torch.Tensor, pr: _PreparedHead, pm: torch.Tensor | None) -> torch.Tensor:
+    B, T = x3.shape[0], x3.shape[1]
+    sl = slice(pr.head * pr.head_dim, (pr.head + 1) * pr.head_dim)
+    cur = x3[:, :, sl]
+    if pr.mode == "zero":
+        new = torch.zeros_like(cur)
+    elif pr.mode == "scale":
+        assert pr.scale is not None
+        new = cur * pr.scale
+    elif pr.mode == "mean":
+        if pr.replacement is not None:
+            vec = pr.replacement.to(device=x3.device, dtype=x3.dtype).view(1, 1, pr.head_dim)
+        else:
+            full_mask, start = _window_mask(h, B, T, x3.device)
+            real = full_mask[:, start : start + T]
+            cur_hp = _hp(cur)
+            if bool(real.any()):
+                vec_hp = cur_hp[real].mean(dim=0)
+            else:
+                vec_hp = cur_hp.reshape(-1, pr.head_dim).mean(dim=0)
+            vec = vec_hp.to(dtype=x3.dtype).view(1, 1, pr.head_dim)
+        new = vec.expand_as(cur)
+    else:  # patch
+        assert pr.replacement is not None
+        rep = pr.replacement.to(device=x3.device, dtype=x3.dtype)
+        if rep.dim() == 3:
+            if rep.shape != cur.shape:
+                raise ValueError(f"HeadIntervention patch shape {tuple(rep.shape)} does not match {tuple(cur.shape)}")
+            new = rep
+        elif rep.dim() == 2:
+            if rep.shape != (B, pr.head_dim):
+                raise ValueError(
+                    f"HeadIntervention 2-D patch shape {tuple(rep.shape)} does not match (B={B}, head_dim={pr.head_dim})"
+                )
+            new = rep[:, None, :].expand_as(cur)
+        else:
+            new = rep[None, None, :].expand_as(cur)
+    if pm is not None:
+        new = torch.where(pm[..., None], new, cur)
+    x3[:, :, sl] = new
+    return x3
+
+
 def count_hooks(target: ModelHandle | torch.nn.Module) -> int:
     """Count all forward and backward PyTorch hooks currently registered on ``target`` (a ModelHandle or nn.Module).
 
@@ -478,32 +685,40 @@ def count_hooks(target: ModelHandle | torch.nn.Module) -> int:
 
 
 def _norm_items(items: Any) -> list:
-    if isinstance(items, (Intervention, ResidAdd, ResidProjectOut, NeuronRef)):
+    if isinstance(items, (Intervention, HeadIntervention, ResidAdd, ResidProjectOut, NeuronRef, HeadRef, str)):
         items = [items]
     out = []
     for it in items:
         if isinstance(it, NeuronRef):
             it = it.intervention()
-        if isinstance(it, str):
-            it = NeuronRef.parse(it).intervention()
-        if not isinstance(it, (Intervention, ResidAdd, ResidProjectOut)):
-            raise TypeError(f"intervene() takes Intervention / ResidAdd / ResidProjectOut / NeuronRef, got {type(it)}")
+        elif isinstance(it, HeadRef):
+            it = it.intervention()
+        elif isinstance(it, str):
+            if _HEAD_REF_RE.match(it):
+                it = HeadRef.parse(it).intervention()
+            else:
+                it = NeuronRef.parse(it).intervention()
+        if not isinstance(it, (Intervention, HeadIntervention, ResidAdd, ResidProjectOut)):
+            raise TypeError(
+                f"intervene() takes Intervention / HeadIntervention / ResidAdd / ResidProjectOut / NeuronRef / "
+                f"HeadRef, got {type(it)}"
+            )
         out.append(it)
     return out
 
 
 @contextmanager
 def intervene(h: ModelHandle, interventions: Any, store: Any = None) -> Iterator[ModelHandle]:
-    """Context manager applying neuron interventions and residual-stream edits.
+    """Context manager applying neuron, attention-head, and residual-stream edits.
 
-    ``interventions``: an Intervention / ResidAdd / ResidProjectOut / NeuronRef (or "L10 N7757 +1.3"
-    string, treated as an ``add`` of its value), or a list of them; any number of
-    layers and neurons. ``store``: ActivationStore (or ``{layer: means}``) for
-    ``mode="mean"`` without an explicit value. Yields ``h``.
+    ``interventions``: an Intervention / HeadIntervention / ResidAdd / ResidProjectOut / NeuronRef / HeadRef
+    (or ``"L10 N7757 +1.3"`` / ``"L10 H3"`` string), or a list of them; any number of layers, neurons, and heads.
+    ``store``: ActivationStore (or ``{layer: means}``) for ``mode="mean"`` without an explicit value. Yields ``h``.
     """
     items = _norm_items(interventions)
     p = next(h.model.parameters())
     by_layer: dict[int, list[_Prepared]] = {}
+    head_by_layer: dict[int, list[_PreparedHead]] = {}
     resid: dict[int, list[tuple[str, Any, Any]]] = {}
     from .norms import residual_unit
 
@@ -511,6 +726,8 @@ def intervene(h: ModelHandle, interventions: Any, store: Any = None) -> Iterator
     for it in items:
         if isinstance(it, Intervention):
             by_layer.setdefault(it.layer, []).append(_prepare(h, it, store))
+        elif isinstance(it, HeadIntervention):
+            head_by_layer.setdefault(it.layer, []).append(_prepare_head(h, it))
         elif isinstance(it, ResidAdd):
             if not 0 <= it.layer < h.n_layers:
                 raise IndexError(f"ResidAdd layer {it.layer} out of range [0, {h.n_layers})")
@@ -558,6 +775,22 @@ def intervene(h: ModelHandle, interventions: Any, store: Any = None) -> Iterator
 
         return pre_hook
 
+    def make_head_pre(preps: list[_PreparedHead]):
+        def pre_hook(module, args):
+            if _is_suspended(h) or not args:
+                return None
+            x = args[0]
+            B, T = (x.shape[0], x.shape[1]) if x.dim() == 3 else (1, x.shape[0])
+            x = x.clone()
+            x3 = x if x.dim() == 3 else x.unsqueeze(0)
+            for pr in preps:
+                pm = position_mask(h, pr.positions, B, T, x.device)
+                x3 = _apply_head(h, x3, pr, pm)
+            x = x3 if x.dim() == 3 else x3.squeeze(0)
+            return (x,) + tuple(args[1:])
+
+        return pre_hook
+
     def make_post(ops: list[tuple[str, Any, Any]]):
         def post_hook(module, args, output):
             if _is_suspended(h):
@@ -585,12 +818,21 @@ def intervene(h: ModelHandle, interventions: Any, store: Any = None) -> Iterator
     try:
         for layer, preps in by_layer.items():
             handles.append(h.adapter.down_proj(layer).register_forward_pre_hook(make_pre(preps), prepend=True))
+        for layer, preps in head_by_layer.items():
+            handles.append(h.adapter.o_proj(layer).register_forward_pre_hook(make_head_pre(preps), prepend=True))
         for layer, ops in resid.items():
             handles.append(h.adapter.layer(layer).register_forward_hook(make_post(ops), prepend=True))
         yield h
     finally:
         for hd in handles:
             hd.remove()
+
+
+@contextmanager
+def intervene_heads(h: ModelHandle, interventions: Any) -> Iterator[ModelHandle]:
+    """Context manager applying :class:`HeadIntervention` (or :class:`HeadRef`) edits; delegates to :func:`intervene`."""
+    with intervene(h, interventions) as handle:
+        yield handle
 
 
 # ------------------------------------------------------------------------ record
@@ -721,6 +963,104 @@ def record(
         res["logits"] = torch.cat(logits_all, 0)
     if sel is not None:
         res["positions"] = sel[1]
+    return res
+
+
+def record_heads(
+    h: ModelHandle,
+    texts: Any = None,
+    layers: Sequence[int] | int | None = None,
+    *,
+    inputs: Any = None,
+    attention_mask: torch.Tensor | None = None,
+    batch_size: int | None = None,
+    return_logits: bool = False,
+    stop_at_layer: bool = True,
+    dtype: torch.dtype | None = None,
+) -> dict[Any, Any]:
+    """Capture exact ``o_proj`` pre-hook inputs reshaped to ``[B, T, n_heads, head_dim]`` on CPU.
+
+    Preserves the model's native tensor dtype by default (e.g. float64 stays float64 for exact algebraic checks; pass
+    ``dtype=torch.float64`` to upcast). Accepts either ``texts`` (strings, token ids, or a BatchEncoding/dict) or an
+    explicit pre-tokenized ``inputs=`` dict/BatchEncoding. Padding positions are zeroed (matching :func:`record`).
+    Active interventions run first (registered with ``prepend=True``).
+    """
+    if texts is not None and inputs is not None:
+        raise ValueError("record_heads accepts either texts or inputs, not both")
+    src = inputs if inputs is not None else texts
+    if src is None:
+        raise ValueError("record_heads requires texts or inputs")
+    if h.adapter.loop_steps > 1:
+        raise ValueError(f"hooks.record_heads does not support looped models (loop_steps={h.adapter.loop_steps})")
+    if batch_size is not None and (isinstance(batch_size, bool) or not isinstance(batch_size, int) or batch_size < 1):
+        raise ValueError(f"batch_size must be a positive integer or None, got {batch_size!r}")
+
+    if layers is None:
+        layer_list = h.adapter.attn_layers()
+    elif isinstance(layers, (int, np.integer)):
+        layer_list = [int(layers)]
+    else:
+        layer_list = list(dict.fromkeys(int(l) for l in layers))
+    for l in layer_list:
+        if not 0 <= l < h.n_layers:
+            raise IndexError(f"layer {l} out of range [0, {h.n_layers})")
+        # Validate o_proj existence up front (clear ValueError on hybrid linear-attention layers)
+        h.adapter.o_proj(l)
+
+    batch = h._prepare(src, attention_mask)
+    ids, mask = batch["input_ids"], batch["attention_mask"]
+    pos_ids = h.position_ids_for(mask)
+    N = ids.shape[0]
+    bs = batch_size or N
+    dims = {l: (h.adapter.n_heads(l), h.adapter.head_dim(l)) for l in layer_list}
+    store: dict[int, list[torch.Tensor]] = {l: [] for l in layer_list}
+    logits_all: list[torch.Tensor] = []
+    stop_pre = max(layer_list) if (stop_at_layer and not return_logits and layer_list) else None
+    handles = []
+
+    def mk_pre(l: int):
+        nh, hd = dims[l]
+
+        def fn(module, args):
+            if not _is_suspended(h) and args:
+                x = args[0].detach()
+                if x.dim() == 2:
+                    x = x.unsqueeze(0)
+                t = x.reshape(x.shape[0], x.shape[1], nh, hd)
+                if dtype is not None:
+                    t = t.to(dtype=dtype)
+                store[l].append(t.cpu())
+                if l == stop_pre:
+                    raise _StopForward
+
+        return fn
+
+    try:
+        for l in layer_list:
+            handles.append(h.adapter.o_proj(l).register_forward_pre_hook(mk_pre(l)))
+        with torch.no_grad():
+            for s in range(0, N, bs):
+                kw = {} if pos_ids is None else {"position_ids": pos_ids[s : s + bs]}
+                try:
+                    out = h.model(input_ids=ids[s : s + bs], attention_mask=mask[s : s + bs], use_cache=False, **kw)
+                except _StopForward:
+                    continue
+                if return_logits:
+                    lg = out.logits.detach()
+                    if dtype is not None:
+                        lg = lg.to(dtype=dtype)
+                    logits_all.append(lg.cpu())
+    finally:
+        for hd in handles:
+            hd.remove()
+
+    m = mask.bool().cpu()
+    res: dict[Any, Any] = {"mask": m, "input_ids": ids.cpu(), "layers": layer_list}
+    for l in layer_list:
+        t = torch.cat(store[l], 0)
+        res[l] = t * m[:, :, None, None].to(t.dtype)
+    if return_logits:
+        res["logits"] = torch.cat(logits_all, 0)
     return res
 
 
