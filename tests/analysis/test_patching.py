@@ -6,7 +6,16 @@ import json
 
 import pytest
 
-from assay.analysis.patching import HeadEqualityResult, compile_head_edit, head_equality_check
+from assay.analysis.patching import (
+    PATCHING_PRESETS,
+    DLAResult,
+    HeadEqualityResult,
+    compile_head_edit,
+    direct_logit_attribution,
+    get_patching_preset,
+    head_equality_check,
+    resolve_target_foil_ids,
+)
 from assay.analysis.transplant import full_weights_sha256
 from assay.core.hooks import count_hooks
 from assay.core.testing import tiny_model
@@ -60,3 +69,94 @@ def test_compile_head_edit_restores_weights_on_exception_and_nonstandard_head_di
 
     eq = head_equality_check(h, layer=0, heads=[0, 2], texts=TEXTS_EQ, mode="zero")
     assert eq.equal is True and eq.restored is True and eq.max_abs_diff < 1e-11
+
+
+def test_patching_presets_and_token_resolution():
+    h = tiny_model("qwen3", n_layers=2, d_model=32, d_mlp=64, dtype="float32")
+    assert set(PATCHING_PRESETS) == {"ioi", "factual", "arithmetic", "syntax"}
+    for name in ("ioi", "factual", "arithmetic", "syntax"):
+        p = get_patching_preset(name)
+        assert p["name"] == name
+        assert len(p["clean_prompts"]) == 12
+        assert len(p["corrupt_prompts"]) == 12
+        assert len(p["targets"]) == 12
+        assert len(p["foils"]) == 12
+        resolved = resolve_target_foil_ids(h, p["targets"], p["foils"])
+        assert len(resolved.target_ids) == 12
+        assert all(t != f for t, f in zip(resolved.target_ids, resolved.foil_ids))
+
+    # Direct integer token IDs work with zero multi-token fallbacks
+    res_ids = resolve_target_foil_ids(h, [20, 21], [30, 31])
+    assert res_ids.target_ids == [20, 21] and res_ids.foil_ids == [30, 31]
+    assert res_ids.n_multi_token_fallbacks == 0 and res_ids.warnings == []
+
+    with pytest.raises(ValueError, match="unknown patching preset"):
+        get_patching_preset("nonexistent")
+    with pytest.raises(ValueError, match="identical token id"):
+        resolve_target_foil_ids(h, [20], [20])
+
+
+@pytest.mark.parametrize("family", ("gpt2", "gpt_neox"))
+def test_dla_exact_reconstruction_below_1e10_float64(family: str):
+    """Pre-norm LayerNorm families reconstruct exact logit diff to < 1e-10 in float64."""
+    h = tiny_model(family, n_layers=3, d_model=64, d_mlp=128, dtype="float64")
+    preset = get_patching_preset("arithmetic")
+    hooks_before = count_hooks(h)
+    res = direct_logit_attribution(
+        h,
+        preset["clean_prompts"][:4],
+        preset["targets"][:4],
+        preset["foils"][:4],
+        preset="arithmetic",
+    )
+    assert isinstance(res, DLAResult)
+    assert count_hooks(h) == hooks_before
+    assert res.patch_mode == "dla"
+    assert res.reconstruction_max_abs_err < 1e-10, (family, res.reconstruction_max_abs_err)
+    assert res.residual_reconstruction_max_abs_err < 1e-12, (family, res.residual_reconstruction_max_abs_err)
+    assert abs(res.exact_logit_diff - res.reconstructed_logit_diff) < 1e-10
+    assert len(res.head_attributions) == 3 and len(res.head_attributions[0]) == 4
+    assert len(res.mlp_attributions) == 3
+    assert len(res.top_positive_heads) == 8 and len(res.top_negative_heads) == 8
+    assert res.top_positive_heads[0].attribution >= res.top_positive_heads[-1].attribution
+    assert res.top_negative_heads[0].attribution <= res.top_negative_heads[-1].attribution
+    d = res.to_dict()
+    assert d["kind"] == "patch"
+    json.dumps(d, allow_nan=False)
+
+
+@pytest.mark.parametrize("family", ("qwen3", "llama", "gemma"))
+def test_dla_prenorm_rmsnorm_exact_residual_and_tight_logit_reconstruction(family: str):
+    """Pre-norm RMSNorm families reconstruct residual stream to < 1e-12 (logit err bounded by HF RMSNorm fp32 cast)."""
+    extra = {"head_dim": 24} if family == "qwen3" else {}
+    h = tiny_model(family, n_layers=2, d_model=64, d_mlp=128, dtype="float64", **extra)
+    preset = get_patching_preset("factual")
+    res = direct_logit_attribution(
+        h,
+        preset["clean_prompts"][:4],
+        preset["targets"][:4],
+        preset["foils"][:4],
+        preset="factual",
+    )
+    assert res.residual_reconstruction_max_abs_err < 1e-12, (family, res.residual_reconstruction_max_abs_err)
+    assert res.reconstruction_max_abs_err < 1e-5, (family, res.reconstruction_max_abs_err)
+    assert res.has_post_attn_norm is False and res.has_post_mlp_norm is False
+
+
+def test_dla_warns_on_gemma2_post_norm_softcap_and_qwen35_hybrid():
+    hg = tiny_model("gemma2", n_layers=2, d_model=64, d_mlp=128, dtype="float64")
+    preset = get_patching_preset("ioi")
+    rg = direct_logit_attribution(hg, preset["clean_prompts"][:3], preset["targets"][:3], preset["foils"][:3])
+    assert rg.has_post_attn_norm is True and rg.has_post_mlp_norm is True and rg.logit_softcap == 30.0
+    assert any("post-block normalization" in w for w in rg.warnings)
+    assert any("final_logit_softcapping" in w for w in rg.warnings)
+    json.dumps(rg.to_dict(), allow_nan=False)
+
+    hq = tiny_model("qwen3_5", n_layers=2, d_model=64, d_mlp=128, dtype="float64")
+    rq = direct_logit_attribution(hq, preset["clean_prompts"][:3], preset["targets"][:3], preset["foils"][:3])
+    assert rq.attn_layers == [1]
+    assert rq.head_attributions[0] == [0.0, 0.0, 0.0, 0.0]
+    assert rq.residual_reconstruction_max_abs_err < 1e-12
+    assert any("hybrid non-standard attention" in w for w in rq.warnings)
+    json.dumps(rq.to_dict(), allow_nan=False)
+
