@@ -19,7 +19,7 @@ matrix during evaluation.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -504,11 +504,14 @@ def layerwise_procrustes_profile(
     batch_size: int | None = None,
     ut_step: int | None = None,
     seed: int = 0,
+    check_budget: Callable[[str], None] | None = None,
 ) -> ProcrustesProfile:
     """Run :func:`~assay.core.hooks.record_residual` on disjoint train/test passages and compute per-layer
     minimum-norm orthogonal Procrustes geometry (in-sample & held-out, uncentered & centered, with drift-permutation
     nulls and Holm-Bonferroni adjustment across layers).
     """
+    if check_budget is not None and not callable(check_budget):
+        raise TypeError(f"check_budget must be callable or None, got {type(check_budget).__name__}")
     if h_base.n_layers != h_target.n_layers or h_base.d_model != h_target.d_model:
         raise ValueError(
             f"models must share n_layers and d_model: base=({h_base.n_layers}, {h_base.d_model}) vs "
@@ -551,6 +554,8 @@ def layerwise_procrustes_profile(
 
     rows: list[LayerProcrustes] = []
     for L in layer_list:
+        if check_budget is not None:
+            check_budget(f"procrustes.L{int(L)}")
         ev = evaluate_procrustes(
             rb_tr[L][m_tr].double().numpy(),
             rt_tr[L][m_tr].double().numpy(),

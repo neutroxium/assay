@@ -34,7 +34,7 @@ import copy
 import hashlib
 import math
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -126,12 +126,20 @@ _ELEM_CHUNK = 1 << 22
 
 
 # ============================================================================ parameters
+def _storage_id(t: torch.Tensor) -> int | tuple[int, int]:
+    """Unique storage key for parameter deduplication (handles ``FakeTensor`` without ``data_ptr()`` warnings)."""
+    raw = t.data
+    if hasattr(t, "fake_mode") or hasattr(raw, "fake_mode") or type(raw).__name__ == "FakeTensor":
+        return (id(raw.untyped_storage()), int(raw.storage_offset()))
+    return t.data_ptr()
+
+
 def _unique_params(h) -> list[tuple[str, torch.nn.Parameter]]:
     """``named_parameters()`` with storage shared by two names (tied ``embed_tokens`` / ``lm_head``) listed once."""
-    seen: set[int] = set()
+    seen: set[int | tuple[int, int]] = set()
     out = []
     for name, p in h.model.named_parameters():
-        ptr = p.data_ptr()
+        ptr = _storage_id(p)
         if ptr in seen:
             continue
         seen.add(ptr)
@@ -239,13 +247,15 @@ def check_compatible(h_base, h_target, *, allow_dtype_mismatch: bool = False) ->
 
 # ============================================================================ weight diff
 def _sq_stats(a: torch.Tensor, b: torch.Tensor) -> tuple[float, float, int]:
-    """``(||a - b||^2, ||b||^2, #elements that differ)`` in float64, streamed in blocks (no full-size float64 copy)."""
+    """``(||a - b||^2, ||b||^2, #elements that differ)`` in CPU float64, streamed in blocks (zero GPU float64 copy)."""
     fa, fb = a.detach().reshape(-1), b.detach().reshape(-1)
+    n = fa.numel()
     d2 = b2 = 0.0
     n_mod = 0
-    for i in range(0, fa.numel(), _ELEM_CHUNK):
-        x = fb[i:i + _ELEM_CHUNK].double()
-        d = fa[i:i + _ELEM_CHUNK].double() - x
+    for i in range(0, n, _ELEM_CHUNK):
+        ln = min(_ELEM_CHUNK, n - i)
+        x = fb.narrow(0, i, ln).to("cpu", dtype=torch.float64)
+        d = fa.narrow(0, i, ln).to("cpu", dtype=torch.float64) - x
         d2 += float((d * d).sum())
         b2 += float((x * x).sum())
         n_mod += int((d != 0).sum())
@@ -255,7 +265,7 @@ def _sq_stats(a: torch.Tensor, b: torch.Tensor) -> tuple[float, float, int]:
 def _spectral(delta: torch.Tensor, seed: int) -> dict[str, Any] | None:
     """Energy spectrum of a 2-D diff: ``p_i = s_i^2 / sum(s^2)``; exact (with effective rank ``exp(H(p))``) for
     ``min(shape) <= EXACT_SVD_MAX_DIM``, else deterministic randomized top-32 (``torch.svd_lowrank``, ``niter=4``)."""
-    d = delta.detach().double()
+    d = delta.detach().to("cpu", dtype=torch.float64)
     fro2 = float((d * d).sum())
     if fro2 <= 0.0:
         return None
@@ -405,7 +415,7 @@ def _neuron_diff_norms(h_base, h_target) -> np.ndarray:
             pairs.append((a_b.w_gate(L), a_t.w_gate(L), 1))
         pairs.append((a_b.w_down(L), a_t.w_down(L), 0))
         for wb, wt, reduce_dim in pairs:
-            d = wt.detach().double() - wb.detach().double()
+            d = wt.detach().to("cpu", dtype=torch.float64) - wb.detach().to("cpu", dtype=torch.float64)
             acc += (d * d).sum(reduce_dim)
         out[L] = acc.sqrt().numpy()
     return out
@@ -431,7 +441,10 @@ def summarize_weight_diff(h_base, h_target, *, compute_spectral: bool = True, al
                      "n_modified": nm, "_d2": d2, "_b2": b2, "diff_frob": math.sqrt(d2),
                      "rel_frob": math.sqrt(d2) / max(math.sqrt(b2), DEN_FLOOR)})
         if compute_spectral and bucket in SPECTRAL_COMPONENTS and p.dim() == 2 and nm > 0:
-            s = _spectral(pt[name].detach().double() - p.detach().double(), seed)
+            s = _spectral(
+                pt[name].detach().to("cpu", dtype=torch.float64) - p.detach().to("cpu", dtype=torch.float64),
+                seed,
+            )
             if s is not None:
                 spectra[name] = [s]
     comps: dict[str, ComponentDiff] = {}
@@ -479,10 +492,10 @@ def patch_weights(h, patches: Mapping[str, torch.Tensor], *, mode: str = "replac
     if mode not in ("replace", "add"):
         raise ValueError(f"mode must be 'replace' or 'add', got {mode!r}")
     named = dict(h.model.named_parameters(remove_duplicate=False))
-    by_ptr: dict[int, list[torch.nn.Parameter]] = {}
+    by_ptr: dict[int | tuple[int, int], list[torch.nn.Parameter]] = {}
     for p in {id(p): p for p in named.values()}.values():
-        by_ptr.setdefault(p.data_ptr(), []).append(p)
-    plan: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}  # ptr -> (given value, new tensor)
+        by_ptr.setdefault(_storage_id(p), []).append(p)
+    plan: dict[int | tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}  # ptr -> (given value, new tensor)
     for name, val in patches.items():
         if name not in named:
             raise ValueError(f"unknown parameter {name!r}")
@@ -490,7 +503,7 @@ def patch_weights(h, patches: Mapping[str, torch.Tensor], *, mode: str = "replac
         if not torch.is_tensor(val) or tuple(val.shape) != tuple(p.shape):
             got = tuple(val.shape) if torch.is_tensor(val) else type(val).__name__
             raise ValueError(f"patch for {name!r} has shape {got}, the parameter has {tuple(p.shape)}")
-        ptr = p.data_ptr()
+        ptr = _storage_id(p)
         if ptr in plan:
             if not torch.equal(plan[ptr][0].detach().cpu(), val.detach().cpu()):
                 raise ValueError(f"{name!r} shares storage with another patched name (tied weights) but gets a "
@@ -558,9 +571,9 @@ def clone_rounded_bf16(h):
         max_length=h.max_length,
         meta={**h.meta, "bf16_round_control": {"of": h.name}},
     )
-    seen: set[int] = set()
+    seen: set[int | tuple[int, int]] = set()
     for p in ctl.model.parameters():
-        ptr = p.data_ptr()
+        ptr = _storage_id(p)
         if ptr in seen:
             continue
         seen.add(ptr)
@@ -596,8 +609,9 @@ def bf16_grid_diff_diagnostic(h_base, h_target, *, allow_dtype_mismatch: bool = 
         tot["n_params"] += n
         acc["n_params"] += n
         for i in range(0, n, _ELEM_CHUNK):
-            xb_raw = fb[i : i + _ELEM_CHUNK]
-            xt_raw = ft[i : i + _ELEM_CHUNK]
+            ln = min(_ELEM_CHUNK, n - i)
+            xb_raw = fb.narrow(0, i, ln).to("cpu")
+            xt_raw = ft.narrow(0, i, ln).to("cpu")
             xb = xb_raw.double()
             xt = xt_raw.double()
             xb_bf = xb_raw.to(torch.bfloat16).double()
@@ -663,9 +677,12 @@ def _frozen_logprobs(h):
     norm, head = h.adapter.final_norm(), h.adapter.lm_head()
     pn = {k: v.detach() for k, v in norm.named_parameters()}
     ph = {k: v.detach() for k, v in head.named_parameters()}
+    p_ref = next(iter(ph.values()), next(iter(pn.values()), None))
     cap = h.adapter.logit_softcap
 
     def fn(x: torch.Tensor) -> torch.Tensor:
+        if p_ref is not None and (x.device != p_ref.device or x.dtype != p_ref.dtype):
+            x = x.to(device=p_ref.device, dtype=p_ref.dtype)
         with suspended(h), torch.no_grad():
             y = functional_call(head, ph, (functional_call(norm, pn, (x,)),))
             if cap:
@@ -807,7 +824,12 @@ class TransplantScorer:
 
     # ------------------------------------------------------------------ internals
     def _hidden(self, h, inputs: dict, sel: torch.Tensor) -> torch.Tensor:
-        hs, _ = forward_selected_hidden(h, inputs, sel, ut_step=self.ut_step)
+        dev = next(h.model.parameters()).device
+        inp_dev = {
+            k: (v.to(dev) if torch.is_tensor(v) and v.device != dev else v)
+            for k, v in inputs.items()
+        }
+        hs, _ = forward_selected_hidden(h, inp_dev, sel, ut_step=self.ut_step)
         self.n_passes += 1
         return hs[0]
 
@@ -1255,6 +1277,11 @@ def _caveat(n_prompts: int, n_pos: int, n_base: int, n_controls: int, neurons: b
             + "A claim needs fresh prompts, a frozen pre-registration and more than one checkpoint pair.")
 
 
+def _ping_budget(check_budget: Callable[[str], None] | None, label: str) -> None:
+    if check_budget is not None:
+        check_budget(label)
+
+
 def audit_transplant(
     h_base,
     h_target,
@@ -1280,6 +1307,7 @@ def audit_transplant(
     ut_step: int | None = None,
     allow_dtype_mismatch: bool = False,
     seed: int = 0,
+    check_budget: Callable[[str], None] | None = None,
 ) -> TransplantAuditResult:
     """Diff two checkpoints of one architecture and transplant parts of the diff (see the module docstring).
 
@@ -1289,6 +1317,8 @@ def audit_transplant(
     """
     from assay.analysis.audit import heldout_passages
 
+    if check_budget is not None and not callable(check_budget):
+        raise TypeError(f"check_budget must be callable or None, got {type(check_budget).__name__}")
     if isinstance(n_controls, bool) or not isinstance(n_controls, int) or n_controls < 1:
         raise ValueError(f"n_controls must be an integer >= 1, got {n_controls!r}")
     fracs = _check_fracs(k_fracs)
@@ -1322,11 +1352,13 @@ def audit_transplant(
                         f"ut_step={eff_step}; dynamic early_exit_gate routing (bucket 'other') is not exercised")
     sha_b0, sha_t0 = full_weights_sha256(h_base), full_weights_sha256(h_target)
 
+    _ping_budget(check_budget, "transplant.weight_diff")
     wd = summarize_weight_diff(h_base, h_target, compute_spectral=compute_spectral,
                                allow_dtype_mismatch=allow_dtype_mismatch, seed=seed)
     if wd.dtype_base != wd.dtype_target:
         warnings.append(f"base is {wd.dtype_base} and target {wd.dtype_target}: transplanted values are cast to the "
                         "patched model's dtype, so a full transplant is not bit-exact")
+    _ping_budget(check_budget, "transplant.scorer")
     sc = TransplantScorer(h_base, h_target, tp, bt, prompt_domains=prompt_domains, chunk_rows=chunk_rows,
                           ut_step=ut_step, bootstrap_seed=seed)
     if wd.identical:
@@ -1351,8 +1383,14 @@ def audit_transplant(
             return sc.necessity(h_target)
 
     all_names = [n for n, _ in _unique_params(h_base)]
-    sanity = {"full_transplant_kl_recovery": suff(all_names, collateral=False).kl_recovery,
-              "full_revert_kl_knockout": nec(all_names).kl_knockout if run_necessity else None}
+    _ping_budget(check_budget, "transplant.sanity.sufficiency")
+    full_suff_rec = suff(all_names, collateral=False).kl_recovery
+    full_nec_ko = None
+    if run_necessity:
+        _ping_budget(check_budget, "transplant.sanity.necessity")
+        full_nec_ko = nec(all_names).kl_knockout
+    sanity = {"full_transplant_kl_recovery": full_suff_rec,
+              "full_revert_kl_knockout": full_nec_ko}
 
     # 1. components
     comp_list = [c for c in COMPONENTS if c in wd.components]
@@ -1362,8 +1400,12 @@ def audit_transplant(
     for c in comp_list:
         cd = wd.components[c]
         names = wd.names(c)
+        _ping_budget(check_budget, f"transplant.component.{c}.sufficiency")
         s = suff(names)
-        n = nec(names) if run_necessity else None
+        n = None
+        if run_necessity:
+            _ping_budget(check_budget, f"transplant.component.{c}.necessity")
+            n = nec(names)
         components[c] = ComponentAudit(
             component=c, members=list(_members(c)), n_tensors=cd.n_tensors, n_params=cd.n_params,
             n_modified=cd.n_modified, diff_frob=cd.diff_frob, rel_frob=cd.rel_frob, sufficiency=s, necessity=n,
@@ -1384,14 +1426,18 @@ def audit_transplant(
                 rows: dict[str, Any] = {}
                 realised_map: dict[str, float] = {}
                 for c in ("mlp_gate", "mlp_up", "mlp_down"):
+                    _ping_budget(check_budget, f"transplant.norm_matched.{c}.sufficiency")
                     s = f_min / fro[c]
                     names = wd.names(c)
-                    deltas = {n: (pt[n].detach().double() - pb[n].detach().double()) * s for n in names}
+                    deltas = {
+                        n: (pt[n].detach().to("cpu", dtype=torch.float64) - pb[n].detach().to("cpu", dtype=torch.float64)) * s
+                        for n in names
+                    }
                     realised_d2 = 0.0
                     with torch.no_grad():
                         for n, d in deltas.items():
-                            p0 = pb[n].detach()
-                            casted = (p0.double() + d.to(device=p0.device)).to(p0.dtype)
+                            p0 = pb[n].detach().to("cpu")
+                            casted = (p0.double() + d).to(p0.dtype)
                             diff_r = casted.double() - p0.double()
                             realised_d2 += float((diff_r * diff_r).sum())
                     realised = math.sqrt(realised_d2)
@@ -1403,6 +1449,7 @@ def audit_transplant(
                         su = sc.sufficiency(h_base)
                     ne = None
                     if run_necessity:
+                        _ping_budget(check_budget, f"transplant.norm_matched.{c}.necessity")
                         for d in deltas.values():
                             d.neg_()
                         with patch_weights(h_target, deltas, mode="add"):
@@ -1421,8 +1468,12 @@ def audit_transplant(
     comp_syn: ComponentSynergy | None = None
     if run_component_synergy and "attn_all" in components and "mlp_all" in components:
         joint_names = list(dict.fromkeys(wd.names("attn_all") + wd.names("mlp_all")))
+        _ping_budget(check_budget, "transplant.component_synergy.sufficiency")
         j_suff = suff(joint_names)
-        j_nec = nec(joint_names) if run_necessity else None
+        j_nec = None
+        if run_necessity:
+            _ping_budget(check_budget, "transplant.component_synergy.necessity")
+            j_nec = nec(joint_names)
         r_attn = components["attn_all"].sufficiency.kl_recovery
         r_mlp = components["mlp_all"].sufficiency.kl_recovery
         add_sum = r_attn + r_mlp
@@ -1447,11 +1498,17 @@ def audit_transplant(
             rows_q = [r for r in wd.parameters if r["layer"] in q]
             d2 = sum(r["diff_frob"] ** 2 for r in rows_q)
             b2 = sum(wd.layers[L].base_frob ** 2 for L in q)
+            _ping_budget(check_budget, f"transplant.depth_quartiles.Q{i + 1}.sufficiency")
+            q_suff = suff(names)
+            q_nec = None
+            if run_necessity:
+                _ping_budget(check_budget, f"transplant.depth_quartiles.Q{i + 1}.necessity")
+                q_nec = nec(names)
             qa.append(QuartileAudit(
                 quartile=f"Q{i + 1}", layers=q, diff_frob=math.sqrt(d2), rel_frob=math.sqrt(d2) / max(math.sqrt(b2),
                                                                                                        DEN_FLOOR),
                 layer_diff_frob=[wd.layers[L].diff_frob for L in q], layer_rel_frob=[wd.layers[L].rel_frob for L in q],
-                sufficiency=suff(names), necessity=nec(names) if run_necessity else None))
+                sufficiency=q_suff, necessity=q_nec))
 
     # 2b. per-layer transplant profile
     layer_prof: list[LayerTransplantAudit] | None = None
@@ -1460,8 +1517,12 @@ def audit_transplant(
         for L in range(wd.n_layers):
             ld = wd.layers[L]
             names = [n for n, (_, lay) in wd.buckets.items() if lay == L]
+            _ping_budget(check_budget, f"transplant.layer_profile.L{L}.sufficiency")
             s_l = suff(names)
-            n_l = nec(names) if run_necessity else None
+            n_l = None
+            if run_necessity:
+                _ping_budget(check_budget, f"transplant.layer_profile.L{L}.necessity")
+                n_l = nec(names)
             layer_prof.append(
                 LayerTransplantAudit(
                     layer=L,
@@ -1479,16 +1540,20 @@ def audit_transplant(
     # 3. top-k% neuron transplants vs two nulls
     nts: list[NeuronTransplant] = []
     if run_neuron_transplant:
-        nts = _neuron_transplants(h_base, h_target, wd, sc, fracs, n_controls, seed)
+        nts = _neuron_transplants(h_base, h_target, wd, sc, fracs, n_controls, seed, check_budget=check_budget)
 
     # 4. recruitment
-    rec = _recruitment(h_base, wd.neuron_diff_norms, quartiles, recruitment_passages) if run_recruitment else None
+    rec = None
+    if run_recruitment:
+        _ping_budget(check_budget, "transplant.recruitment")
+        rec = _recruitment(h_base, wd.neuron_diff_norms, quartiles, recruitment_passages)
 
     # 5. layerwise Procrustes representation geometry
     proc = None
     if run_procrustes:
         from assay.analysis.procrustes import layerwise_procrustes_profile
 
+        _ping_budget(check_budget, "transplant.procrustes")
         proc = layerwise_procrustes_profile(
             h_base,
             h_target,
@@ -1496,6 +1561,7 @@ def audit_transplant(
             n_permutations=procrustes_permutations,
             ut_step=ut_step,
             seed=seed,
+            check_budget=check_budget,
         )
 
     sha_b1, sha_t1 = full_weights_sha256(h_base), full_weights_sha256(h_target)
@@ -1544,9 +1610,9 @@ def _neuron_patches(pb: dict, pt: dict, channels: list[dict[str, tuple[str, int]
                 new.index_copy_(axis, it.to(new.device), wt.index_select(axis, it.to(wt.device)).to(new))
             else:
                 isrc = torch.as_tensor(np.asarray(src[L]), dtype=torch.long)
-                d = (wt.index_select(axis, isrc.to(wt.device)).double()
+                d = (wt.index_select(axis, isrc.to(wt.device)).to(device=wb.device, dtype=torch.float64)
                      - wb.index_select(axis, isrc.to(wb.device)).double())
-                moved = (wb.index_select(axis, it.to(wb.device)).double() + d.to(wb.device)).to(wb.dtype)
+                moved = (wb.index_select(axis, it.to(wb.device)).double() + d).to(wb.dtype)
                 new.index_copy_(axis, it.to(new.device), moved)
             out[name] = new
     return out
@@ -1560,7 +1626,8 @@ def _draw(rng: np.random.Generator, d_mlp: int, top: np.ndarray, k: int) -> np.n
 
 
 def _neuron_transplants(h_base, h_target, wd: WeightDiffSummary, sc: TransplantScorer, fracs: list[float],
-                        n_controls: int, seed: int) -> list[NeuronTransplant]:
+                        n_controls: int, seed: int, *,
+                        check_budget: Callable[[str], None] | None = None) -> list[NeuronTransplant]:
     pb, pt = dict(_unique_params(h_base)), dict(_unique_params(h_target))
     channels = _mlp_channels(h_base)
     nd = wd.neuron_diff_norms
@@ -1578,6 +1645,7 @@ def _neuron_transplants(h_base, h_target, wd: WeightDiffSummary, sc: TransplantS
             return sc.raw(h_base, collateral=collateral)
 
     for frac in fracs:
+        _ping_budget(check_budget, f"transplant.neurons.frac_{frac:g}")
         k = min(flat.size, max(1, round(frac * n_layers * d_mlp)))
         chosen = order[:k]
         layers_of, neurons_of = chosen // d_mlp, chosen % d_mlp

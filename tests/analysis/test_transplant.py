@@ -1089,3 +1089,205 @@ def test_to_csv_rows_and_format_markdown_table():
         T.format_markdown_table(r, "components", float_digits=-1)
     with pytest.raises(ValueError, match="float_digits"):
         T.format_markdown_table(r, "components", float_digits=True)
+
+
+# ============================================================================ FakeTensor CUDA & check_budget
+class _FakeCudaHostShim(torch.overrides.TorchFunctionMode):
+    """Allow host scalar / CPU numpy readout on FakeTensors while preserving strict CPU-vs-CUDA checks."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = {} if kwargs is None else kwargs
+        if func is torch.Tensor.numpy:
+            t = args[0]
+            if t.device.type != "cpu":
+                raise TypeError(f"can't convert {t.device} device type tensor to numpy. Use Tensor.cpu() first.")
+            dt_map = {
+                torch.float64: np.float64,
+                torch.float32: np.float32,
+                torch.int64: np.int64,
+                torch.int32: np.int32,
+                torch.uint8: np.uint8,
+                torch.bool: np.bool_,
+            }
+            return np.ones(tuple(int(s) for s in t.shape), dtype=dt_map.get(t.dtype, np.float64))
+        if func in (torch.Tensor.item, torch.Tensor.__float__):
+            return 1.0
+        if func is torch.Tensor.__int__:
+            return 1
+        if func is torch.Tensor.__bool__:
+            return True
+        return func(*args, **kwargs)
+
+
+def _extract_module_layout(model: torch.nn.Module):
+    out = []
+    for mod in model.modules():
+        p_specs = [
+            (k, p.data_ptr(), tuple(int(s) for s in p.shape), p.dtype, bool(p.requires_grad))
+            for k, p in list(mod._parameters.items())
+            if p is not None
+        ]
+        b_specs = [
+            (k, tuple(int(s) for s in b.shape), b.dtype)
+            for k, b in list(mod._buffers.items())
+            if b is not None
+        ]
+        out.append((mod, p_specs, b_specs))
+    return out
+
+
+def _install_fake_cuda_tensors_(h, layout, *, fill_value: float = 0.0) -> None:
+    by_ptr: dict[int, torch.nn.Parameter] = {}
+    for mod, p_specs, b_specs in layout:
+        for k, ptr, shape, dt, rg in p_specs:
+            if ptr not in by_ptr:
+                t = torch.full(shape, fill_value, dtype=dt, device="cuda:0")
+                by_ptr[ptr] = torch.nn.Parameter(t, requires_grad=rg)
+            mod._parameters[k] = by_ptr[ptr]
+        for k, shape, dt in b_specs:
+            mod._buffers[k] = torch.zeros(shape, dtype=dt, device="cuda:0")
+    h.device = torch.device("cuda:0")
+
+
+def test_summarize_weight_diff_fake_cuda_no_device_mismatch():
+    import warnings
+
+    from torch._subclasses.fake_tensor import FakeTensorDeviceMismatchError, FakeTensorMode
+
+    assert torch.cuda.is_initialized() is False
+
+    # Negative control: accumulating a cuda:0 tensor into a CPU float64 accumulator must fail under our exact shim
+    with FakeTensorMode(allow_fallback_kernels=False), _FakeCudaHostShim():
+        cpu_acc = torch.zeros(8, dtype=torch.float64)
+        cuda_w = torch.zeros(8, 16, dtype=torch.float32, device="cuda:0")
+        with pytest.raises(FakeTensorDeviceMismatchError):
+            cpu_acc += (cuda_w * cuda_w).sum(1)
+
+    configs = [
+        ("qwen3", 64),   # gated SwiGLU + exact SVD path (d_mlp <= 256) + tied embeddings
+        ("gpt2", 64),    # non-gated Conv1D transposed views
+        ("qwen3", 260),  # randomized low-rank SVD path (d_mlp > 256)
+    ]
+    for family, d_mlp in configs:
+        hb = tiny_model(family, seed=0, n_layers=2, d_model=32, d_mlp=d_mlp, dtype="bfloat16")
+        ht = tiny_model(family, seed=1, n_layers=2, d_model=32, d_mlp=d_mlp, dtype="bfloat16")
+        layout_b = _extract_module_layout(hb.model)
+        layout_t = _extract_module_layout(ht.model)
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with FakeTensorMode(allow_fallback_kernels=False), _FakeCudaHostShim():
+                _install_fake_cuda_tensors_(hb, layout_b, fill_value=0.0)
+                _install_fake_cuda_tensors_(ht, layout_t, fill_value=1.0)
+                assert next(hb.model.parameters()).device == torch.device("cuda:0")
+                assert next(ht.model.parameters()).device == torch.device("cuda:0")
+                if hb.adapter.tied:
+                    assert hb.adapter.embed().weight is hb.adapter.lm_head().weight
+
+                wd = T.summarize_weight_diff(hb, ht, compute_spectral=True, seed=0)
+                assert len(wd.layers) == 2
+                assert len(wd.parameters) > 5
+                assert wd.neuron_diff_norms.shape == (2, d_mlp)
+                assert len(wd.top_neurons(4)) == 4
+                nd_direct = T._neuron_diff_norms(hb, ht)
+                assert nd_direct.shape == (2, d_mlp)
+                diag = T.bf16_grid_diff_diagnostic(hb, ht)
+                assert len(diag["per_component"]) > 0
+                payload = wd.to_dict()
+                assert payload["n_layers"] == 2 and payload["d_mlp"] == d_mlp
+
+        ptr_warnings = [
+            w
+            for w in caught
+            if "data_ptr" in str(w.message) and w.filename.replace("\\", "/").endswith("src/assay/analysis/transplant.py")
+        ]
+        assert ptr_warnings == []
+
+    assert torch.cuda.is_initialized() is False
+
+
+def test_check_budget_callbacks_and_mid_study_abort_restores_weights():
+    from assay.analysis.geometry import representation_alignment_matrix
+    from assay.analysis.procrustes import layerwise_procrustes_profile
+
+    b, t = _pair(n_layers=2, d_model=32, d_mlp=64)
+    for bad_cb in (123, "stop", False):
+        with pytest.raises(TypeError, match="check_budget"):
+            T.audit_transplant(b, t, check_budget=bad_cb, **FAST)
+        with pytest.raises(TypeError, match="check_budget"):
+            layerwise_procrustes_profile(b, t, train_texts=TEXTS, test_texts=TEXTS, check_budget=bad_cb)
+        with pytest.raises(TypeError, match="check_budget"):
+            representation_alignment_matrix(b, t, texts=TEXTS, n_perm=2, check_budget=bad_cb)
+
+    seen_tx: list[str] = []
+    r = T.audit_transplant(
+        b,
+        t,
+        target_prompts=PROMPTS,
+        base_texts=TEXTS,
+        n_controls=2,
+        k_fracs=(0.05, 0.2),
+        run_necessity=True,
+        run_depth_quartiles=True,
+        run_layer_profile=True,
+        run_component_synergy=True,
+        run_procrustes=True,
+        procrustes_permutations=2,
+        run_neuron_transplant=True,
+        run_recruitment=True,
+        recruitment_passages=4,
+        check_budget=seen_tx.append,
+    )
+    assert r.restored
+    for expected in (
+        "transplant.weight_diff",
+        "transplant.component_synergy.sufficiency",
+        "transplant.component_synergy.necessity",
+        "transplant.depth_quartiles.Q1.sufficiency",
+        "transplant.depth_quartiles.Q1.necessity",
+        "transplant.layer_profile.L0.sufficiency",
+        "transplant.layer_profile.L1.sufficiency",
+        "transplant.layer_profile.L1.necessity",
+        "transplant.neurons.frac_0.05",
+        "transplant.neurons.frac_0.2",
+        "procrustes.L0",
+        "procrustes.L1",
+    ):
+        assert expected in seen_tx, (expected, seen_tx)
+
+    seen_align: list[str] = []
+    am = representation_alignment_matrix(b, t, texts=TEXTS, n_perm=2, seed=0, check_budget=seen_align.append)
+    assert len(am.diag_debiased_cka) == 2
+    for expected in (
+        "alignment.diag_cka.L0",
+        "alignment.diag_cka.L1",
+        "alignment.diag_procrustes.L0",
+        "alignment.diag_procrustes.L1",
+    ):
+        assert expected in seen_align, (expected, seen_align)
+
+    # Mid-study budget abort leaves both models restored bit-for-bit
+    class _BudgetStop(RuntimeError):
+        pass
+
+    sha_b0, sha_t0 = T.full_weights_sha256(b), T.full_weights_sha256(t)
+
+    def _abort_on_second_frac(stage: str) -> None:
+        if stage == "transplant.neurons.frac_0.2":
+            raise _BudgetStop(stage)
+
+    with pytest.raises(_BudgetStop, match="frac_0.2"):
+        T.audit_transplant(
+            b,
+            t,
+            target_prompts=PROMPTS,
+            base_texts=TEXTS,
+            n_controls=2,
+            k_fracs=(0.05, 0.2),
+            run_necessity=True,
+            run_depth_quartiles=False,
+            run_recruitment=False,
+            check_budget=_abort_on_second_frac,
+        )
+    assert T.full_weights_sha256(b) == sha_b0
+    assert T.full_weights_sha256(t) == sha_t0

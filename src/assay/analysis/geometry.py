@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from typing import Any
 
@@ -447,6 +447,7 @@ def representation_alignment_matrix(
     seed: int = 0,
     skip_bos: bool = True,
     include_procrustes: bool = True,
+    check_budget: Callable[[str], None] | None = None,
 ) -> AlignmentMatrixResult:
     """Compute the ``[n_layers_base, n_layers_target]`` debiased linear CKA matrix between ``h_base`` and ``h_target``.
 
@@ -454,6 +455,8 @@ def representation_alignment_matrix(
     ``n_perm`` row-permutation nulls with Holm-Bonferroni FWER adjustment, and optionally computes diagonal held-out
     orthogonal Procrustes ``R_rot`` when ``d_model`` matches.
     """
+    if check_budget is not None and not callable(check_budget):
+        raise TypeError(f"check_budget must be callable or None, got {type(check_budget).__name__}")
     if isinstance(n_perm, bool) or not isinstance(n_perm, (int, np.integer)) or int(n_perm) < 0:
         raise ValueError(f"n_perm must be an integer >= 0, got {n_perm!r}")
     if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
@@ -581,6 +584,8 @@ def representation_alignment_matrix(
         valid_diag_layers: list[int] = []
         valid_raw_ps: list[float] = []
         for L in range(n_diag):
+            if check_budget is not None:
+                check_budget(f"alignment.diag_cka.L{L}")
             obs = diag_deb[L]
             if obs is None:
                 continue
@@ -618,6 +623,8 @@ def representation_alignment_matrix(
             if split_tok >= 2 and (n_tok_b - split_tok) >= 2:
                 diag_proc = []
                 for L in range(n_diag):
+                    if check_budget is not None:
+                        check_budget(f"alignment.diag_procrustes.L{L}")
                     pe = evaluate_procrustes(
                         res_b[L][:split_tok],
                         res_t[L][:split_tok],
