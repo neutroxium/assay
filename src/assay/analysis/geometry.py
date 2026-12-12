@@ -22,7 +22,7 @@ import numpy as np
 import torch
 
 from assay.core._passages import calibration_passages
-from assay.core.engine import UNEMBED_ROW_CHUNK, _check_chunk_rows, kl_rows, unembed_rows
+from assay.core.engine import UNEMBED_ROW_CHUNK, _check_chunk_rows, kl_rows
 from assay.core.hooks import suspended
 from assay.core.model import ModelHandle
 from assay.core.stats import (
@@ -720,12 +720,14 @@ def _capture_next_token_residuals_np(
     texts: Sequence[str],
     *,
     skip_bos: bool = True,
-) -> tuple[list[np.ndarray], np.ndarray, list[int], int]:
-    """Capture all-layer float64 residuals at next-token prediction positions, exact next token IDs, per-text counts,
-    and exact count of BOS tokens skipped."""
+    layers: Sequence[int] | None = None,
+) -> tuple[dict[int, np.ndarray], np.ndarray, list[int], int]:
+    """Capture float64 residuals at next-token prediction positions for ``layers`` (default all layers), exact next
+    token IDs, per-text counts, and exact count of BOS tokens skipped."""
     if h.adapter.loop_steps > 1:
         raise ValueError(f"tuned lens does not support looped models (loop_steps={h.adapter.loop_steps})")
-    per_layer: list[list[np.ndarray]] = [[] for _ in range(h.n_layers)]
+    cap_layers = list(range(h.n_layers)) if layers is None else sorted({int(l) for l in layers})
+    per_layer: dict[int, list[np.ndarray]] = {L: [] for L in cap_layers}
     nxt_parts: list[np.ndarray] = []
     text_counts: list[int] = []
     bos_id = _resolve_bos_token_id(h)
@@ -758,7 +760,7 @@ def _capture_next_token_residuals_np(
             return fn
 
         try:
-            for L in range(h.n_layers):
+            for L in cap_layers:
                 handles.append(h.adapter.layer(L).register_forward_hook(_mk(L, sel_list, cap)))
             with suspended(h), torch.no_grad():
                 h.model(**batch, use_cache=False)
@@ -766,14 +768,14 @@ def _capture_next_token_residuals_np(
             for hd in handles:
                 hd.remove()
 
-        for L in range(h.n_layers):
+        for L in cap_layers:
             per_layer[L].append(cap[L])
         nxt_parts.append(nxt_arr)
         text_counts.append(len(sel_list))
 
     if not text_counts:
         raise ValueError("no next-token positions captured from provided texts (texts too short)")
-    stacked = [np.concatenate(parts, axis=0) for parts in per_layer]
+    stacked = {L: np.concatenate(parts, axis=0) for L, parts in per_layer.items()}
     nxt_all = np.concatenate(nxt_parts, axis=0)
     return stacked, nxt_all, text_counts, bos_skipped
 
@@ -827,14 +829,14 @@ def fit_tuned_lens(
     alpha_f = float(ridge_alpha)
     res_tr, _, tr_counts, bos_skipped_tr = _capture_next_token_residuals_np(h, tr_txts, skip_bos=bool(skip_bos))
     n_tok = int(sum(tr_counts))
-    H_final = res_tr[-1]
+    last_l = h.n_layers - 1
+    H_final = res_tr[last_l]
     mean_final = H_final.mean(axis=0)
     Y_final_c = H_final - mean_final[None, :]
 
     Ws: list[np.ndarray] = []
     bs: list[np.ndarray] = []
     mus: list[np.ndarray] = []
-    last_l = h.n_layers - 1
 
     for L in range(h.n_layers):
         H_L = res_tr[L]
@@ -924,46 +926,95 @@ class TunedLensResult:
 
 def _score_lens_chunked(
     h: ModelHandle,
-    hs_eval: np.ndarray,
+    hs_eval: np.ndarray | torch.Tensor,
     lp_final_chunks: list[torch.Tensor],
     top_final_chunks: list[torch.Tensor],
     nxt_ids: torch.Tensor,
     chunk_rows: int,
+    *,
+    device_unembed: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Stream unembedding of ``hs_eval[N, d]`` -> ``(per_tok_kl, per_tok_nll, per_tok_agree)`` float64 arrays."""
+    """Stream unembedding of ``hs_eval[N, d]`` -> ``(per_tok_kl, per_tok_nll, per_tok_agree)`` float64 arrays.
+
+    When ``device_unembed=True`` (CUDA fast-path), ``unembed``, ``log_softmax``, and ``kl_rows`` stay on the model's
+    device in chunks without copying ``[chunk_rows, V]`` logits to CPU. On CPU, logits are upcast to exact float64.
+    """
     n = int(hs_eval.shape[0])
+    p_dev = next(h.model.parameters())
+    dev = p_dev.device
+    hs_t = (
+        hs_eval.to(device=dev, dtype=p_dev.dtype)
+        if torch.is_tensor(hs_eval)
+        else torch.from_numpy(hs_eval).to(device=dev, dtype=p_dev.dtype)
+    )
+
+    if device_unembed:
+        kl_dev = torch.empty(n, dtype=torch.float64, device=dev)
+        nll_dev = torch.empty(n, dtype=torch.float64, device=dev)
+        ag_dev = torch.empty(n, dtype=torch.float64, device=dev)
+        with suspended(h), torch.no_grad():
+            for c_idx, r0 in enumerate(range(0, n, chunk_rows)):
+                r1 = min(r0 + chunk_rows, n)
+                logits = h.adapter.unembed(hs_t[r0:r1]).detach()
+                lp = torch.log_softmax(logits, dim=-1, dtype=torch.float64)
+                lp_fin = lp_final_chunks[c_idx].double()
+                top_fin = top_final_chunks[c_idx]
+                nxt_c = nxt_ids[r0:r1]
+                kl_dev[r0:r1] = kl_rows(lp_fin, lp)
+                nll_dev[r0:r1] = -lp.gather(-1, nxt_c[:, None])[:, 0]
+                ag_dev[r0:r1] = (lp.argmax(dim=-1) == top_fin).double()
+        return kl_dev.cpu().numpy(), nll_dev.cpu().numpy(), ag_dev.cpu().numpy()
+
     kl_out = np.empty(n, dtype=np.float64)
     nll_out = np.empty(n, dtype=np.float64)
     ag_out = np.empty(n, dtype=np.float64)
-    p_dev = next(h.model.parameters())
-    hs_t = torch.from_numpy(hs_eval).to(device=p_dev.device, dtype=p_dev.dtype)
-
-    for c_idx, r0 in enumerate(range(0, n, chunk_rows)):
-        r1 = min(r0 + chunk_rows, n)
-        lp = torch.log_softmax(unembed_rows(h, hs_t[r0:r1]), dim=-1)
-        lp_fin = lp_final_chunks[c_idx]
-        top_fin = top_final_chunks[c_idx]
-        nxt_c = nxt_ids[r0:r1]
-        kl_out[r0:r1] = kl_rows(lp_fin, lp).double().cpu().numpy()
-        nll_out[r0:r1] = (-lp.gather(-1, nxt_c[:, None])[:, 0]).double().cpu().numpy()
-        ag_out[r0:r1] = (lp.argmax(dim=-1) == top_fin).double().cpu().numpy()
+    with suspended(h), torch.no_grad():
+        for c_idx, r0 in enumerate(range(0, n, chunk_rows)):
+            r1 = min(r0 + chunk_rows, n)
+            logits = h.adapter.unembed(hs_t[r0:r1]).detach().double().cpu()
+            lp = torch.log_softmax(logits, dim=-1)
+            lp_fin = lp_final_chunks[c_idx]
+            top_fin = top_final_chunks[c_idx]
+            nxt_c = nxt_ids[r0:r1]
+            kl_out[r0:r1] = kl_rows(lp_fin, lp).numpy()
+            nll_out[r0:r1] = (-lp.gather(-1, nxt_c[:, None])[:, 0]).numpy()
+            ag_out[r0:r1] = (lp.argmax(dim=-1) == top_fin).double().numpy()
     return kl_out, nll_out, ag_out
 
 
 def _score_kl_only_chunked(
     h: ModelHandle,
-    hs_eval: np.ndarray,
+    hs_eval: np.ndarray | torch.Tensor,
     lp_final_chunks: list[torch.Tensor],
     chunk_rows: int,
+    *,
+    device_unembed: bool = False,
 ) -> float:
     n = int(hs_eval.shape[0])
     p_dev = next(h.model.parameters())
-    hs_t = torch.from_numpy(hs_eval).to(device=p_dev.device, dtype=p_dev.dtype)
+    dev = p_dev.device
+    hs_t = (
+        hs_eval.to(device=dev, dtype=p_dev.dtype)
+        if torch.is_tensor(hs_eval)
+        else torch.from_numpy(hs_eval).to(device=dev, dtype=p_dev.dtype)
+    )
+    if device_unembed:
+        tot_dev = torch.zeros((), dtype=torch.float64, device=dev)
+        with suspended(h), torch.no_grad():
+            for c_idx, r0 in enumerate(range(0, n, chunk_rows)):
+                r1 = min(r0 + chunk_rows, n)
+                logits = h.adapter.unembed(hs_t[r0:r1]).detach()
+                lp = torch.log_softmax(logits, dim=-1, dtype=torch.float64)
+                tot_dev = tot_dev + kl_rows(lp_final_chunks[c_idx].double(), lp).sum()
+        return float(tot_dev.item()) / float(n)
+
     tot = 0.0
-    for c_idx, r0 in enumerate(range(0, n, chunk_rows)):
-        r1 = min(r0 + chunk_rows, n)
-        lp = torch.log_softmax(unembed_rows(h, hs_t[r0:r1]), dim=-1)
-        tot += float(kl_rows(lp_final_chunks[c_idx], lp).double().sum())
+    with suspended(h), torch.no_grad():
+        for c_idx, r0 in enumerate(range(0, n, chunk_rows)):
+            r1 = min(r0 + chunk_rows, n)
+            logits = h.adapter.unembed(hs_t[r0:r1]).detach().double().cpu()
+            lp = torch.log_softmax(logits, dim=-1)
+            tot += float(kl_rows(lp_final_chunks[c_idx], lp).sum())
     return tot / float(n)
 
 
@@ -981,12 +1032,14 @@ def evaluate_tuned_lens(
     *,
     train_texts: Sequence[str] | None = None,
     eval_texts: Sequence[str] | None = None,
+    layers: Sequence[int] | None = None,
     ridge_alpha: float = 1.0,
     n_perm: int = 19,
     seed: int = 0,
     skip_bos: bool = True,
     chunk_rows: int = UNEMBED_ROW_CHUNK,
     allow_overlap: bool = False,
+    _force_device_unembed: bool = False,
 ) -> TunedLensResult:
     """Fit closed-form ridge Tuned Lens strictly on TRAIN and evaluate against raw logit lens on disjoint EVAL.
 
@@ -1011,6 +1064,26 @@ def evaluate_tuned_lens(
         raise TypeError("train_texts must be a sequence of strings, not a bare string or bytes")
     if eval_texts is not None and isinstance(eval_texts, (str, bytes)):
         raise TypeError("eval_texts must be a sequence of strings, not a bare string or bytes")
+
+    n_layers = h.n_layers
+    last_l = n_layers - 1
+    if layers is None:
+        eval_layers = list(range(n_layers))
+    else:
+        if isinstance(layers, (str, bytes)):
+            raise TypeError("layers must be a sequence of integer layer indices, not a string or bytes")
+        eval_layers = []
+        for raw_l in layers:
+            if isinstance(raw_l, bool) or not isinstance(raw_l, (int, np.integer)):
+                raise ValueError(f"layer index must be an integer, got {raw_l!r}")
+            li = int(raw_l)
+            if not 0 <= li < n_layers:
+                raise ValueError(f"layer index {li} out of range [0, {n_layers})")
+            if li not in eval_layers:
+                eval_layers.append(li)
+        if not eval_layers:
+            raise ValueError("layers is empty")
+    capture_layers = sorted(set(eval_layers) | {last_l})
 
     tr_txts = (
         calibration_passages(12)
@@ -1047,36 +1120,36 @@ def evaluate_tuned_lens(
         )
 
     # Stage 1: Fit translators strictly on TRAIN (separate forwards, zero eval leakage)
-    res_tr, _, tr_counts, bos_skipped_tr = _capture_next_token_residuals_np(h, tr_txts, skip_bos=bool(skip_bos))
+    res_tr, _, tr_counts, bos_skipped_tr = _capture_next_token_residuals_np(
+        h, tr_txts, skip_bos=bool(skip_bos), layers=capture_layers
+    )
     n_tr_tok = int(sum(tr_counts))
-    H_fin_tr = res_tr[-1]
+    H_fin_tr = res_tr[last_l]
     mean_fin_tr = H_fin_tr.mean(axis=0)
     Y_fin_tr_c = H_fin_tr - mean_fin_tr[None, :]
     train_sha = _texts_sha256(tr_txts)
 
     # Precompute per-layer ridge operators on TRAIN (reused identically for real fit and permutation nulls!)
-    n_layers = h.n_layers
-    last_l = n_layers - 1
     d = h.d_model
-    Ws: list[np.ndarray] = []
-    bs: list[np.ndarray] = []
-    mus: list[np.ndarray] = []
+    Ws: dict[int, np.ndarray] = {}
+    bs: dict[int, np.ndarray] = {}
+    mus: dict[int, np.ndarray] = {}
     # Dual/primal precomputed solvers for fast exact permutation refits
     dual_inv_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}  # L -> (X_c, (X_c X_c^T + alpha I)^{-1})
     primal_op_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}  # L -> (X_c, (X_c^T X_c + alpha I)^{-1} X_c^T)
 
-    for L in range(n_layers):
+    for L in eval_layers:
         H_L = res_tr[L]
         mu_L = H_L.mean(axis=0)
-        mus.append(mu_L)
+        mus[L] = mu_L
         if L == last_l:
-            Ws.append(np.zeros((d, d), dtype=np.float64))
-            bs.append(np.zeros(d, dtype=np.float64))
+            Ws[L] = np.zeros((d, d), dtype=np.float64)
+            bs[L] = np.zeros(d, dtype=np.float64)
             continue
         X_c = H_L - mu_L[None, :]
         b_L = mean_fin_tr - mu_L
         Delta_c = Y_fin_tr_c - X_c
-        bs.append(b_L)
+        bs[L] = b_L
         if n_tr_tok < d:
             gram = X_c @ X_c.T
             gram[np.diag_indices(n_tr_tok)] += alpha_f
@@ -1095,42 +1168,62 @@ def evaluate_tuned_lens(
                 op = np.linalg.lstsq(cov, X_c.T, rcond=None)[0]
             W_L = op @ Delta_c
             primal_op_cache[L] = (X_c, op)
-        Ws.append(W_L)
+        Ws[L] = W_L
 
     # Stage 2: Disjoint EVAL capture & chunked unembedding
     res_ev, nxt_ev_np, ev_counts, bos_skipped_ev = _capture_next_token_residuals_np(
-        h, ev_txts, skip_bos=bool(skip_bos)
+        h, ev_txts, skip_bos=bool(skip_bos), layers=capture_layers
     )
     n_ev_tok = int(sum(ev_counts))
     eval_sha = _texts_sha256(ev_txts)
-    nxt_ev = torch.from_numpy(nxt_ev_np).long()
 
-    # Precompute final-layer log-probs in chunks once
+    # Precompute final-layer log-probs in chunks once (kept on GPU when h.device.type == "cuda")
     p_dev = next(h.model.parameters())
+    dev_fast = bool(_force_device_unembed or h.device.type == "cuda" or p_dev.device.type == "cuda")
+    nxt_ev = torch.from_numpy(nxt_ev_np).to(device=p_dev.device if dev_fast else torch.device("cpu"), dtype=torch.long)
     fin_ev_t = torch.from_numpy(res_ev[last_l]).to(device=p_dev.device, dtype=p_dev.dtype)
     lp_final_chunks: list[torch.Tensor] = []
     top_final_chunks: list[torch.Tensor] = []
-    for r0 in range(0, n_ev_tok, cr):
-        r1 = min(r0 + cr, n_ev_tok)
-        lp_f = torch.log_softmax(unembed_rows(h, fin_ev_t[r0:r1]), dim=-1)
-        lp_final_chunks.append(lp_f)
-        top_final_chunks.append(lp_f.argmax(dim=-1))
+    store_lp_dtype = torch.float64 if p_dev.dtype == torch.float64 else torch.float32
+    with suspended(h), torch.no_grad():
+        for r0 in range(0, n_ev_tok, cr):
+            r1 = min(r0 + cr, n_ev_tok)
+            if dev_fast:
+                logits_f = h.adapter.unembed(fin_ev_t[r0:r1]).detach()
+                lp_f64 = torch.log_softmax(logits_f, dim=-1, dtype=torch.float64)
+                top_final_chunks.append(lp_f64.argmax(dim=-1))
+                lp_final_chunks.append(lp_f64.to(dtype=store_lp_dtype))
+            else:
+                logits_f = h.adapter.unembed(fin_ev_t[r0:r1]).detach().double().cpu()
+                lp_f = torch.log_softmax(logits_f, dim=-1)
+                lp_final_chunks.append(lp_f)
+                top_final_chunks.append(lp_f.argmax(dim=-1))
 
     ss = np.random.SeedSequence(seed_i)
     s_perm, *s_boots = ss.spawn(1 + n_layers)
     rng_perm = np.random.default_rng(s_perm)
     perms = [rng_perm.permutation(n_tr_tok) for _ in range(np_i)]
+    Y_fin_tr_c_dev = (
+        torch.from_numpy(Y_fin_tr_c).to(device=p_dev.device, dtype=torch.float64) if (dev_fast and np_i > 0) else None
+    )
+    perms_dev = (
+        [torch.from_numpy(p).to(device=p_dev.device, dtype=torch.long) for p in perms]
+        if (dev_fast and np_i > 0)
+        else []
+    )
 
     raw_layer_data: list[dict[str, Any]] = []
     inter_layers: list[int] = []
     inter_ps: list[float] = []
 
-    for L in range(n_layers):
+    for L in eval_layers:
         H_ev = res_ev[L]
         if L == last_l:
             raw_kl = np.zeros(n_ev_tok, dtype=np.float64)
             tuned_kl = np.zeros(n_ev_tok, dtype=np.float64)
-            _, raw_nll_arr, _ = _score_lens_chunked(h, H_ev, lp_final_chunks, top_final_chunks, nxt_ev, cr)
+            _, raw_nll_arr, _ = _score_lens_chunked(
+                h, H_ev, lp_final_chunks, top_final_chunks, nxt_ev, cr, device_unembed=dev_fast
+            )
             tuned_nll_arr = raw_nll_arr
             raw_ag_arr = np.ones(n_ev_tok, dtype=np.float64)
             tuned_ag_arr = np.ones(n_ev_tok, dtype=np.float64)
@@ -1138,11 +1231,13 @@ def evaluate_tuned_lens(
             rank_p: int | None = None
             p_val: float | None = None
         else:
-            raw_kl, raw_nll_arr, raw_ag_arr = _score_lens_chunked(h, H_ev, lp_final_chunks, top_final_chunks, nxt_ev, cr)
+            raw_kl, raw_nll_arr, raw_ag_arr = _score_lens_chunked(
+                h, H_ev, lp_final_chunks, top_final_chunks, nxt_ev, cr, device_unembed=dev_fast
+            )
             H_ev_c = H_ev - mus[L][None, :]
             H_tuned = H_ev + H_ev_c @ Ws[L] + bs[L][None, :]
             tuned_kl, tuned_nll_arr, tuned_ag_arr = _score_lens_chunked(
-                h, H_tuned, lp_final_chunks, top_final_chunks, nxt_ev, cr
+                h, H_tuned, lp_final_chunks, top_final_chunks, nxt_ev, cr, device_unembed=dev_fast
             )
             frob = float(np.linalg.norm(Ws[L], ord="fro"))
 
@@ -1154,19 +1249,51 @@ def evaluate_tuned_lens(
                     X_c, gram_inv = dual_inv_cache[L]
                     # Precompute H_ev_c @ X_c^T @ gram_inv -> [N_ev, N_tr] once per layer!
                     eval_dual_proj = (H_ev_c @ X_c.T) @ gram_inv
-                    for perm in perms:
-                        Delta_c_p = Y_fin_tr_c[perm] - X_c
-                        H_null = H_ev + eval_dual_proj @ Delta_c_p + bs[L][None, :]
-                        null_kl = _score_kl_only_chunked(h, H_null, lp_final_chunks, cr)
-                        null_reds.append(raw_kl_mean - null_kl)
+                    if dev_fast:
+                        assert Y_fin_tr_c_dev is not None
+                        with torch.no_grad():
+                            H_ev_d = torch.from_numpy(H_ev).to(device=p_dev.device, dtype=torch.float64)
+                            X_c_d = torch.from_numpy(X_c).to(device=p_dev.device, dtype=torch.float64)
+                            proj_d = torch.from_numpy(eval_dual_proj).to(device=p_dev.device, dtype=torch.float64)
+                            b_d = torch.from_numpy(bs[L][None, :]).to(device=p_dev.device, dtype=torch.float64)
+                            for perm_d in perms_dev:
+                                Delta_c_pd = Y_fin_tr_c_dev.index_select(0, perm_d) - X_c_d
+                                H_null_d = H_ev_d + proj_d @ Delta_c_pd + b_d
+                                null_kl = _score_kl_only_chunked(
+                                    h, H_null_d, lp_final_chunks, cr, device_unembed=True
+                                )
+                                null_reds.append(raw_kl_mean - null_kl)
+                    else:
+                        for perm in perms:
+                            Delta_c_p = Y_fin_tr_c[perm] - X_c
+                            H_null = H_ev + eval_dual_proj @ Delta_c_p + bs[L][None, :]
+                            null_kl = _score_kl_only_chunked(h, H_null, lp_final_chunks, cr, device_unembed=False)
+                            null_reds.append(raw_kl_mean - null_kl)
                 else:
                     X_c, op = primal_op_cache[L]
-                    for perm in perms:
-                        Delta_c_p = Y_fin_tr_c[perm] - X_c
-                        W_p = op @ Delta_c_p
-                        H_null = H_ev + H_ev_c @ W_p + bs[L][None, :]
-                        null_kl = _score_kl_only_chunked(h, H_null, lp_final_chunks, cr)
-                        null_reds.append(raw_kl_mean - null_kl)
+                    if dev_fast:
+                        assert Y_fin_tr_c_dev is not None
+                        with torch.no_grad():
+                            H_ev_d = torch.from_numpy(H_ev).to(device=p_dev.device, dtype=torch.float64)
+                            H_ev_c_d = torch.from_numpy(H_ev_c).to(device=p_dev.device, dtype=torch.float64)
+                            X_c_d = torch.from_numpy(X_c).to(device=p_dev.device, dtype=torch.float64)
+                            op_d = torch.from_numpy(op).to(device=p_dev.device, dtype=torch.float64)
+                            b_d = torch.from_numpy(bs[L][None, :]).to(device=p_dev.device, dtype=torch.float64)
+                            for perm_d in perms_dev:
+                                Delta_c_pd = Y_fin_tr_c_dev.index_select(0, perm_d) - X_c_d
+                                W_pd = op_d @ Delta_c_pd
+                                H_null_d = H_ev_d + H_ev_c_d @ W_pd + b_d
+                                null_kl = _score_kl_only_chunked(
+                                    h, H_null_d, lp_final_chunks, cr, device_unembed=True
+                                )
+                                null_reds.append(raw_kl_mean - null_kl)
+                    else:
+                        for perm in perms:
+                            Delta_c_p = Y_fin_tr_c[perm] - X_c
+                            W_p = op @ Delta_c_p
+                            H_null = H_ev + H_ev_c @ W_p + bs[L][None, :]
+                            null_kl = _score_kl_only_chunked(h, H_null, lp_final_chunks, cr, device_unembed=False)
+                            null_reds.append(raw_kl_mean - null_kl)
                 r_l, p_l = empirical_p_upper(obs_red, null_reds)
                 rank_p, p_val = int(r_l), float(p_l)
                 inter_layers.append(L)
@@ -1209,14 +1336,15 @@ def evaluate_tuned_lens(
         TunedLensLayerStats(**row, p_kl_reduction_holm=holm_map.get(row["layer"]))
         for row in raw_layer_data
     ]
-    inter_reds = [ls.kl_reduction for ls in layer_stats[:-1]]
+    inter_stats = [ls for ls in layer_stats if ls.layer != last_l]
+    inter_reds = [ls.kl_reduction for ls in inter_stats]
     mean_red = float(np.mean(inter_reds)) if inter_reds else 0.0
     passes = (
         False
         if exploratory or np_i == 0
         else any(
             ls.p_kl_reduction_holm is not None and ls.p_kl_reduction_holm <= 0.05 and ls.kl_reduction > 0.0
-            for ls in layer_stats[:-1]
+            for ls in inter_stats
         )
     )
 

@@ -1275,6 +1275,7 @@ def audit_transplant(
     compute_spectral: bool = True,
     recruitment_passages: int = 24,
     procrustes_permutations: int = 19,
+    procrustes_layers: Sequence[int] | None = None,
     chunk_rows: int = UNEMBED_ROW_CHUNK,
     ut_step: int | None = None,
     allow_dtype_mismatch: bool = False,
@@ -1297,6 +1298,21 @@ def audit_transplant(
         steps = h_base.adapter.loop_steps
         if isinstance(ut_step, bool) or not isinstance(ut_step, int) or not 1 <= ut_step <= steps:
             raise ValueError(f"ut_step must be an integer in 1..{steps} (or None), got {ut_step!r}")
+    proc_layers: list[int] | None = None
+    if procrustes_layers is not None:
+        if isinstance(procrustes_layers, (str, bytes)):
+            raise TypeError("procrustes_layers must be a sequence of integer layer indices, not a string or bytes")
+        proc_layers = []
+        for raw_l in procrustes_layers:
+            if isinstance(raw_l, bool) or not isinstance(raw_l, (int, np.integer)):
+                raise ValueError(f"procrustes_layers entries must be integers, got {raw_l!r}")
+            li = int(raw_l)
+            if not 0 <= li < h_base.n_layers:
+                raise ValueError(f"procrustes_layers index {li} out of range [0, {h_base.n_layers})")
+            if li not in proc_layers:
+                proc_layers.append(li)
+        if not proc_layers:
+            raise ValueError("procrustes_layers is empty")
     tp = list(DEFAULT_TARGET_PROMPTS) if target_prompts is None else list(target_prompts)
     bt = heldout_passages(0) if base_texts is None else list(base_texts)
     warnings: list[str] = []
@@ -1476,6 +1492,7 @@ def audit_transplant(
         proc = layerwise_procrustes_profile(
             h_base,
             h_target,
+            layers=proc_layers,
             n_permutations=procrustes_permutations,
             ut_step=ut_step,
             seed=seed,
@@ -1491,6 +1508,7 @@ def audit_transplant(
                 "run_norm_matched_channels": run_norm_matched_channels, "run_depth_quartiles": run_depth_quartiles,
                 "run_layer_profile": run_layer_profile, "run_component_synergy": run_component_synergy,
                 "run_procrustes": run_procrustes, "procrustes_permutations": procrustes_permutations,
+                "procrustes_layers": proc_layers,
                 "run_neuron_transplant": run_neuron_transplant, "run_recruitment": run_recruitment,
                 "compute_spectral": compute_spectral, "recruitment_passages": recruitment_passages,
                 "chunk_rows": chunk_rows, "loop_steps": sc.loop_steps,

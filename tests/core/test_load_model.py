@@ -124,3 +124,33 @@ def test_model_handle_summary_metadata_and_memory_footprint():
     assert tiny_model("gemma2").summary()["has_post_mlp_norm"] is True
     s_loop = tiny_looped_model(total_ut_steps=4).summary()
     assert s_loop["family"] == "ouro" and s_loop["loop_steps"] == 4 and s_loop["has_post_mlp_norm"] is True
+
+
+def test_model_handle_close_context_manager_and_weakref_release():
+    import gc
+    import weakref
+
+    h = tiny_model()
+    h.forward(["prime forward state"])
+    h._cache["test_entry"] = 42
+    h._gen_prompt_lens = torch.tensor([3])
+    assert h._state_hook is not None and bool(h._fwd_state) and bool(h._cache)
+
+    ref = weakref.ref(h.model)
+    h.close()
+    assert h._state_hook is None
+    assert h._cache == {} and h._fwd_state == {} and h._gen_prompt_lens is None
+    # Idempotent second close
+    h.close()
+    del h
+    gc.collect()
+    assert ref() is None
+
+    # Context manager protocol also calls close() and releases model cleanly
+    with tiny_model() as h_ctx:
+        ref_ctx = weakref.ref(h_ctx.model)
+        assert h_ctx.forward(["context manager forward"]).shape[0] == 1
+    assert h_ctx._state_hook is None
+    del h_ctx
+    gc.collect()
+    assert ref_ctx() is None

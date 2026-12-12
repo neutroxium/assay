@@ -157,11 +157,27 @@ class ModelHandle:
     _fwd_state: dict = field(default_factory=dict, repr=False)
     _cache: dict = field(default_factory=dict, repr=False)
     _gen_prompt_lens: torch.Tensor | None = field(default=None, repr=False)
+    _state_hook: Any = field(default=None, init=False, repr=False)
 
     def __post_init__(self) -> None:
         self.model.eval()
         # capture attention_mask / cache_position of every top-level forward (incl. generate)
         self._state_hook = self.model.register_forward_pre_hook(self._capture_state, with_kwargs=True)
+
+    def close(self) -> None:
+        """Remove the handle's forward-state pre-hook and clear cached forward/norm state."""
+        if self._state_hook is not None:
+            self._state_hook.remove()
+            self._state_hook = None
+        self._cache.clear()
+        self._fwd_state.clear()
+        self._gen_prompt_lens = None
+
+    def __enter__(self) -> ModelHandle:
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
 
     # ---------------------------------------------------------------- metadata
     @property

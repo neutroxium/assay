@@ -496,3 +496,53 @@ def test_tuned_lens_strict_input_validation_and_overlap_guard():
     assert res_ov.passes is False
     assert any("EXPLORATORY" in w or "allow_overlap" in w for w in res_ov.warnings)
     json.dumps(res_ov.to_dict(), allow_nan=False)
+
+
+def test_tuned_lens_subset_layers_and_device_accelerated_unembed_parity():
+    h64 = _make_planted_rotation_model()  # 3 layers, d_model=16, float64
+    tr = [
+        "The quick brown fox jumps over the lazy dog in the quiet valley.",
+        "Bright stars shimmered above the dark mountain ridge at midnight.",
+        "Engineers calibrated the optical interferometer before sunrise.",
+        "Autumn wind carried golden leaves across the cobblestone square.",
+    ]
+    ev = [
+        "Fresh snow blanketed the cedar forest beside the frozen stream.",
+        "Scientists measured thermal conductivity across ceramic plates.",
+        "Travelers crossed the stone aqueduct under clear summer skies.",
+    ]
+
+    full_res = evaluate_tuned_lens(h64, train_texts=tr, eval_texts=ev, ridge_alpha=1e-3, n_perm=19, seed=0)
+    sub_res = evaluate_tuned_lens(h64, train_texts=tr, eval_texts=ev, layers=[1], ridge_alpha=1e-3, n_perm=19, seed=0)
+    assert [ls.layer for ls in sub_res.layers] == [1]
+    assert sub_res.layers[0].kl_reduction == pytest.approx(full_res.layers[1].kl_reduction, abs=1e-12)
+    assert sub_res.mean_kl_reduction == pytest.approx(sub_res.layers[0].kl_reduction, abs=1e-12)
+    assert sub_res.passes is True
+    for bad_layers, err_cls in (([], ValueError), ([3], ValueError), ([-1], ValueError), ([True], ValueError), ("1", TypeError)):
+        with pytest.raises(err_cls):
+            evaluate_tuned_lens(h64, train_texts=tr, eval_texts=ev, layers=bad_layers, n_perm=2)  # type: ignore[arg-type]
+
+    # Verify GPU/device chunked unembedding fast-path matches exact float64 CPU path within < 1e-5
+    # across bfloat16, float32, and float64 (and across both dual N_tr < d and primal N_tr >= d regimes)
+    for dt, d_mod in (("bfloat16", 64), ("float32", 64), ("float32", 16), ("float64", 32)):
+        hm = tiny_model("qwen3", seed=19, n_layers=3, d_model=d_mod, d_mlp=2 * d_mod, dtype=dt)
+        cpu_r = evaluate_tuned_lens(
+            hm, train_texts=tr[:2], eval_texts=ev[:2], ridge_alpha=1.0, n_perm=5, seed=3, chunk_rows=7,
+            _force_device_unembed=False,
+        )
+        gpu_r = evaluate_tuned_lens(
+            hm, train_texts=tr[:2], eval_texts=ev[:2], ridge_alpha=1.0, n_perm=5, seed=3, chunk_rows=7,
+            _force_device_unembed=True,
+        )
+        assert abs(cpu_r.mean_kl_reduction - gpu_r.mean_kl_reduction) < 1e-5, (dt, d_mod)
+        for lc, lg in zip(cpu_r.layers, gpu_r.layers):
+            assert lc.layer == lg.layer
+            assert abs(lc.raw_kl_to_final - lg.raw_kl_to_final) < 1e-5
+            assert abs(lc.tuned_kl_to_final - lg.tuned_kl_to_final) < 1e-5
+            assert abs(lc.kl_reduction - lg.kl_reduction) < 1e-5
+            assert abs(lc.raw_nll - lg.raw_nll) < 1e-5
+            assert abs(lc.tuned_nll - lg.tuned_nll) < 1e-5
+            assert abs(lc.raw_top1_agree - lg.raw_top1_agree) < 1e-5
+            assert abs(lc.tuned_top1_agree - lg.tuned_top1_agree) < 1e-5
+            assert lc.p_kl_reduction == lg.p_kl_reduction
+            assert lc.p_kl_reduction_holm == lg.p_kl_reduction_holm

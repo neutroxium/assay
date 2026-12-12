@@ -181,3 +181,154 @@ def test_layerwise_procrustes_profile_identical_and_perturbed_models():
     wrong = tiny_model("qwen3", seed=0, n_layers=2, d_model=32, d_mlp=64, dtype="float64")
     with pytest.raises(ValueError, match="n_layers"):
         layerwise_procrustes_profile(base, wrong, train_texts=tr, test_texts=te)
+
+
+def _brute_force_evaluate_procrustes(
+    X_train: np.ndarray,
+    Y_train: np.ndarray,
+    X_test: np.ndarray,
+    Y_test: np.ndarray,
+    *,
+    n_permutations: int,
+    seed: int,
+):
+    """Reference oracle calling full [2N, d] fit_orthogonal_procrustes on every single permutation."""
+    from assay.analysis.procrustes import ZERO_DIFF_FLOOR, ProcrustesEval, _r_rot, _sq_err
+    from assay.core.stats import empirical_p_upper
+
+    fit_u = fit_orthogonal_procrustes(X_train, Y_train, centered=False)
+    fit_c = fit_orthogonal_procrustes(X_train, Y_train, centered=True)
+    in_e_raw = _sq_err(Y_train, X_train)
+    in_e_proc = _sq_err(Y_train, fit_u.apply(X_train))
+    ho_e_raw = _sq_err(Y_test, X_test)
+    ho_e_proc = _sq_err(Y_test, fit_u.apply(X_test))
+    in_r = _r_rot(in_e_raw, in_e_proc, ZERO_DIFF_FLOOR)
+    ho_r = _r_rot(ho_e_raw, ho_e_proc, ZERO_DIFF_FLOOR)
+
+    assert fit_c.mean_x is not None and fit_c.mean_y is not None
+    mean_shift = fit_c.mean_y - fit_c.mean_x
+    in_c_e_raw = _sq_err(Y_train, X_train + mean_shift)
+    in_c_e_proc = _sq_err(Y_train, fit_c.apply(X_train))
+    ho_c_e_raw = _sq_err(Y_test, X_test + mean_shift)
+    ho_c_e_proc = _sq_err(Y_test, fit_c.apply(X_test))
+    in_c_r = _r_rot(in_c_e_raw, in_c_e_proc, ZERO_DIFF_FLOOR)
+    ho_c_r = _r_rot(ho_c_e_raw, ho_c_e_proc, ZERO_DIFF_FLOOR)
+    ho_ms_r2 = _r_rot(ho_e_raw, ho_c_e_raw, ZERO_DIFF_FLOOR)
+
+    rng = np.random.default_rng(seed)
+    delta_tr = Y_train - X_train
+    delta_c_tr = delta_tr - mean_shift
+    null_u: list[float] = []
+    null_c: list[float] = []
+    for _ in range(n_permutations):
+        perm = rng.permutation(X_train.shape[0])
+        if ho_r is not None:
+            fu = fit_orthogonal_procrustes(X_train, X_train + delta_tr[perm], centered=False)
+            eu = _sq_err(Y_test, fu.apply(X_test))
+            ru = _r_rot(ho_e_raw, eu, ZERO_DIFF_FLOOR)
+            assert ru is not None
+            null_u.append(ru)
+        if ho_c_r is not None:
+            fc = fit_orthogonal_procrustes(X_train, X_train + mean_shift + delta_c_tr[perm], centered=True)
+            ec = _sq_err(Y_test, fc.apply(X_test))
+            rc = _r_rot(ho_c_e_raw, ec, ZERO_DIFF_FLOOR)
+            assert rc is not None
+            null_c.append(rc)
+    rank_u, p_u = empirical_p_upper(ho_r, null_u) if ho_r is not None else (None, None)
+    rank_c, p_c = empirical_p_upper(ho_c_r, null_c) if ho_c_r is not None else (None, None)
+    return ProcrustesEval(
+        n_train=int(X_train.shape[0]),
+        n_test=int(X_test.shape[0]),
+        d=int(X_train.shape[1]),
+        subspace_dim=fit_u.subspace_dim,
+        active_rank=fit_u.active_rank,
+        distance_to_identity=fit_u.distance_to_identity(),
+        centered_distance_to_identity=fit_c.distance_to_identity(),
+        in_sample_e_raw=in_e_raw,
+        in_sample_e_proc=in_e_proc,
+        in_sample_r_rot=in_r,
+        heldout_e_raw=ho_e_raw,
+        heldout_e_proc=ho_e_proc,
+        heldout_r_rot=ho_r,
+        in_sample_centered_e_raw=in_c_e_raw,
+        in_sample_centered_e_proc=in_c_e_proc,
+        in_sample_centered_r_rot=in_c_r,
+        heldout_centered_e_raw=ho_c_e_raw,
+        heldout_centered_e_proc=ho_c_e_proc,
+        heldout_centered_r_rot=ho_c_r,
+        heldout_mean_shift_r2=ho_ms_r2,
+        n_permutations=n_permutations,
+        null_heldout_r_rot=null_u,
+        rank_heldout_r_rot=rank_u,
+        p_heldout_r_rot=p_u,
+        null_heldout_centered_r_rot=null_c,
+        rank_heldout_centered_r_rot=rank_c,
+        p_heldout_centered_r_rot=p_c,
+    )
+
+
+@pytest.mark.parametrize("regime", ["full_row_rank", "rank_deficient", "zero_train_subspace"])
+@pytest.mark.parametrize("use_torch", [False, True])
+def test_subspace_accelerated_procrustes_matches_bruteforce_under_1e11(regime: str, use_torch: bool):
+    rng = np.random.default_rng(2026)
+    N, d = 50, 192
+    if regime == "full_row_rank":
+        X_tr = rng.standard_normal((N, d))
+        Q_true = _subspace_rotation(d, k=24, rng=rng)
+        Y_tr = 0.8 * (X_tr @ Q_true) + 0.35 * rng.standard_normal((N, d)) + rng.standard_normal(d) * 0.4
+        X_te = rng.standard_normal((N, d))
+        Y_te = 0.8 * (X_te @ Q_true) + 0.35 * rng.standard_normal((N, d)) + rng.standard_normal(d) * 0.4
+    elif regime == "rank_deficient":
+        Bx = rng.standard_normal((d, 16))
+        By = rng.standard_normal((d, 16))
+        shift = rng.standard_normal(d) * 0.75
+        X_tr = rng.standard_normal((N, 16)) @ Bx.T
+        Y_tr = rng.standard_normal((N, 16)) @ By.T + shift
+        X_te = rng.standard_normal((N, 16)) @ Bx.T + 0.1 * rng.standard_normal((N, d))
+        Y_te = rng.standard_normal((N, 16)) @ By.T + shift + 0.1 * rng.standard_normal((N, d))
+    else:
+        X_tr = np.zeros((N, d), dtype=np.float64)
+        Y_tr = np.zeros((N, d), dtype=np.float64)
+        X_te = rng.standard_normal((12, d))
+        Y_te = rng.standard_normal((12, d))
+
+    ref = _brute_force_evaluate_procrustes(X_tr, Y_tr, X_te, Y_te, n_permutations=19, seed=13)
+    fast = evaluate_procrustes(X_tr, Y_tr, X_te, Y_te, n_permutations=19, seed=13, _use_torch_svd=use_torch)
+
+    assert fast.n_train == ref.n_train and fast.n_test == ref.n_test and fast.d == ref.d
+    assert fast.subspace_dim == ref.subspace_dim and fast.active_rank == ref.active_rank
+    assert fast.rank_heldout_r_rot == ref.rank_heldout_r_rot
+    assert fast.rank_heldout_centered_r_rot == ref.rank_heldout_centered_r_rot
+
+    scalar_fields = (
+        "distance_to_identity",
+        "centered_distance_to_identity",
+        "in_sample_e_raw",
+        "in_sample_e_proc",
+        "in_sample_r_rot",
+        "heldout_e_raw",
+        "heldout_e_proc",
+        "heldout_r_rot",
+        "in_sample_centered_e_raw",
+        "in_sample_centered_e_proc",
+        "in_sample_centered_r_rot",
+        "heldout_centered_e_raw",
+        "heldout_centered_e_proc",
+        "heldout_centered_r_rot",
+        "heldout_mean_shift_r2",
+        "p_heldout_r_rot",
+        "p_heldout_centered_r_rot",
+    )
+    for fld in scalar_fields:
+        va, vb = getattr(fast, fld), getattr(ref, fld)
+        if vb is None:
+            assert va is None, fld
+        else:
+            assert va is not None and abs(float(va) - float(vb)) < 1e-11, (fld, va, vb)
+
+    assert len(fast.null_heldout_r_rot) == len(ref.null_heldout_r_rot) == 19
+    assert len(fast.null_heldout_centered_r_rot) == len(ref.null_heldout_centered_r_rot) == 19
+    max_diff_u = max(abs(a - b) for a, b in zip(fast.null_heldout_r_rot, ref.null_heldout_r_rot))
+    max_diff_c = max(abs(a - b) for a, b in zip(fast.null_heldout_centered_r_rot, ref.null_heldout_centered_r_rot))
+    assert max_diff_u < 1e-11, max_diff_u
+    assert max_diff_c < 1e-11, max_diff_c

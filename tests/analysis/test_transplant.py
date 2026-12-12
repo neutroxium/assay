@@ -908,6 +908,31 @@ def test_audit_transplant_with_procrustes_geometry():
     assert r.restored
     d = _strict_json(r)
     assert d["settings"]["run_procrustes"] is True and len(d["procrustes"]["layers"]) == 3
+    assert d["settings"]["procrustes_layers"] is None
+
+    # Subset procrustes_layers evaluates and Holm-adjusts strictly over the requested layers
+    r_sub = T.audit_transplant(
+        b,
+        t,
+        **{
+            **FAST,
+            "run_neuron_transplant": False,
+            "run_depth_quartiles": False,
+            "run_necessity": False,
+            "run_procrustes": True,
+            "procrustes_permutations": 3,
+            "procrustes_layers": [0, 2, 0],
+        },
+    )
+    assert r_sub.procrustes is not None
+    assert [lp.layer for lp in r_sub.procrustes.layers] == [0, 2]
+    assert r_sub.settings["procrustes_layers"] == [0, 2]
+    assert r_sub.procrustes.layers[0].eval.heldout_r_rot is None
+    assert r_sub.procrustes.layers[1].layer == 2 and r_sub.procrustes.layers[1].eval.heldout_r_rot is not None
+    assert r_sub.restored
+    for bad_layers, err_cls in (([], ValueError), ([99], ValueError), ([-1], ValueError), ([True], ValueError), ("0", TypeError)):
+        with pytest.raises(err_cls):
+            T.audit_transplant(b, t, **{**FAST, "run_procrustes": True, "procrustes_layers": bad_layers})
 
 
 def test_domain_sliced_scoring_with_prompt_domains():

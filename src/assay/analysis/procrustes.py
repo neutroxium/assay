@@ -24,6 +24,7 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 import numpy as np
+import torch
 
 from assay.core._passages import calibration_passages, evaluation_passages
 from assay.core.hooks import record_residual
@@ -50,6 +51,54 @@ def _as_2d_float64(x: Any, what: str) -> np.ndarray:
     if not bool(np.isfinite(arr).all()):
         raise FloatingPointError(f"{what} must be finite")
     return arr
+
+
+def _solve_subspace_q_sub_np(M: np.ndarray, tol: float | None = None) -> tuple[np.ndarray, int]:
+    """Solve ``Q_sub in O(m)`` with minimum-norm polar nullspace completion from ``[m, m]`` cross-covariance ``M``."""
+    m = int(M.shape[0])
+    if m == 0:
+        return np.empty((0, 0), dtype=np.float64), 0
+    eps = np.finfo(np.float64).eps
+    U, s, Vt = np.linalg.svd(M, full_matrices=True)
+    m_thresh = float(tol) if tol is not None else (max(m, 1) * eps * float(s[0]) if s.size else 0.0)
+    r = int(np.sum(s > m_thresh)) if (s.size and float(s[0]) > 0.0) else 0
+    if r == 0:
+        Q_sub = np.eye(m, dtype=np.float64)
+    elif r == m:
+        Q_sub = U @ Vt
+    else:
+        U1, U2 = U[:, :r], U[:, r:]
+        V1, V2 = Vt[:r, :].T, Vt[r:, :].T
+        # Closest-to-identity polar completion on the nullspace: maximize tr(U2 W V2^T) = tr(W^T (U2^T V2))
+        C = U2.T @ V2
+        pl, _, prt = np.linalg.svd(C, full_matrices=True)
+        W_star = pl @ prt
+        Q_sub = U1 @ V1.T + U2 @ W_star @ V2.T
+    return Q_sub, r
+
+
+def _solve_subspace_q_sub_torch(M: torch.Tensor, tol: float | None = None) -> tuple[torch.Tensor, int]:
+    """Float64 PyTorch (CUDA/CPU) solver for ``Q_sub in O(m)`` with minimum-norm polar nullspace completion."""
+    m = int(M.shape[0])
+    if m == 0:
+        return torch.empty((0, 0), dtype=torch.float64, device=M.device), 0
+    eps = float(np.finfo(np.float64).eps)
+    U, s, Vt = torch.linalg.svd(M, full_matrices=True)
+    s0 = float(s[0].item()) if s.numel() else 0.0
+    m_thresh = float(tol) if tol is not None else (max(m, 1) * eps * s0 if s.numel() else 0.0)
+    r = int((s > m_thresh).sum().item()) if (s.numel() and s0 > 0.0) else 0
+    if r == 0:
+        Q_sub = torch.eye(m, dtype=torch.float64, device=M.device)
+    elif r == m:
+        Q_sub = U @ Vt
+    else:
+        U1, U2 = U[:, :r], U[:, r:]
+        V1, V2 = Vt[:r, :].T, Vt[r:, :].T
+        C = U2.T @ V2
+        pl, _, prt = torch.linalg.svd(C, full_matrices=True)
+        W_star = pl @ prt
+        Q_sub = U1 @ V1.T + U2 @ W_star @ V2.T
+    return Q_sub, r
 
 
 @dataclass
@@ -166,23 +215,7 @@ def fit_orthogonal_procrustes(
     A = xw @ V  # [N, m]
     B = yw @ V  # [N, m]
     M = A.T @ B  # [m, m]
-
-    U, s, Vt = np.linalg.svd(M, full_matrices=True)
-    m_thresh = float(tol) if tol is not None else (max(m, 1) * eps * float(s[0]) if s.size else 0.0)
-    r = int(np.sum(s > m_thresh)) if (s.size and float(s[0]) > 0.0) else 0
-
-    if r == 0:
-        Q_sub = np.eye(m, dtype=np.float64)
-    elif r == m:
-        Q_sub = U @ Vt
-    else:
-        U1, U2 = U[:, :r], U[:, r:]
-        V1, V2 = Vt[:r, :].T, Vt[r:, :].T
-        # Closest-to-identity polar completion on the nullspace: maximize tr(U2 W V2^T) = tr(W^T (U2^T V2))
-        C = U2.T @ V2
-        pl, _, prt = np.linalg.svd(C, full_matrices=True)
-        W_star = pl @ prt
-        Q_sub = U1 @ V1.T + U2 @ W_star @ V2.T
+    Q_sub, r = _solve_subspace_q_sub_np(M, tol=tol)
 
     return ProcrustesFit(
         V=V,
@@ -253,6 +286,7 @@ def evaluate_procrustes(
     n_permutations: int = 19,
     seed: int = 0,
     zero_diff_tol: float = ZERO_DIFF_FLOOR,
+    _use_torch_svd: bool | None = None,
 ) -> ProcrustesEval:
     """Fit uncentered and centered minimum-norm Procrustes on train, evaluate on held-out test, and run a
     drift-permutation null.
@@ -301,29 +335,95 @@ def evaluate_procrustes(
     ho_c_r = _r_rot(ho_c_e_raw, ho_c_e_proc, zero_diff_tol)
     ho_ms_r2 = _r_rot(ho_e_raw, ho_c_e_raw, zero_diff_tol)
 
-    # Drift-permutation null
+    # Subspace-accelerated drift-permutation null:
+    # For every permutation `perm`, span(rows(xtr), rows(xtr + delta_tr[perm])) == span(rows(xtr), rows(ytr)) == span(V_u)
+    # and (since mean(delta_c_tr[perm]) == 0) span(rows(xw_tr), rows(xw_tr + delta_c_tr[perm])) == span(V_c).
+    # Project train/test into V_u and V_c ONCE; each permutation solves only an [m, m] SVD + polar completion.
     n_perm = int(n_permutations)
     null_u: list[float] = []
     null_c: list[float] = []
     rank_u = p_u = rank_c = p_c = None
     if n_perm > 0 and (ho_r is not None or ho_c_r is not None):
         rng = np.random.default_rng(seed)
+        perms = [rng.permutation(xtr.shape[0]) for _ in range(n_perm)]
         delta_tr = ytr - xtr
         delta_c_tr = delta_tr - mean_shift
-        for _ in range(n_perm):
-            perm = rng.permutation(xtr.shape[0])
-            if ho_r is not None:
-                f_null_u = fit_orthogonal_procrustes(xtr, xtr + delta_tr[perm], centered=False)
-                e_null_u = _sq_err(yte, f_null_u.apply(xte))
-                r_nu = _r_rot(ho_e_raw, e_null_u, zero_diff_tol)
-                assert r_nu is not None
-                null_u.append(r_nu)
-            if ho_c_r is not None:
-                f_null_c = fit_orthogonal_procrustes(xtr, xtr + mean_shift + delta_c_tr[perm], centered=True)
-                e_null_c = _sq_err(yte, f_null_c.apply(xte))
-                r_nc = _r_rot(ho_c_e_raw, e_null_c, zero_diff_tol)
-                assert r_nc is not None
-                null_c.append(r_nc)
+        use_torch = torch.cuda.is_available() if _use_torch_svd is None else bool(_use_torch_svd)
+        svd_dev = torch.device("cuda" if torch.cuda.is_available() and use_torch else "cpu")
+
+        if ho_r is not None:
+            if fit_u.subspace_dim == 0:
+                null_u = [0.0] * n_perm
+            else:
+                V_u = fit_u.V
+                A_tr_u = xtr @ V_u
+                D_tr_u = delta_tr @ V_u
+                A_te_u = xte @ V_u
+                Y_te_Vu = yte @ V_u
+                perp_u = (yte - xte) - (Y_te_Vu - A_te_u) @ V_u.T
+                e_perp_u = float(np.sum(perp_u * perp_u))
+                if use_torch:
+                    with torch.no_grad():
+                        A_tr_ut = torch.from_numpy(A_tr_u).to(device=svd_dev, dtype=torch.float64)
+                        D_tr_ut = torch.from_numpy(D_tr_u).to(device=svd_dev, dtype=torch.float64)
+                        A_te_ut = torch.from_numpy(A_te_u).to(device=svd_dev, dtype=torch.float64)
+                        Y_te_Vut = torch.from_numpy(Y_te_Vu).to(device=svd_dev, dtype=torch.float64)
+                        for perm in perms:
+                            perm_t = torch.from_numpy(perm).to(device=svd_dev, dtype=torch.long)
+                            M_ut = A_tr_ut.T @ (A_tr_ut + D_tr_ut.index_select(0, perm_t))
+                            Q_ut, _ = _solve_subspace_q_sub_torch(M_ut)
+                            diff_ut = Y_te_Vut - A_te_ut @ Q_ut
+                            e_null_u = e_perp_u + float((diff_ut * diff_ut).sum().item())
+                            r_nu = _r_rot(ho_e_raw, e_null_u, zero_diff_tol)
+                            assert r_nu is not None
+                            null_u.append(r_nu)
+                else:
+                    for perm in perms:
+                        M_u = A_tr_u.T @ (A_tr_u + D_tr_u[perm])
+                        Q_u, _ = _solve_subspace_q_sub_np(M_u)
+                        e_null_u = e_perp_u + _sq_err(Y_te_Vu, A_te_u @ Q_u)
+                        r_nu = _r_rot(ho_e_raw, e_null_u, zero_diff_tol)
+                        assert r_nu is not None
+                        null_u.append(r_nu)
+
+        if ho_c_r is not None:
+            if fit_c.subspace_dim == 0:
+                null_c = [0.0] * n_perm
+            else:
+                V_c = fit_c.V
+                xw_tr = xtr - fit_c.mean_x
+                A_tr_c = xw_tr @ V_c
+                D_tr_c = delta_c_tr @ V_c
+                xw_te = xte - fit_c.mean_x
+                yw_te = yte - fit_c.mean_y
+                A_te_c = xw_te @ V_c
+                Y_te_Vc = yw_te @ V_c
+                perp_c = (yw_te - xw_te) - (Y_te_Vc - A_te_c) @ V_c.T
+                e_perp_c = float(np.sum(perp_c * perp_c))
+                if use_torch:
+                    with torch.no_grad():
+                        A_tr_ct = torch.from_numpy(A_tr_c).to(device=svd_dev, dtype=torch.float64)
+                        D_tr_ct = torch.from_numpy(D_tr_c).to(device=svd_dev, dtype=torch.float64)
+                        A_te_ct = torch.from_numpy(A_te_c).to(device=svd_dev, dtype=torch.float64)
+                        Y_te_Vct = torch.from_numpy(Y_te_Vc).to(device=svd_dev, dtype=torch.float64)
+                        for perm in perms:
+                            perm_t = torch.from_numpy(perm).to(device=svd_dev, dtype=torch.long)
+                            M_ct = A_tr_ct.T @ (A_tr_ct + D_tr_ct.index_select(0, perm_t))
+                            Q_ct, _ = _solve_subspace_q_sub_torch(M_ct)
+                            diff_ct = Y_te_Vct - A_te_ct @ Q_ct
+                            e_null_c = e_perp_c + float((diff_ct * diff_ct).sum().item())
+                            r_nc = _r_rot(ho_c_e_raw, e_null_c, zero_diff_tol)
+                            assert r_nc is not None
+                            null_c.append(r_nc)
+                else:
+                    for perm in perms:
+                        M_c = A_tr_c.T @ (A_tr_c + D_tr_c[perm])
+                        Q_c, _ = _solve_subspace_q_sub_np(M_c)
+                        e_null_c = e_perp_c + _sq_err(Y_te_Vc, A_te_c @ Q_c)
+                        r_nc = _r_rot(ho_c_e_raw, e_null_c, zero_diff_tol)
+                        assert r_nc is not None
+                        null_c.append(r_nc)
+
         if ho_r is not None:
             rank_u, p_u = empirical_p_upper(ho_r, null_u)
         if ho_c_r is not None:
@@ -420,7 +520,20 @@ def layerwise_procrustes_profile(
         raise ValueError("train_texts holds no text")
     if not te_txts:
         raise ValueError("test_texts holds no text")
-    layer_list = list(range(h_base.n_layers)) if layers is None else list(dict.fromkeys(int(l) for l in layers))
+    if layers is None:
+        layer_list = list(range(h_base.n_layers))
+    else:
+        if isinstance(layers, (str, bytes)):
+            raise TypeError("layers must be a sequence of integer layer indices, not a string or bytes")
+        layer_list = []
+        for raw_l in layers:
+            if isinstance(raw_l, bool) or not isinstance(raw_l, (int, np.integer)):
+                raise ValueError(f"layer index must be an integer, got {raw_l!r}")
+            li = int(raw_l)
+            if not 0 <= li < h_base.n_layers:
+                raise ValueError(f"layer index {li} out of range [0, {h_base.n_layers})")
+            if li not in layer_list:
+                layer_list.append(li)
     if not layer_list:
         raise ValueError("layers is empty")
 
