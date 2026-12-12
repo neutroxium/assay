@@ -186,7 +186,7 @@ Assay v0.6.0 studies on public, ungated Qwen3 pairs (`Qwen/Qwen3-0.6B-Base -> Qw
 and `Qwen/Qwen3-1.7B-Base -> Qwen/Qwen3-1.7B`).
 
 - **Default safe mode (`CANARY = True`):** **`EXPLORATORY / TIMING, PARITY & PIPELINE CANARY ONLY`** (`CAP_CU = 1.0`, `STOP_CU = 0.8`, `MAX_WALL_S = 300`, `qwen3_0.6b` only; NOT used for formal Holm claims).
-- **Full pre-registered mode (`CANARY = False`):** Confirmatory benchmark (`CAP_CU = 12.0`, `STOP_CU = 9.5`, `MAX_WALL_S = 2400`, **L4 GPU preferred**, `MIN_VRAM_GB = 20.0`, Holm `m / (B + 1) <= 0.05` across every study).
+- **Full pre-registered mode (`CANARY = False`):** Confirmatory benchmark (`CAP_CU = 9.5`, `STOP_CU = 8.0`, `MAX_WALL_S = 4200`, **L4 GPU preferred**, `MIN_VRAM_GB = 20.0`, Holm `m / (B + 1) <= 0.05` across every study).
 - **Offline rehearsal (`TINY_REHEARSAL = True`):** Runs all 5 studies on `tiny_transplant_pair` at `0.00 CU` (`CAP_CU = 0.0`, `STOP_CU = 0.0`).
 - **Zero `userdata` & zero unpinned `git clone`:** Optional `HF_TOKEN` is read only from `os.environ`; stages immutable SHA-256-pinned wheel + study driver fail-closed.
 """,
@@ -196,12 +196,34 @@ and `Qwen/Qwen3-1.7B-Base -> Qwen/Qwen3-1.7B`).
             f'''"""Cell 1: Pre-registered execution flags, budget ceilings, and immutable SHA-256 pins."""
 
 import hashlib
+import importlib
+import importlib.metadata
+import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
-# Execution mode (safe Exploratory Canary by default!)
-CANARY = os.environ.get("CANARY", "1").strip().lower() in ("1", "true", "yes")
-TINY_REHEARSAL = os.environ.get("TINY_REHEARSAL", "0").strip().lower() in ("1", "true", "yes")
+from packaging.version import Version
+
+
+def _parse_env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    norm = raw.strip().lower()
+    if norm in ("1", "true", "yes"):
+        return True
+    if norm in ("0", "false", "no"):
+        return False
+    raise ValueError(
+        f"Invalid boolean environment variable {{name}}={{raw!r}}; expected 1/true/yes or 0/false/no."
+    )
+
+
+# Execution mode (safe Exploratory Canary by default; fail-closed on invalid values)
+CANARY = _parse_env_bool("CANARY", True)
+TINY_REHEARSAL = _parse_env_bool("TINY_REHEARSAL", False)
 
 # Explicit compute-unit & wall-clock ceilings matching docs/PREREG_V06_EMPIRICAL_BENCHMARK.md
 if TINY_REHEARSAL:
@@ -213,9 +235,9 @@ elif CANARY:
     STOP_CU = 0.8
     MAX_WALL_S = 300.0
 else:
-    CAP_CU = 12.0
-    STOP_CU = 9.5
-    MAX_WALL_S = 2400.0
+    CAP_CU = 9.5
+    STOP_CU = 8.0
+    MAX_WALL_S = 4200.0
 
 SEED = int(os.environ.get("ASSAY_SEED", "0"))
 DTYPE = os.environ.get("ASSAY_DTYPE", "bfloat16")
@@ -240,12 +262,6 @@ print(f"Pinned src    SHA-256: {{PINNED_SRC_INVENTORY_SHA256}}")
             "cell-install",
             f'''"""Cell 2: Verify SHA-256-pinned wheel & study driver fail-closed (no remote repo cloning)."""
 
-import importlib
-import importlib.metadata
-import subprocess
-import sys
-from packaging.version import Version
-
 
 def _sha256_path(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
@@ -264,7 +280,7 @@ def _compute_local_src_inventory_sha256(src_root: Path) -> str:
     h = hashlib.sha256()
     for rel_posix, fp in entries:
         raw = fp.read_bytes()
-        h.update(f"{{rel_posix}}\\t{{len(raw)}}\\t{{hashlib.sha256(raw).hexdigest()}}\\n".encode("utf-8"))
+        h.update(f"{{rel_posix}}\\t{{len(raw)}}\\t{{hashlib.sha256(raw).hexdigest()}}\\n".encode())
     return h.hexdigest()
 
 
@@ -283,7 +299,8 @@ else:
 if not STUDY_PATH.is_file():
     raise RuntimeError(
         f"Pinned study driver not found at {{STUDY_PATH}}; stage via "
-        "--upload scripts/v06_colab_study.py (unpinned remote repository cloning is disabled)."
+        "--upload scripts/v06_colab_study.py:/content/v06_colab_study.py "
+        "(unpinned remote repository cloning is disabled)."
     )
 actual_study_sha = _sha256_path(STUDY_PATH)
 if actual_study_sha != PINNED_STUDY_SHA256:
@@ -320,7 +337,9 @@ else:
     if _local_repo is None:
         raise RuntimeError(
             "Immutable Assay v0.6.0 package missing: upload {WHEEL_FILENAME} and "
-            "scripts/v06_colab_study.py via --upload (unpinned remote repository cloning is prohibited)."
+            "scripts/v06_colab_study.py via --upload <local_wheel>:/content/{WHEEL_FILENAME} "
+            "--upload scripts/v06_colab_study.py:/content/v06_colab_study.py "
+            "(unpinned remote repository cloning is prohibited)."
         )
     actual_src_sha = _compute_local_src_inventory_sha256(_local_repo / "src")
     if actual_src_sha != PINNED_SRC_INVENTORY_SHA256:
@@ -353,7 +372,7 @@ if install_specs:
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", *install_specs], check=True)
     importlib.invalidate_caches()
 
-import transformers
+import transformers  # noqa: E402
 
 assert Version(transformers.__version__) >= Version("5.2"), (
     f"transformers>=5.2 required for Assay v0.6.0, got {{transformers.__version__!r}}"
@@ -365,11 +384,9 @@ print(f"transformers={{transformers.__version__}} verified (>=5.2)")
             "cell-verify-env",
             '''"""Cell 3: Verify Assay v0.6.0, transformers>=5.2, and CUDA GPU VRAM >= 20.0 GB."""
 
-import torch
-import transformers
-from packaging.version import Version
+import torch  # noqa: E402
 
-import assay
+import assay  # noqa: E402
 
 assert assay.__version__ == "0.6.0", f"expected assay 0.6.0, got {assay.__version__!r}"
 assert Version(transformers.__version__) >= Version("5.2"), (
@@ -395,9 +412,7 @@ elif not TINY_REHEARSAL:
             "cell-run",
             '''"""Cell 4: Execute all 5 pre-registered studies with budget guard, resume, and error isolation."""
 
-import json
-
-import v06_colab_study
+import v06_colab_study  # noqa: E402
 
 manifest = v06_colab_study.run_all(
     OUT_DIR,
@@ -427,8 +442,6 @@ if manifest.get("full_run_extrapolation"):
         _code_cell(
             "cell-report",
             '''"""Cell 5: Print rendered benchmark report & artifact SHA-256 inventory (exits 0 cleanly)."""
-
-import json
 
 report_path = OUT_DIR / "benchmark_report.md"
 if report_path.is_file():

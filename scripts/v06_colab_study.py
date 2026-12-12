@@ -11,16 +11,19 @@ Three strict execution modes (configured via CLI flags or environment variables)
      (CAP_CU=1.0, STOP_CU=0.8, MAX_WALL_S=300) on Qwen3-0.6B only with small control budgets (n_controls=3,
      n_perm=5), checking VRAM/disk fit, zero NaN/Inf, compiled o_proj and down_proj BF16 weight parity +
      SHA-256 restore, provenance_receipt compliance, and heuristic timing. Not used for formal Holm claims.
-  3. CANARY=0: full pre-registered confirmatory benchmark (CAP_CU=12.0, STOP_CU=9.5, MAX_WALL_S=2400, L4 GPU
+  3. CANARY=0: full pre-registered confirmatory benchmark (CAP_CU=9.5, STOP_CU=8.0, MAX_WALL_S=4200, L4 GPU
      preferred, MIN_VRAM_GB=20.0) across both model pairs with Holm-reachable null budgets (m / (B + 1) <= 0.05
      for every study family).
 
 Security & governance guarantees:
   - Never uses Colab secrets/userdata APIs; optional HF_TOKEN is read strictly from os.environ.
+  - Strictly validates boolean mode env vars (CANARY, TINY_REHEARSAL); rejects typos/empty values fail-closed.
   - Resolves exact Hugging Face commit SHAs via huggingface_hub.model_info(repo_id).sha and pins revision=sha.
-  - Freezes PreregSpec to disk strictly BEFORE invoking each study runner and verifies provenance_receipt on disk.
-  - Binds primary result, extras_sha256, config_sha256, and study_config into receipt.json; parameter-bound resume
-    invalidates automatically on any config, seed, mode, dtype, driver, revision, or extras drift.
+  - Freezes PreregSpec to disk strictly BEFORE invoking each study runner (preserving frozen *_prereg.json on
+    error or budget stop) and verifies provenance_receipt on disk.
+  - Binds base_receipt, result_sha256, extras_sha256, config_sha256, study_config, library_versions, and
+    prospective_prereg_saved_utc under extended_receipt_sha256; parameter-bound resume invalidates automatically
+    on any config, seed, mode, dtype, driver, library, revision, extras, or receipt tampering.
   - Closes ModelHandle hooks/caches explicitly (releasing h_base immediately after Study 4) to prevent VRAM leaks.
   - Incremental atomic persistence after every study + error isolation across SHA resolution, model loads, and studies.
 """
@@ -65,13 +68,13 @@ CANARY_CAP_CU: float = 1.0
 CANARY_STOP_CU: float = 0.8
 CANARY_MAX_WALL_S: float = 300.0
 
-FULL_CAP_CU: float = 12.0
-FULL_STOP_CU: float = 9.5
-FULL_MAX_WALL_S: float = 2400.0
+FULL_CAP_CU: float = 9.5
+FULL_STOP_CU: float = 8.0
+FULL_MAX_WALL_S: float = 4200.0
 
 RATE_CU_PER_HR: dict[str, float] = {
     "L4": 4.8,
-    "A100": 7.5,
+    "A100": 11.8,
     "G4": 16.84,
     "B200": 16.84,
     "BLACKWELL": 16.84,
@@ -135,6 +138,21 @@ def _canonical_json_sha256(payload: Mapping[str, Any]) -> str:
 def _driver_sha256() -> str:
     here = Path(__file__).resolve()
     return sha256_file(here) if here.is_file() else ""
+
+
+def _collect_library_versions(gpu_name: str) -> dict[str, Any]:
+    """Capture exact runtime package, CUDA, and GPU versions for cryptographic receipt & manifest binding."""
+    import numpy as np
+    import transformers
+
+    return {
+        "assay": str(assay.__version__),
+        "torch": str(torch.__version__),
+        "transformers": str(transformers.__version__),
+        "numpy": str(np.__version__),
+        "cuda": str(torch.version.cuda) if torch.version.cuda is not None else None,
+        "gpu_name": str(gpu_name),
+    }
 
 
 def _write_json_atomic(path: Path, payload: Any) -> str:
@@ -430,6 +448,7 @@ def _study_protocol(
     dtype: str,
     seed: int,
     driver_sha256: str,
+    library_versions: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     """Construct prospective ``PreregSpec`` kwargs, full ``study_config``, and ``config_sha256`` BEFORE running."""
     params = _resolve_study_params(
@@ -501,6 +520,11 @@ def _study_protocol(
         "seed": int(seed),
         "notes": notes,
     }
+    lib_vers = (
+        dict(library_versions)
+        if library_versions is not None
+        else _collect_library_versions("CPU" if tiny_rehearsal else detect_gpu_rate_cu_per_hr(None)[0])
+    )
     study_config: dict[str, Any] = {
         "study": study_name,
         "mode": mode,
@@ -518,6 +542,7 @@ def _study_protocol(
         "seed": int(seed),
         "driver_sha256": driver_sha256,
         "assay_version": assay.__version__,
+        "library_versions": lib_vers,
         **params,
     }
     config_sha256 = _canonical_json_sha256(study_config)
@@ -528,22 +553,50 @@ def _has_valid_completed_study(
     paths: dict[str, Path],
     expected_config_sha256: str,
 ) -> tuple[bool, dict[str, Any] | None]:
-    """Return ``(True, stored_receipt)`` iff all 4 study files exist and config, extras, and provenance match."""
+    """Return ``(True, stored_receipt)`` iff all 4 study files exist and extended receipt + provenance match."""
     if not all(paths[k].is_file() for k in ("prereg", "result", "extras", "receipt")):
         return False, None
     try:
         stored = json.loads(paths["receipt"].read_text(encoding="utf-8"))
         if not isinstance(stored, dict):
             return False, None
-        if stored.get("config_sha256") != expected_config_sha256:
+        if stored.get("passed") is not True:
             return False, None
+        saved_ts = stored.get("prospective_prereg_saved_utc")
+        if not isinstance(saved_ts, str) or not saved_ts.strip():
+            return False, None
+
+        ext_sha = stored.get("extended_receipt_sha256")
+        if not isinstance(ext_sha, str) or len(ext_sha) != 64:
+            return False, None
+        payload_without_ext = {k: v for k, v in stored.items() if k != "extended_receipt_sha256"}
+        if _canonical_json_sha256(payload_without_ext) != ext_sha:
+            return False, None
+
+        stored_cfg = stored.get("study_config")
+        if not isinstance(stored_cfg, Mapping):
+            return False, None
+        recomputed_cfg_sha = _canonical_json_sha256(stored_cfg)
+        if recomputed_cfg_sha != stored.get("config_sha256") or recomputed_cfg_sha != expected_config_sha256:
+            return False, None
+
         expected_extras_sha = stored.get("extras_sha256")
         if not isinstance(expected_extras_sha, str) or sha256_file(paths["extras"]) != expected_extras_sha:
             return False, None
+
+        expected_result_sha = stored.get("result_sha256")
+        if not isinstance(expected_result_sha, str) or sha256_file(paths["result"]) != expected_result_sha:
+            return False, None
+
         fresh = provenance_receipt(paths["prereg"], paths["result"])
     except Exception:  # noqa: BLE001
         return False, None
-    if fresh.get("passed") is True and stored.get("receipt_sha256") == fresh.get("receipt_sha256"):
+    if (
+        fresh.get("passed") is True
+        and stored.get("receipt_sha256") == fresh.get("receipt_sha256")
+        and stored.get("spec_sha256") == fresh.get("spec_sha256")
+        and stored.get("base_receipt") == fresh
+    ):
         return True, stored
     return False, None
 
@@ -552,6 +605,8 @@ def _budget_exceeded(el_now: float, cu_now: float, budget: RunBudget) -> str | N
     """Check positive CU and wall-clock ceilings; 0.0 ceilings disable that guard (e.g. TINY_REHEARSAL=1)."""
     if budget.stop_cu > 0.0 and cu_now >= budget.stop_cu:
         return f"estimated CU {cu_now:.4f} >= STOP_CU {budget.stop_cu:.4f}"
+    if budget.cap_cu > 0.0 and cu_now > budget.cap_cu:
+        return f"estimated CU {cu_now:.4f} > CAP_CU {budget.cap_cu:.4f}"
     if budget.cap_cu > 0.0 and cu_now >= budget.cap_cu:
         return f"estimated CU {cu_now:.4f} >= CAP_CU {budget.cap_cu:.4f}"
     if budget.max_wall_s > 0.0 and el_now >= budget.max_wall_s:
@@ -658,7 +713,11 @@ def _run_study1_patching_circuits(
         raise RuntimeError("study1 down_proj erasure compile_check failed")
     down_proj_check = eq_down.to_dict()
 
-    extras = {"presets": all_presets, "down_proj_compile_check": down_proj_check}
+    extras = {
+        "primary_preset": str(presets[0]),
+        "presets": all_presets,
+        "down_proj_compile_check": down_proj_check,
+    }
     return primary, extras
 
 
@@ -790,6 +849,7 @@ def _run_study4_transplant_geometry(
         run_neuron_transplant=bool(p["run_neuron_transplant"]),
         run_recruitment=bool(p["run_recruitment"]),
         seed=seed,
+        check_budget=check_budget,
     )
     if not tr.restored:
         raise RuntimeError("study4 transplant audit failed bit-for-bit weight restoration")
@@ -804,6 +864,7 @@ def _run_study4_transplant_geometry(
         n_perm=int(p["n_perm_cka"]),
         seed=seed,
         include_procrustes=True,
+        check_budget=check_budget,
     )
     extras = {"alignment_matrix": aln.to_dict()}
     return tr_d, extras
@@ -902,8 +963,17 @@ def _extract_study_highlights(
             p_nec = _fmt_num(primary.get("p_necessity"))
             cc = primary.get("compile_check") or {}
             dc = extras.get("down_proj_compile_check") or {}
-            presets = extras.get("presets") or {}
-            first_p = next(iter(presets.values()), {}) if isinstance(presets, Mapping) else {}
+            presets_map = extras.get("presets") or {}
+            primary_preset = extras.get("primary_preset", "ioi")
+            if isinstance(presets_map, Mapping):
+                if isinstance(primary_preset, str) and primary_preset in presets_map:
+                    first_p = presets_map[primary_preset] or {}
+                elif "ioi" in presets_map:
+                    first_p = presets_map["ioi"] or {}
+                else:
+                    first_p = next(iter(presets_map.values()), {}) or {}
+            else:
+                first_p = {}
             rho = _fmt_num((first_p.get("atp") or {}).get("faithfulness_spearman_rho"), "+.2f")
             med = first_p.get("mediators") or {}
             p_int = _fmt_num(med.get("p_interaction"))
@@ -1024,6 +1094,7 @@ def _build_manifest(
     study_rows: list[dict[str, Any]],
     errors: list[dict[str, Any]],
     hardware: dict[str, Any],
+    library_versions: Mapping[str, Any],
     extrapolation: dict[str, Any] | None,
 ) -> dict[str, Any]:
     files: dict[str, dict[str, Any]] = {}
@@ -1037,6 +1108,7 @@ def _build_manifest(
         "schema": "assay/v06-colab-benchmark-manifest-v1",
         "timestamp_utc": datetime.now(UTC).isoformat(),
         "assay_version": assay.__version__,
+        "library_versions": dict(library_versions),
         "status": status,
         "mode": mode,
         "hardware": hardware,
@@ -1142,6 +1214,7 @@ def run_all(
     )
 
     hardware = preflight_hardware(out_path, require_gpu=not tiny_rehearsal)
+    lib_versions = _collect_library_versions(budget.gpu_name)
     driver_sha = _driver_sha256()
     t_start = clock()
 
@@ -1170,10 +1243,7 @@ def run_all(
 
     def _current_status(el_s: float, cu_val: float, *, final_pass: bool = False) -> tuple[str, bool]:
         stopped = budget_stopped
-        if final_pass and (
-            (budget.cap_cu > 0.0 and cu_val >= budget.cap_cu)
-            or (budget.max_wall_s > 0.0 and el_s >= budget.max_wall_s)
-        ):
+        if final_pass and _budget_exceeded(el_s, cu_val, budget) is not None:
             stopped = True
         if stopped:
             return "stopped_budget", True
@@ -1200,6 +1270,7 @@ def run_all(
         summary = {
             "schema": "assay/v06-colab-benchmark-summary-v1",
             "assay_version": assay.__version__,
+            "library_versions": dict(lib_versions),
             "status": status_now,
             "mode": mode,
             "hardware": hardware,
@@ -1230,6 +1301,7 @@ def run_all(
             study_rows=study_rows,
             errors=errors,
             hardware=hardware,
+            library_versions=lib_versions,
             extrapolation=extrap,
         )
         manifest_sha = _write_json_atomic(out_path / "manifest.json", manifest)
@@ -1307,6 +1379,7 @@ def run_all(
                 dtype=dtype,
                 seed=seed,
                 driver_sha256=driver_sha,
+                library_versions=lib_versions,
             )
             ok_prev, prev_receipt = _has_valid_completed_study(paths, exp_cfg_sha)
             if ok_prev and prev_receipt is not None:
@@ -1317,6 +1390,7 @@ def run_all(
                     "status": "resumed",
                     "receipt_passed": True,
                     "receipt_sha256": prev_receipt["receipt_sha256"],
+                    "extended_receipt_sha256": prev_receipt["extended_receipt_sha256"],
                     "spec_sha256": prev_receipt["spec_sha256"],
                     "config_sha256": prev_receipt["config_sha256"],
                     "extras_sha256": prev_receipt["extras_sha256"],
@@ -1441,6 +1515,7 @@ def run_all(
                             dtype=dtype,
                             seed=seed,
                             driver_sha256=driver_sha,
+                            library_versions=lib_versions,
                         )
 
                         # Clear any stale invalidated outputs before prospectively freezing PreregSpec to disk.
@@ -1479,20 +1554,28 @@ def run_all(
                         _assert_no_nonfinite(primary, f"{run_id}.primary")
                         _assert_no_nonfinite(extras, f"{run_id}.extras")
 
-                        _write_json_atomic(paths["result"], primary)
+                        result_sha = _write_json_atomic(paths["result"], primary)
                         extras_sha = _write_json_atomic(paths["extras"], extras)
                         base_receipt = provenance_receipt(paths["prereg"], paths["result"])
                         if base_receipt["passed"] is not True:
                             raise RuntimeError(f"provenance_receipt failed: {base_receipt['deviations']}")
 
-                        full_receipt = {
+                        payload_without_ext_sha = {
                             **base_receipt,
+                            "base_receipt": base_receipt,
+                            "result_sha256": result_sha,
                             "extras_file": paths["extras"].name,
                             "extras_sha256": extras_sha,
                             "extras_bytes": paths["extras"].stat().st_size,
                             "config_sha256": config_sha256,
                             "study_config": study_config,
                             "prospective_prereg_saved_utc": prospective_saved_utc,
+                            "library_versions": dict(lib_versions),
+                        }
+                        extended_receipt_sha = _canonical_json_sha256(payload_without_ext_sha)
+                        full_receipt = {
+                            **payload_without_ext_sha,
+                            "extended_receipt_sha256": extended_receipt_sha,
                         }
                         _write_json_atomic(paths["receipt"], full_receipt)
 
@@ -1504,6 +1587,7 @@ def run_all(
                         "status": "ok",
                         "receipt_passed": True,
                         "receipt_sha256": full_receipt["receipt_sha256"],
+                        "extended_receipt_sha256": extended_receipt_sha,
                         "spec_sha256": full_receipt["spec_sha256"],
                         "config_sha256": config_sha256,
                         "extras_sha256": extras_sha,
@@ -1514,8 +1598,6 @@ def run_all(
                 except _BudgetExceededError as exc:
                     step_s = max(0.0, float(clock() - step_t0))
                     budget_stopped = True
-                    if not paths["receipt"].is_file() and paths["prereg"].is_file():
-                        paths["prereg"].unlink(missing_ok=True)
                     study_rows.append({
                         "run_id": run_id,
                         "pair": slug,
@@ -1527,8 +1609,6 @@ def run_all(
                     })
                 except Exception as exc:  # noqa: BLE001 - isolate errors so completed paid results survive
                     step_s = max(0.0, float(clock() - step_t0))
-                    if not paths["receipt"].is_file() and paths["prereg"].is_file():
-                        paths["prereg"].unlink(missing_ok=True)
                     tb_tail = traceback.format_exc().strip().splitlines()[-4:]
                     errors.append({
                         "run_id": run_id,
@@ -1579,10 +1659,18 @@ def run_all(
 
 
 def _env_flag(name: str, default: bool) -> bool:
+    """Strictly parse a boolean env var; reject unrecognized or empty explicitly-set values fail-closed."""
     val = os.environ.get(name)
-    if val is None or not val.strip():
+    if val is None:
         return default
-    return val.strip().lower() in ("1", "true", "yes", "on")
+    norm = val.strip().lower()
+    if norm in ("1", "true", "yes"):
+        return True
+    if norm in ("0", "false", "no"):
+        return False
+    raise ValueError(
+        f"invalid boolean environment variable {name}={val!r}; expected 1/true/yes or 0/false/no"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1598,7 +1686,7 @@ def main(argv: list[str] | None = None) -> int:
         "--full",
         action="store_true",
         default=not _env_flag("CANARY", True),
-        help="run full pre-registered benchmark (CANARY=0; CAP_CU=12.0, STOP_CU=9.5)",
+        help="run full pre-registered benchmark (CANARY=0; CAP_CU=9.5, STOP_CU=8.0, MAX_WALL_S=4200)",
     )
     parser.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
     parser.add_argument("--seed", type=int, default=0)

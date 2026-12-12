@@ -70,7 +70,11 @@ def _make_fast_compliant_runners(study_mod: Any, counter: dict[str, int] | None 
                 "p_necessity": 0.025,
                 "compile_check": {"equal": True, "restored": True},
             },
-            {"down_proj_compile_check": {"equal": True, "restored": True}, "presets": {}},
+            {
+                "primary_preset": p["presets"][0],
+                "down_proj_compile_check": {"equal": True, "restored": True},
+                "presets": {},
+            },
         )
 
     def r2(h_target: Any, *, canary: bool, tiny_rehearsal: bool, seed: int, check_budget: Any = None):
@@ -239,10 +243,30 @@ def test_v06_colab_rehearsal_all_5_studies_and_resume_bit_for_bit(tmp_path: Path
         receipt = json.loads((tmp_path / f"{run_id}_receipt.json").read_text(encoding="utf-8"))
         assert receipt["passed"] is True and receipt["deviations"] == []
         assert len(receipt["receipt_sha256"]) == 64
+        assert len(receipt["extended_receipt_sha256"]) == 64
+        assert receipt["result_sha256"] == before_hashes[f"{run_id}_result.json"]
         assert receipt["extras_sha256"] == before_hashes[f"{run_id}_extras.json"]
+        assert isinstance(receipt["base_receipt"], dict) and receipt["base_receipt"]["passed"] is True
+        assert set(receipt["library_versions"].keys()) == {
+            "assay",
+            "torch",
+            "transformers",
+            "numpy",
+            "cuda",
+            "gpu_name",
+        }
         assert len(receipt["config_sha256"]) == 64
         assert isinstance(receipt["study_config"], dict)
+        assert receipt["study_config"]["library_versions"] == receipt["library_versions"]
         assert receipt["prospective_prereg_saved_utc"].endswith("Z")
+    assert set(manifest["library_versions"].keys()) == {
+        "assay",
+        "torch",
+        "transformers",
+        "numpy",
+        "cuda",
+        "gpu_name",
+    }
 
     s1_res = json.loads((tmp_path / "tiny_qwen3__study1_patching_circuits_result.json").read_text(encoding="utf-8"))
     s1_ext = json.loads((tmp_path / "tiny_qwen3__study1_patching_circuits_extras.json").read_text(encoding="utf-8"))
@@ -609,6 +633,11 @@ def test_v06_colab_error_isolation_and_load_failures(tmp_path: Path, monkeypatch
     assert manifest["n_studies_completed"] == 4
     assert manifest["n_studies_failed"] == 1
     assert manifest["errors"][0]["study"] == "study3_basis_showdown"
+    # Failed study MUST preserve its prospectively frozen *_prereg.json as permanent evidence
+    failed_prereg = tmp_path / "study_boom" / "tiny_qwen3__study3_basis_showdown_prereg.json"
+    assert failed_prereg.is_file()
+    assert len(PreregSpec.load(failed_prereg).spec_sha256()) == 64
+    assert "tiny_qwen3__study3_basis_showdown_prereg.json" in manifest["files"]
     for sname in ("study1_patching_circuits", "study2_lrh_4axis", "study4_transplant_geometry", "study5_tuned_lens"):
         rec = json.loads(
             (tmp_path / "study_boom" / f"tiny_qwen3__{sname}_receipt.json").read_text(encoding="utf-8")
@@ -751,7 +780,10 @@ def test_v06_colab_budget_enforcement_mid_study_and_final_overrun(tmp_path: Path
     assert m_mid["n_studies_completed"] == 1
     assert m_mid["n_studies_failed"] == 0
     assert m_mid["n_studies_skipped_budget"] == 4
-    assert not (mid_dir / "tiny_qwen3__study2_lrh_4axis_prereg.json").exists()
+    # Budget-stopped study MUST preserve its prospectively frozen *_prereg.json on disk
+    stopped_prereg = mid_dir / "tiny_qwen3__study2_lrh_4axis_prereg.json"
+    assert stopped_prereg.is_file()
+    assert len(PreregSpec.load(stopped_prereg).spec_sha256()) == 64
 
     # 3. Final-study overrun past cap_cu / max_wall_s reconciles final status to "stopped_budget" (never "ok")
     now_c = {"t": 0.0}
@@ -784,6 +816,38 @@ def test_v06_colab_budget_enforcement_mid_study_and_final_overrun(tmp_path: Path
     disk_manifest = json.loads((fin_dir / "manifest.json").read_text(encoding="utf-8"))
     assert disk_summary["status"] == "stopped_budget"
     assert disk_manifest["status"] == "stopped_budget"
+
+    # 4. Final-study overrun hitting STOP_CU (stop_cu <= est_cu < cap_cu and elapsed < max_wall_s)
+    #    MUST also reconcile final status to "stopped_budget" (Astra B3 regression guard)
+    now_d = {"t": 0.0}
+    runners_d = _make_fast_compliant_runners(study)
+    orig_d5 = runners_d["study5_tuned_lens"]
+
+    def s5_stop_cu_only_tail(*args: Any, **kw: Any):
+        res = orig_d5(*args, **kw)
+        now_d["t"] = 2500.0  # 2500/3600 * 11.8 = 8.194 CU: >= stop_cu=8.0, < cap_cu=9.5, < max_wall_s=4200
+        return res
+
+    runners_d["study5_tuned_lens"] = s5_stop_cu_only_tail
+    stop_only_dir = tmp_path / "final_stop_cu_only"
+    m_stop_only = study.run_all(
+        stop_only_dir,
+        canary=True,
+        tiny_rehearsal=True,
+        seed=0,
+        dtype="float32",
+        stop_cu=8.0,
+        cap_cu=9.5,
+        max_wall_s=4200.0,
+        rate_cu_per_hr=11.8,
+        clock=lambda: now_d["t"],
+        study_runners=runners_d,
+    )
+    assert 8.0 <= m_stop_only["estimated_cu_spent"] < 9.5
+    assert m_stop_only["elapsed_seconds"] < 4200.0
+    assert m_stop_only["status"] == "stopped_budget"
+    assert json.loads((stop_only_dir / "summary.json").read_text(encoding="utf-8"))["status"] == "stopped_budget"
+    assert json.loads((stop_only_dir / "manifest.json").read_text(encoding="utf-8"))["status"] == "stopped_budget"
 
 
 def test_v06_preflight_hardware_vram_and_dual_disk_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -829,9 +893,12 @@ def test_v06_holm_statistical_reachability_invariants_full_mode_28_layers():
 
     assert study.MIN_VRAM_GB == 20.0
     assert study.MIN_DISK_GB == 25.0
+    assert study.FULL_CAP_CU == 9.5
+    assert study.FULL_STOP_CU == 8.0
+    assert study.FULL_MAX_WALL_S == 4200.0
     assert study.RATE_CU_PER_HR == {
         "L4": 4.8,
-        "A100": 7.5,
+        "A100": 11.8,
         "G4": 16.84,
         "B200": 16.84,
         "BLACKWELL": 16.84,
@@ -927,3 +994,269 @@ def test_v06_notebook_cell2_runtime_fail_closed_on_tampered_or_missing_artifacts
     exec(compile(cell1_src, "cell1", "exec"), ns3)
     with pytest.raises(RuntimeError, match="Immutable Assay v0.6.0 package missing"):
         exec(compile(cell2_src, "cell2", "exec"), ns3)
+
+
+def test_v06_strict_boolean_env_parsing_rejects_typos_and_empty_fail_closed(monkeypatch: pytest.MonkeyPatch):
+    study = _load_module(STUDY_SCRIPT, "_v06_colab_study_env")
+    nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    cell1_src = next("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
+
+    # Unset defaults: CANARY=True (CAP_CU=1.0), TINY_REHEARSAL=False
+    monkeypatch.delenv("CANARY", raising=False)
+    monkeypatch.delenv("TINY_REHEARSAL", raising=False)
+    assert study._env_flag("CANARY", True) is True
+    assert study._env_flag("TINY_REHEARSAL", False) is False
+    ns_default: dict[str, Any] = {}
+    exec(compile(cell1_src, "cell1", "exec"), ns_default)
+    assert ns_default["CANARY"] is True and ns_default["TINY_REHEARSAL"] is False
+    assert ns_default["CAP_CU"] == 1.0 and ns_default["STOP_CU"] == 0.8
+
+    for truthy in ("1", "true", "TRUE", " yes "):
+        monkeypatch.setenv("CANARY", truthy)
+        assert study._env_flag("CANARY", False) is True
+        ns_t: dict[str, Any] = {}
+        exec(compile(cell1_src, "cell1", "exec"), ns_t)
+        assert ns_t["CANARY"] is True
+
+    for falsy in ("0", "false", "FALSE", " no "):
+        monkeypatch.setenv("CANARY", falsy)
+        assert study._env_flag("CANARY", True) is False
+        ns_f: dict[str, Any] = {}
+        exec(compile(cell1_src, "cell1", "exec"), ns_f)
+        assert ns_f["CANARY"] is False
+        assert ns_f["CAP_CU"] == 9.5 and ns_f["STOP_CU"] == 8.0 and ns_f["MAX_WALL_S"] == 4200.0
+
+    # Unrecognized or empty explicitly-set values MUST raise ValueError (never fail-open to full mode!)
+    for bad in ("typo", "off", "on", "", "   ", "2"):
+        for var_name in ("CANARY", "TINY_REHEARSAL"):
+            monkeypatch.delenv("CANARY", raising=False)
+            monkeypatch.delenv("TINY_REHEARSAL", raising=False)
+            monkeypatch.setenv(var_name, bad)
+            with pytest.raises(ValueError, match=var_name):
+                study._env_flag(var_name, True)
+            with pytest.raises(ValueError, match=var_name):
+                study.main(["--help"])
+            with pytest.raises(ValueError, match=var_name):
+                exec(compile(cell1_src, "cell1", "exec"), {})
+
+
+def test_v06_extended_receipt_cryptographic_binding_rejects_tampering(tmp_path: Path):
+    study = _load_module(STUDY_SCRIPT, "_v06_colab_study_tamper")
+    counts: dict[str, int] = {}
+    runners = _make_fast_compliant_runners(study, counts)
+
+    m0 = study.run_all(
+        tmp_path, canary=True, tiny_rehearsal=True, seed=0, dtype="float32", study_runners=runners
+    )
+    assert m0["status"] == "ok" and sum(counts.values()) == 5
+
+    run_id = "tiny_qwen3__study1_patching_circuits"
+    paths = study._study_paths(tmp_path, run_id)
+    orig_receipt = json.loads(paths["receipt"].read_text(encoding="utf-8"))
+    exp_cfg_sha = orig_receipt["config_sha256"]
+    ok0, _ = study._has_valid_completed_study(paths, exp_cfg_sha)
+    assert ok0 is True
+
+    # (a) Tamper with study_config.seed while leaving config_sha256 untouched (and even if ext sha is recomputed)
+    tampered_seed = json.loads(json.dumps(orig_receipt))
+    tampered_seed["study_config"]["seed"] = 999
+    paths["receipt"].write_text(json.dumps(tampered_seed, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    assert study._has_valid_completed_study(paths, exp_cfg_sha) == (False, None)
+    no_ext = {k: v for k, v in tampered_seed.items() if k != "extended_receipt_sha256"}
+    tampered_seed["extended_receipt_sha256"] = study._canonical_json_sha256(no_ext)
+    paths["receipt"].write_text(json.dumps(tampered_seed, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    assert study._has_valid_completed_study(paths, exp_cfg_sha) == (False, None)
+
+    # (b) Tamper with passed (False or non-bool 1), even if extended_receipt_sha256 is recomputed
+    for bad_passed in (False, 1):
+        tampered_pass = json.loads(json.dumps(orig_receipt))
+        tampered_pass["passed"] = bad_passed
+        no_ext = {k: v for k, v in tampered_pass.items() if k != "extended_receipt_sha256"}
+        tampered_pass["extended_receipt_sha256"] = study._canonical_json_sha256(no_ext)
+        paths["receipt"].write_text(json.dumps(tampered_pass, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        assert study._has_valid_completed_study(paths, exp_cfg_sha) == (False, None)
+
+    # (c) Delete or blank prospective_prereg_saved_utc, even if extended_receipt_sha256 is recomputed
+    for bad_ts in ("", "   ", None):
+        tampered_ts = json.loads(json.dumps(orig_receipt))
+        if bad_ts is None:
+            tampered_ts.pop("prospective_prereg_saved_utc", None)
+        else:
+            tampered_ts["prospective_prereg_saved_utc"] = bad_ts
+        no_ext = {k: v for k, v in tampered_ts.items() if k != "extended_receipt_sha256"}
+        tampered_ts["extended_receipt_sha256"] = study._canonical_json_sha256(no_ext)
+        paths["receipt"].write_text(json.dumps(tampered_ts, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        assert study._has_valid_completed_study(paths, exp_cfg_sha) == (False, None)
+
+    # (d) Swap extras.json AND update extras_sha256 + extras_bytes without updating extended_receipt_sha256
+    orig_extras_bytes = paths["extras"].read_bytes()
+    new_extras_sha = study._write_json_atomic(
+        paths["extras"],
+        {"primary_preset": "ioi", "down_proj_compile_check": {"equal": False, "restored": False}, "presets": {}},
+    )
+    tampered_ext = json.loads(json.dumps(orig_receipt))
+    tampered_ext["extras_sha256"] = new_extras_sha
+    tampered_ext["extras_bytes"] = paths["extras"].stat().st_size
+    paths["receipt"].write_text(json.dumps(tampered_ext, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    assert study._has_valid_completed_study(paths, exp_cfg_sha) == (False, None)
+
+    # Resume invalidates ONLY tampered Study 1, re-executes it cleanly, and resumes Studies 2..5
+    counts.clear()
+    m1 = study.run_all(
+        tmp_path, canary=True, tiny_rehearsal=True, seed=0, dtype="float32", study_runners=runners
+    )
+    assert m1["status"] == "ok"
+    assert m1["n_studies_resumed"] == 4 and m1["n_studies_completed"] == 5
+    assert counts == {"study1_patching_circuits": 1}
+    assert paths["extras"].read_bytes() == orig_extras_bytes
+
+
+def test_v06_study1_preset_stable_highlights_across_sorted_json_resume(tmp_path: Path):
+    study = _load_module(STUDY_SCRIPT, "_v06_colab_study_s1_hl")
+    runners = _make_fast_compliant_runners(study)
+
+    def r1_multi(h_target: Any, *, canary: bool, tiny_rehearsal: bool, seed: int, check_budget: Any = None):
+        p = study._resolve_study_params(
+            "study1_patching_circuits",
+            n_layers=h_target.n_layers,
+            canary=canary,
+            tiny_rehearsal=tiny_rehearsal,
+        )
+        primary = {
+            "kind": "patch",
+            "patch_mode": "circuit",
+            "model": h_target.name,
+            "k_heads": p["k_heads"],
+            "train_frac": p["train_frac"],
+            "n_controls": p["n_controls"],
+            "seed": seed,
+            "p_sufficiency": 0.025,
+            "p_necessity": 0.025,
+            "compile_check": {"equal": True, "restored": True},
+        }
+        # Note: "factual" sorts BEFORE "ioi" in sort_keys=True JSON on disk!
+        extras = {
+            "primary_preset": "ioi",
+            "down_proj_compile_check": {"equal": True, "restored": True},
+            "presets": {
+                "ioi": {
+                    "atp": {"faithfulness_spearman_rho": 0.88},
+                    "mediators": {"p_interaction": 0.04, "n_backup_pairs": 2},
+                },
+                "factual": {
+                    "atp": {"faithfulness_spearman_rho": 0.11},
+                    "mediators": {"p_interaction": 0.75, "n_backup_pairs": 0},
+                },
+            },
+        }
+        return primary, extras
+
+    runners["study1_patching_circuits"] = r1_multi
+    m_fresh = study.run_all(
+        tmp_path, canary=False, tiny_rehearsal=True, seed=0, dtype="float32", study_runners=runners
+    )
+    fresh_hl = m_fresh["studies"][0]["highlights"]
+    assert "AtP_rho=+0.88" in fresh_hl and "backup=2" in fresh_hl
+
+    # On-disk JSON has sorted keys ("factual" first), yet resume highlights MUST remain identical to fresh run
+    raw_extras_txt = (tmp_path / "tiny_qwen3__study1_patching_circuits_extras.json").read_text(encoding="utf-8")
+    assert raw_extras_txt.index('"factual"') < raw_extras_txt.index('"ioi"')
+
+    m_resumed = study.run_all(
+        tmp_path, canary=False, tiny_rehearsal=True, seed=0, dtype="float32", study_runners=runners
+    )
+    assert m_resumed["n_studies_resumed"] == 5
+    assert m_resumed["studies"][0]["highlights"] == fresh_hl
+
+
+def test_v06_study4_check_budget_wiring_and_simulated_cuda_no_device_mismatch():
+    import numpy as np
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from assay.analysis import transplant as T
+
+    study = _load_module(STUDY_SCRIPT, "_v06_colab_study_s4_cuda")
+
+    # 1. Verify Study 4 wires check_budget into BOTH audit_transplant and representation_alignment_matrix
+    hb_cpu, ht_cpu = assay.tiny_transplant_pair("qwen3", n_layers=2, d_model=32, d_mlp=64, dtype="float32", seed=0)
+    try:
+        seen_labels: list[str] = []
+        tr_d, ext_d = study._run_study4_transplant_geometry(
+            hb_cpu,
+            ht_cpu,
+            canary=True,
+            tiny_rehearsal=True,
+            seed=0,
+            check_budget=seen_labels.append,
+        )
+        assert tr_d["integrity"]["base_restored_bit_for_bit"] is True
+        assert len(ext_d["alignment_matrix"]["diag_debiased_cka"]) == 2
+        assert any(lbl.startswith("transplant.neurons.") for lbl in seen_labels), seen_labels
+        assert any(lbl.startswith("procrustes.L") for lbl in seen_labels), seen_labels
+        assert any(lbl.startswith("alignment.diag_cka.") for lbl in seen_labels), seen_labels
+    finally:
+        hb_cpu.close()
+        ht_cpu.close()
+
+    # 2. Simulated CUDA FakeTensorMode check on Study 4's weight-diff path (cuda:0 bfloat16, 0 GPU hardware needed)
+    class _CudaHostShim(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, func: Any, types: Any, args: Any = (), kwargs: Any = None):
+            kwargs = {} if kwargs is None else kwargs
+            if func is torch.Tensor.numpy:
+                t = args[0]
+                if t.device.type != "cpu":
+                    raise TypeError(f"can't convert {t.device} device type tensor to numpy.")
+                return np.ones(tuple(int(s) for s in t.shape), dtype=np.float64)
+            if func is torch.Tensor.data_ptr:
+                return id(args[0].untyped_storage())
+            if func in (torch.Tensor.item, torch.Tensor.__float__):
+                return 1.0
+            if func is torch.Tensor.__int__:
+                return 1
+            if func is torch.Tensor.__bool__:
+                return True
+            return func(*args, **kwargs)
+
+    assert torch.cuda.is_initialized() is False
+    hb, ht = assay.tiny_transplant_pair("qwen3", n_layers=2, d_model=32, d_mlp=64, dtype="bfloat16", seed=0)
+    try:
+        layouts = []
+        for h in (hb, ht):
+            mod_specs = []
+            for mod in h.model.modules():
+                p_specs = [
+                    (k, p.data_ptr(), tuple(int(s) for s in p.shape), p.dtype, bool(p.requires_grad))
+                    for k, p in list(mod._parameters.items())
+                    if p is not None
+                ]
+                b_specs = [
+                    (k, tuple(int(s) for s in b.shape), b.dtype)
+                    for k, b in list(mod._buffers.items())
+                    if b is not None
+                ]
+                mod_specs.append((mod, p_specs, b_specs))
+            layouts.append(mod_specs)
+
+        with FakeTensorMode(allow_fallback_kernels=False), _CudaHostShim():
+            for h, layout, val in ((hb, layouts[0], 0.0), (ht, layouts[1], 1.0)):
+                by_ptr: dict[int, torch.nn.Parameter] = {}
+                for mod, p_specs, b_specs in layout:
+                    for k, ptr, shape, dt, rg in p_specs:
+                        if ptr not in by_ptr:
+                            by_ptr[ptr] = torch.nn.Parameter(
+                                torch.full(shape, val, dtype=dt, device="cuda:0"),
+                                requires_grad=rg,
+                            )
+                        mod._parameters[k] = by_ptr[ptr]
+                    for k, shape, dt in b_specs:
+                        mod._buffers[k] = torch.zeros(shape, dtype=dt, device="cuda:0")
+                h.device = torch.device("cuda:0")
+
+            wd = T.summarize_weight_diff(hb, ht, compute_spectral=True, seed=0)
+            assert len(wd.layers) == 2 and wd.neuron_diff_norms.shape == (2, 64)
+            diag = T.bf16_grid_diff_diagnostic(hb, ht)
+            assert len(diag["per_component"]) > 0
+    finally:
+        hb.close()
+        ht.close()
+    assert torch.cuda.is_initialized() is False
