@@ -9,16 +9,19 @@ Zero-dependency pure-PyTorch + NumPy + safetensors implementation:
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import torch
 
+from assay.core.engine import UNEMBED_ROW_CHUNK, kl_rows, last_token_sel, next_token_sel, unembed_rows
+from assay.core.hooks import ResidAdd, intervene, suspended
 from assay.core.model import (
     ModelHandle,
     _check_text,
@@ -28,6 +31,11 @@ from assay.core.model import (
     default_hub_cache,
     normalize_model_source,
 )
+from assay.core.stats import bootstrap_ci, empirical_p_upper, holm_bonferroni, json_safe
+
+from .audit import EXPLORATORY, _capture, _check_finite, heldout_passages
+from .interactions import _is_layernorm
+from .oscilloscope import radial_unembed_stats, unembedding_gram
 
 __all__ = [
     "SAE_ACTIVATIONS",
@@ -35,6 +43,9 @@ __all__ = [
     "load_sae",
     "save_sae",
     "tiny_sae",
+    "sae_ablate_residual",
+    "SAEFeatureAuditResult",
+    "audit_sae_feature",
 ]
 
 SAE_ACTIVATIONS: tuple[str, ...] = ("relu", "topk", "jumprelu")
@@ -702,4 +713,547 @@ def tiny_sae(
         sha256="",
         dtype=str(dt).replace("torch.", ""),
         apply_b_dec_to_input=False,
+    )
+
+
+# ============================================================================ 5-Axis SAE Feature Falsification Audit
+class _StopAtLastLayer(Exception):
+    pass
+
+
+def sae_ablate_residual(sae: SAEWeights, x: torch.Tensor, feature_idx: int) -> torch.Tensor:
+    """Error-term-preserving causal SAE feature ablation: ``x_abl = x - z_f * W_dec[:, f]``.
+
+    Algebraically identical to ``sae.decode(z_without_f) + (x - sae.decode(z))`` because ``b_dec`` and all other
+    features cancel identically, preserving the full SAE reconstruction residual ``e = x - x_hat``.
+    """
+    if isinstance(feature_idx, bool) or not isinstance(feature_idx, (int, np.integer)):
+        raise TypeError(f"feature_idx must be an integer, got {type(feature_idx).__name__}")
+    f_i = int(feature_idx)
+    if not 0 <= f_i < sae.d_sae:
+        raise IndexError(f"feature_idx {f_i} out of range [0, {sae.d_sae})")
+    z = sae.encode(x)
+    dt = sae._compute_dtype(x)
+    col = sae.W_dec[:, f_i].to(device=x.device, dtype=dt)
+    x_abl = x.to(dtype=dt) - z[..., f_i : f_i + 1] * col
+    return x_abl.to(dtype=x.dtype)
+
+
+def _haar_unit_directions(d: int, n: int, rng: np.random.Generator) -> list[torch.Tensor]:
+    out: list[torch.Tensor] = []
+    for _ in range(n):
+        for _attempt in range(16):
+            z = torch.from_numpy(rng.standard_normal(d))
+            zn = float(torch.linalg.vector_norm(z))
+            if zn > 1e-12:
+                out.append(z / zn)
+                break
+        else:
+            raise FloatingPointError("failed to sample a non-zero Haar unit direction")
+    return out
+
+
+def _hidden_with_resid_transform(
+    h: ModelHandle,
+    inputs: dict[str, torch.Tensor],
+    sel: torch.Tensor,
+    *,
+    layer: int | None = None,
+    transform: Callable[[torch.Tensor], torch.Tensor] | None = None,
+    ivs: Sequence[Any] = (),
+) -> torch.Tensor:
+    """Capture last-layer residuals at ``sel`` under an optional residual transform hook at ``layer`` or ``ivs``."""
+    sel_d = sel.to(inputs["input_ids"].device)
+    last_layer = h.n_layers - 1
+    got: dict[str, torch.Tensor] = {}
+
+    handles = []
+    ctx = intervene(h, list(ivs)) if ivs else suspended(h)
+    with ctx, torch.no_grad():
+        try:
+            if transform is not None and layer is not None and layer != last_layer:
+
+                def edit_hook(module, args, output):
+                    is_tup = isinstance(output, tuple)
+                    hs = output[0] if is_tup else output
+                    new_hs = transform(hs)
+                    return (new_hs,) + tuple(output[1:]) if is_tup else new_hs
+
+                handles.append(h.adapter.layer(layer).register_forward_hook(edit_hook, prepend=True))
+
+            def cap_hook(module, args, output):
+                hs = output[0] if isinstance(output, tuple) else output
+                if transform is not None and layer == last_layer:
+                    hs = transform(hs)
+                got["hs"] = hs[sel_d].detach()
+                raise _StopAtLastLayer
+
+            handles.append(h.adapter.layer(last_layer).register_forward_hook(cap_hook))
+            try:
+                h.model(**inputs, use_cache=False)
+            except _StopAtLastLayer:
+                pass
+        finally:
+            for hd in handles:
+                hd.remove()
+    return got["hs"]
+
+
+def _chunked_kl_rows(
+    h: ModelHandle,
+    hs_clean: torch.Tensor,
+    hs_edited: torch.Tensor,
+    *,
+    chunk_rows: int = UNEMBED_ROW_CHUNK,
+) -> np.ndarray:
+    """Per-position ``KL(P_clean || P_edited)`` streamed in ``chunk_rows`` chunks (float64 NumPy 1-D array)."""
+    n = int(hs_clean.shape[0])
+    if n == 0:
+        raise ValueError("no positions selected to score")
+    parts: list[torch.Tensor] = []
+    for r0 in range(0, n, chunk_rows):
+        r1 = min(r0 + chunk_rows, n)
+        lp0 = torch.log_softmax(unembed_rows(h, hs_clean[r0:r1]), dim=-1)
+        lp1 = torch.log_softmax(unembed_rows(h, hs_edited[r0:r1]), dim=-1)
+        parts.append(kl_rows(lp0, lp1).double().cpu())
+    arr = torch.cat(parts, dim=0).numpy().astype(np.float64)
+    if not bool(np.isfinite(arr).all()):
+        raise FloatingPointError("chunked KL produced non-finite values")
+    return arr
+
+
+def _prompt_means_from_sel(values: np.ndarray, sel: torch.Tensor) -> np.ndarray:
+    """Aggregate per-selected-position values to one mean per prompt in ``sel`` (``[B, T]`` bool mask)."""
+    counts = sel.cpu().long().sum(dim=1).tolist()
+    out: list[float] = []
+    offset = 0
+    for c in counts:
+        if c > 0:
+            out.append(float(values[offset : offset + c].mean()))
+            offset += c
+    return np.asarray(out, dtype=np.float64)
+
+
+@dataclass(frozen=True)
+class SAEFeatureAuditResult:
+    """Multi-axis falsification audit for one Sparse Autoencoder (SAE) feature."""
+
+    model: str
+    family: str
+    dtype: str
+    features_mode: str
+    sae_source: str
+    sae_sha256: str
+    sae_activation: str
+    sae_d_sae: int
+    sae_d_model: int
+    layer: int
+    feature_idx: int
+    position: str
+    dose: float
+    n_target_texts: int
+    n_collateral_texts: int
+    n_target_tokens: int
+    # Axis 1: Reconstruction & absorption
+    mean_l0: float
+    explained_variance_r2: float
+    recon_kl: float
+    feature_firing_rate: float
+    feature_mean_activation: float
+    feature_max_activation: float
+    top_siblings: list[dict[str, Any]]
+    max_sibling_cosine: float
+    absorption_warning: bool
+    # Axis 2: Error-term-preserving causal ablation
+    error_term_identity_max_diff: float
+    ablation_target_kl: float
+    ablation_collateral_kl: float
+    ablation_selectivity: float
+    ablation_target_kl_ci_95: tuple[float, float]
+    control_ablation_target_kls: list[float]
+    control_ablation_collateral_kls: list[float]
+    control_ablation_selectivities: list[float]
+    n_active_controls_available: int
+    rank_ablation_kl: int
+    p_ablation_kl: float
+    p_ablation_kl_holm: float
+    rank_ablation_selectivity: int
+    p_ablation_selectivity: float
+    p_ablation_selectivity_holm: float
+    # Axis 3: Null-calibrated feature steering
+    steering_target_kl: float
+    steering_collateral_kl: float
+    steering_selectivity: float
+    steering_target_kl_ci_95: tuple[float, float]
+    control_steer_feature_kls: list[float]
+    control_steer_haar_kls: list[float]
+    rank_steer_random_features: int
+    p_steer_random_features: float
+    p_steer_random_features_holm: float
+    rank_steer_haar_directions: int
+    p_steer_haar_directions: float
+    p_steer_haar_directions_holm: float
+    # Axis 4: Native weight & unembedding alignment
+    top_aligned_neurons: list[dict[str, Any]]
+    max_mlp_cosine: float
+    unembed_energy: float
+    eta_u: float
+    null_space_proxy: float
+    # Provenance
+    n_controls: int
+    n_mixtures: int
+    seed: int
+    warnings: list[str]
+    caveat: str
+
+    def to_dict(self) -> dict[str, Any]:
+        d = json_safe(asdict(self))
+        d["kind"] = "features"
+        return d
+
+
+def audit_sae_feature(
+    h: ModelHandle,
+    sae: SAEWeights,
+    feature_idx: int,
+    target_texts: Sequence[str],
+    *,
+    collateral_texts: Sequence[str] | None = None,
+    dose: float = 1.0,
+    n_controls: int = 19,
+    n_mixtures: int = 19,
+    seed: int = 0,
+    position: str = "last",
+    chunk_rows: int = UNEMBED_ROW_CHUNK,
+) -> SAEFeatureAuditResult:
+    """Run a 5-axis falsification audit of SAE feature ``feature_idx`` at ``sae.layer``.
+
+    Axes:
+      1. Reconstruction & absorption: mean L0, explained variance R^2, spliced reconstruction ``KL(P_clean || P_recon)``,
+         and top-5 decoder cosine siblings (flagging ``max_sibling_cosine > 0.5``).
+      2. Error-term-preserving causal ablation (``x - z_f W_dec[:, f] == decode(z_abl) + (x - x_hat)``): target KL,
+         collateral KL, selectivity, and empirical rank against ``n_controls`` matched active same-layer SAE features.
+      3. Null-calibrated feature steering at ``dose`` residual-norm units: ranked against ``n_controls`` random
+         same-layer SAE features AND ``n_mixtures`` Haar-rotated residual directions, with Holm-Bonferroni adjustment
+         and 95% prompt bootstrap CI.
+      4. Native MLP ``W_out`` neuron alignment and cached unembedding projection energy ``eta_u``.
+    """
+    if not isinstance(sae, SAEWeights):
+        raise TypeError(f"sae must be an SAEWeights instance, got {type(sae).__name__}")
+    if sae.d_model != h.d_model:
+        raise ValueError(f"SAE d_model={sae.d_model} does not match model d_model={h.d_model}")
+    if not 0 <= sae.layer < h.n_layers:
+        raise IndexError(f"SAE layer {sae.layer} out of range [0, {h.n_layers})")
+    if isinstance(feature_idx, bool) or not isinstance(feature_idx, (int, np.integer)):
+        raise TypeError(f"feature_idx must be an integer, got {type(feature_idx).__name__}")
+    f_idx = int(feature_idx)
+    if not 0 <= f_idx < sae.d_sae:
+        raise IndexError(f"feature_idx {f_idx} out of range [0, {sae.d_sae})")
+    if position not in ("last", "all"):
+        raise ValueError(f"position must be 'last' or 'all', got {position!r}")
+    if isinstance(dose, bool) or not (isinstance(dose, (int, float, np.integer, np.floating)) and math.isfinite(dose)):
+        raise ValueError(f"dose must be a finite float, got {dose!r}")
+    if float(dose) == 0.0:
+        raise ValueError("dose must be non-zero for feature steering audit")
+    if isinstance(n_controls, bool) or not isinstance(n_controls, (int, np.integer)) or int(n_controls) < 1:
+        raise ValueError(f"n_controls must be an integer >= 1, got {n_controls!r}")
+    if isinstance(n_mixtures, bool) or not isinstance(n_mixtures, (int, np.integer)) or int(n_mixtures) < 1:
+        raise ValueError(f"n_mixtures must be an integer >= 1, got {n_mixtures!r}")
+    if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+    if isinstance(target_texts, (str, bytes)):
+        raise TypeError("target_texts must be a sequence of strings, not a bare string")
+
+    tgt = [t for t in target_texts if isinstance(t, str) and t.strip()]
+    if not tgt:
+        raise ValueError("target_texts must contain at least one non-empty string")
+    col = (
+        heldout_passages(0, max_chars=100)[:6]
+        if collateral_texts is None
+        else [t for t in collateral_texts if isinstance(t, str) and t.strip()]
+    )
+    if not col:
+        raise ValueError("collateral_texts must contain at least one non-empty string")
+
+    nc_req = int(n_controls)
+    nm_req = int(n_mixtures)
+    seed_i = int(seed)
+    dose_f = float(dose)
+    layer = sae.layer
+    warnings: list[str] = []
+    if h.truncated:
+        warnings.append("Truncated model (max_layer): logits do not represent full-network predictions.")
+
+    ss = np.random.SeedSequence(seed_i)
+    s_abl_ctl, s_steer_ctl, s_haar, s_boot_abl, s_boot_steer = ss.spawn(5)
+
+    tgt_batch = h.model_inputs(tgt)
+    tgt_sel = last_token_sel(tgt_batch["attention_mask"]) if position == "last" else next_token_sel(tgt_batch["attention_mask"])
+    if not bool(tgt_sel.any()):
+        raise ValueError("target_texts have no scorable positions (texts too short)")
+
+    col_batch = h.model_inputs(col)
+    col_sel = next_token_sel(col_batch["attention_mask"])
+    if not bool(col_sel.any()):
+        raise ValueError("collateral_texts have no next-token predictions (texts too short)")
+
+    # ---- Axis 1: Reconstruction & absorption
+    cap_tgt = _capture(h, tgt_batch, resid=[layer], clean=True)
+    x_raw = cap_tgt["resid"][layer]  # [B, T, d_model] CPU
+    mask_cpu = cap_tgt["mask"].bool().cpu()
+    x_tokens = x_raw[mask_cpu].double()  # [N_tok, d_model] float64
+    n_tok = int(x_tokens.shape[0])
+
+    x_hat_tok, z_tok = sae.forward(x_tokens)
+    x_hat64 = x_hat_tok.double()
+    z64 = z_tok.double()
+
+    mean_l0 = float((z64 > 0.0).double().sum(dim=-1).mean())
+    x_centered = x_tokens - x_tokens.mean(dim=0, keepdim=True)
+    tot_ss = float((x_centered * x_centered).sum())
+    err_ss = float(((x_tokens - x_hat64) ** 2).sum())
+    r2 = float(1.0 - err_ss / tot_ss) if tot_ss > 1e-18 else 0.0
+
+    zf = z64[:, f_idx]
+    firing_rate = float((zf > 0.0).double().mean())
+    mean_act = float(zf.mean())
+    max_act = float(zf.max())
+    if firing_rate == 0.0:
+        warnings.append(
+            f"SAE feature {f_idx} at layer {layer} never fired on target_texts (firing_rate=0); "
+            "causal ablation KL will be 0."
+        )
+
+    # Self-verify exact error-term-preserving identity on target tokens in float64
+    z_abl_full = z64.clone()
+    z_abl_full[:, f_idx] = 0.0
+    x_abl_full = sae.decode(z_abl_full).double() + (x_tokens - x_hat64)
+    x_abl_fast = sae_ablate_residual(sae, x_tokens, f_idx).double()
+    err_term_diff = float((x_abl_fast - x_abl_full).abs().max())
+    _check_finite(mean_l0, r2, firing_rate, mean_act, max_act, err_term_diff)
+
+    # Clean final-layer hidden states
+    hs_tgt_clean = _hidden_with_resid_transform(h, tgt_batch, tgt_sel)
+    hs_col_clean = _hidden_with_resid_transform(h, col_batch, col_sel)
+
+    # Spliced SAE reconstruction KL: replace residual at sae.layer with x_hat on real tokens
+    def _recon_transform(hs: torch.Tensor) -> torch.Tensor:
+        xh, _ = sae.forward(hs)
+        return xh.to(dtype=hs.dtype)
+
+    hs_tgt_recon = _hidden_with_resid_transform(h, tgt_batch, tgt_sel, layer=layer, transform=_recon_transform)
+    recon_kl = float(_chunked_kl_rows(h, hs_tgt_clean, hs_tgt_recon, chunk_rows=chunk_rows).mean())
+
+    # Top-5 decoder cosine siblings (absorption / feature-splitting check)
+    W_dec64 = sae.W_dec.detach().double().cpu()  # [d_model, d_sae]
+    col_norms = torch.linalg.vector_norm(W_dec64, dim=0)
+    f_norm = float(col_norms[f_idx])
+    if f_norm <= 1e-12:
+        raise ValueError(f"SAE decoder column {f_idx} has near-zero norm ({f_norm:.3e})")
+    u_f = W_dec64[:, f_idx] / f_norm
+    live_dec = col_norms > 1e-12
+    W_dec_unit = torch.zeros_like(W_dec64)
+    W_dec_unit[:, live_dec] = W_dec64[:, live_dec] / col_norms[live_dec][None, :]
+    sib_cos = (W_dec_unit.t() @ u_f).numpy()
+    other_idxs = [j for j in range(sae.d_sae) if j != f_idx and bool(live_dec[j])]
+    other_sorted = sorted(other_idxs, key=lambda j: (-abs(float(sib_cos[j])), j))
+    top_siblings = [{"feature_idx": int(j), "cosine": float(sib_cos[j])} for j in other_sorted[:5]]
+    max_sib_cos = max((abs(s["cosine"]) for s in top_siblings), default=0.0)
+    absorption_warn = bool(max_sib_cos > 0.5)
+    if absorption_warn:
+        warnings.append(
+            f"High decoder sibling cosine ({max_sib_cos:.3f} > 0.50; top sibling feature "
+            f"{top_siblings[0]['feature_idx']}): feature absorption or splitting risk."
+        )
+
+    # ---- Axis 2: Error-term-preserving causal ablation vs matched active same-layer SAE features
+    def _eval_ablation(feat: int) -> tuple[np.ndarray, float]:
+        def _abl_fn(hs: torch.Tensor) -> torch.Tensor:
+            return sae_ablate_residual(sae, hs, feat)
+
+        hs_t = _hidden_with_resid_transform(h, tgt_batch, tgt_sel, layer=layer, transform=_abl_fn)
+        hs_c = _hidden_with_resid_transform(h, col_batch, col_sel, layer=layer, transform=_abl_fn)
+        t_rows = _chunked_kl_rows(h, hs_tgt_clean, hs_t, chunk_rows=chunk_rows)
+        c_kl = float(_chunked_kl_rows(h, hs_col_clean, hs_c, chunk_rows=chunk_rows).mean())
+        return t_rows, c_kl
+
+    abl_t_rows, abl_col_kl = _eval_ablation(f_idx)
+    abl_tgt_kl = float(abl_t_rows.mean())
+    abl_sel = abl_tgt_kl / max(abl_col_kl, 1e-8)
+    abl_prompt_kls = _prompt_means_from_sel(abl_t_rows, tgt_sel)
+    abl_ci = bootstrap_ci(abl_prompt_kls, seed=int(s_boot_abl.generate_state(1)[0]))
+
+    active_others = [j for j in range(sae.d_sae) if j != f_idx and bool((z64[:, j] > 0.0).any())]
+    inactive_others = [j for j in range(sae.d_sae) if j != f_idx and j not in set(active_others)]
+    n_active_avail = len(active_others)
+    rng_abl = np.random.default_rng(s_abl_ctl)
+    max_possible_ctl = sae.d_sae - 1
+    nc_eff = min(nc_req, max_possible_ctl)
+    if nc_eff < nc_req:
+        warnings.append(
+            f"SAE has only {max_possible_ctl} other feature(s) (requested n_controls={nc_req}); "
+            f"smallest attainable empirical p is {1.0 / (nc_eff + 1):.3g}."
+        )
+    if n_active_avail >= nc_eff:
+        abl_ctl_feats = [int(x) for x in rng_abl.choice(active_others, size=nc_eff, replace=False)]
+    else:
+        if n_active_avail < nc_eff:
+            warnings.append(
+                f"Only {n_active_avail} other SAE feature(s) were active on target_texts (need {nc_eff}); "
+                "padded ablation controls with inactive same-layer features."
+            )
+        need_pad = nc_eff - n_active_avail
+        pad = [int(x) for x in rng_abl.choice(inactive_others, size=need_pad, replace=False)] if need_pad > 0 else []
+        abl_ctl_feats = active_others + pad
+
+    ctrl_abl_tkl: list[float] = []
+    ctrl_abl_ckl: list[float] = []
+    ctrl_abl_sel: list[float] = []
+    for cf in abl_ctl_feats:
+        ct_rows, cc_kl = _eval_ablation(cf)
+        ct_kl = float(ct_rows.mean())
+        ctrl_abl_tkl.append(ct_kl)
+        ctrl_abl_ckl.append(cc_kl)
+        ctrl_abl_sel.append(ct_kl / max(cc_kl, 1e-8))
+
+    r_abl_kl, p_abl_kl = empirical_p_upper(abl_tgt_kl, ctrl_abl_tkl)
+    r_abl_sel, p_abl_sel = empirical_p_upper(abl_sel, ctrl_abl_sel)
+
+    # ---- Axis 3: Null-calibrated feature steering vs random SAE features & Haar-rotated residual directions
+    def _eval_steer_dir(unit_vec: torch.Tensor) -> tuple[np.ndarray, float]:
+        iv = ResidAdd(layer, unit_vec, scale=dose_f, units="resid")
+        hs_t = _hidden_with_resid_transform(h, tgt_batch, tgt_sel, ivs=[iv])
+        hs_c = _hidden_with_resid_transform(h, col_batch, col_sel, ivs=[iv])
+        t_rows = _chunked_kl_rows(h, hs_tgt_clean, hs_t, chunk_rows=chunk_rows)
+        c_kl = float(_chunked_kl_rows(h, hs_col_clean, hs_c, chunk_rows=chunk_rows).mean())
+        return t_rows, c_kl
+
+    steer_t_rows, steer_col_kl = _eval_steer_dir(u_f)
+    steer_tgt_kl = float(steer_t_rows.mean())
+    steer_sel = steer_tgt_kl / max(steer_col_kl, 1e-8)
+    steer_prompt_kls = _prompt_means_from_sel(steer_t_rows, tgt_sel)
+    steer_ci = bootstrap_ci(steer_prompt_kls, seed=int(s_boot_steer.generate_state(1)[0]))
+
+    rng_st = np.random.default_rng(s_steer_ctl)
+    live_others = [j for j in other_idxs]
+    nc_st_eff = min(nc_req, len(live_others))
+    steer_ctl_feats = (
+        [int(x) for x in rng_st.choice(live_others, size=nc_st_eff, replace=False)] if nc_st_eff > 0 else []
+    )
+    ctrl_steer_feat_kls: list[float] = []
+    for cf in steer_ctl_feats:
+        iv = ResidAdd(layer, W_dec_unit[:, cf], scale=dose_f, units="resid")
+        hs_t = _hidden_with_resid_transform(h, tgt_batch, tgt_sel, ivs=[iv])
+        ctrl_steer_feat_kls.append(float(_chunked_kl_rows(h, hs_tgt_clean, hs_t, chunk_rows=chunk_rows).mean()))
+
+    rng_haar = np.random.default_rng(s_haar)
+    haar_dirs = _haar_unit_directions(h.d_model, nm_req, rng_haar)
+    ctrl_steer_haar_kls: list[float] = []
+    for w_dir in haar_dirs:
+        iv = ResidAdd(layer, w_dir, scale=dose_f, units="resid")
+        hs_t = _hidden_with_resid_transform(h, tgt_batch, tgt_sel, ivs=[iv])
+        ctrl_steer_haar_kls.append(float(_chunked_kl_rows(h, hs_tgt_clean, hs_t, chunk_rows=chunk_rows).mean()))
+
+    r_st_feat, p_st_feat = empirical_p_upper(steer_tgt_kl, ctrl_steer_feat_kls)
+    r_st_haar, p_st_haar = empirical_p_upper(steer_tgt_kl, ctrl_steer_haar_kls)
+
+    p_abl_kl_h, p_abl_sel_h, p_st_feat_h, p_st_haar_h = holm_bonferroni(
+        [p_abl_kl, p_abl_sel, p_st_feat, p_st_haar]
+    )
+
+    # ---- Axis 4: Native MLP W_out neuron alignment & unembedding projection energy
+    W_down64 = h.w_out(layer).detach().double().cpu()  # [d_model, d_mlp]
+    mlp_norms = torch.linalg.vector_norm(W_down64, dim=0)
+    mlp_live = mlp_norms > 1e-12
+    mlp_cos = np.zeros(h.d_mlp, dtype=np.float64)
+    if bool(mlp_live.any()):
+        W_down_unit = W_down64[:, mlp_live] / mlp_norms[mlp_live][None, :]
+        mlp_cos[mlp_live.numpy()] = (W_down_unit.t() @ u_f).numpy()
+    top_n_idxs = sorted(range(h.d_mlp), key=lambda n: (-abs(float(mlp_cos[n])), n))[:5]
+    top_aligned = [
+        {"layer": layer, "neuron": int(n), "ref": f"L{layer} N{int(n)}", "cosine": float(mlp_cos[n])}
+        for n in top_n_idxs
+    ]
+    max_mlp_cos = max((abs(e["cosine"]) for e in top_aligned), default=0.0)
+
+    S_u = unembedding_gram(h)
+    ln_final = _is_layernorm(h.adapter.final_norm())
+    u_stats = radial_unembed_stats(u_f, None, S_u, ln_final)
+    eta_u = float(u_stats["eta_u"])
+    null_proxy = max(0.0, 1.0 - eta_u)
+    unembed_energy = float(u_f @ (S_u @ u_f))
+    _check_finite(recon_kl, abl_tgt_kl, abl_col_kl, abl_sel, steer_tgt_kl, steer_col_kl, steer_sel, max_mlp_cos, eta_u, unembed_energy)
+
+    caveat = (
+        f"SAE feature audit for L{layer} F{f_idx} ({sae.activation}, d_sae={sae.d_sae}) on {h.name} ({h.dtype}). "
+        f"Recon R^2={r2:+.3f}, mean L0={mean_l0:.2f}, recon KL={recon_kl:.4g}, max sibling |cos|={max_sib_cos:.3f}. "
+        f"Error-term-preserving ablation (max identity diff {err_term_diff:.2e}): target KL={abl_tgt_kl:.4g} "
+        f"(p={p_abl_kl:.3g}, Holm={p_abl_kl_h:.3g}), selectivity={abl_sel:.3g} (p={p_abl_sel:.3g}). "
+        f"Steering (dose={dose_f:g} resid): target KL={steer_tgt_kl:.4g} (p_sae={p_st_feat:.3g}, p_haar={p_st_haar:.3g}). "
+        f"Max native MLP |cos|={max_mlp_cos:.3f}, eta_u={eta_u:.3f}. {EXPLORATORY}"
+    )
+
+    return SAEFeatureAuditResult(
+        model=h.name,
+        family=h.family,
+        dtype=str(h.dtype).replace("torch.", ""),
+        features_mode="sae",
+        sae_source=sae.source,
+        sae_sha256=sae.sha256,
+        sae_activation=sae.activation,
+        sae_d_sae=sae.d_sae,
+        sae_d_model=sae.d_model,
+        layer=layer,
+        feature_idx=f_idx,
+        position=position,
+        dose=dose_f,
+        n_target_texts=len(tgt),
+        n_collateral_texts=len(col),
+        n_target_tokens=n_tok,
+        mean_l0=mean_l0,
+        explained_variance_r2=r2,
+        recon_kl=recon_kl,
+        feature_firing_rate=firing_rate,
+        feature_mean_activation=mean_act,
+        feature_max_activation=max_act,
+        top_siblings=top_siblings,
+        max_sibling_cosine=max_sib_cos,
+        absorption_warning=absorption_warn,
+        error_term_identity_max_diff=err_term_diff,
+        ablation_target_kl=abl_tgt_kl,
+        ablation_collateral_kl=abl_col_kl,
+        ablation_selectivity=abl_sel,
+        ablation_target_kl_ci_95=abl_ci,
+        control_ablation_target_kls=ctrl_abl_tkl,
+        control_ablation_collateral_kls=ctrl_abl_ckl,
+        control_ablation_selectivities=ctrl_abl_sel,
+        n_active_controls_available=n_active_avail,
+        rank_ablation_kl=int(r_abl_kl),
+        p_ablation_kl=float(p_abl_kl),
+        p_ablation_kl_holm=float(p_abl_kl_h),
+        rank_ablation_selectivity=int(r_abl_sel),
+        p_ablation_selectivity=float(p_abl_sel),
+        p_ablation_selectivity_holm=float(p_abl_sel_h),
+        steering_target_kl=steer_tgt_kl,
+        steering_collateral_kl=steer_col_kl,
+        steering_selectivity=steer_sel,
+        steering_target_kl_ci_95=steer_ci,
+        control_steer_feature_kls=ctrl_steer_feat_kls,
+        control_steer_haar_kls=ctrl_steer_haar_kls,
+        rank_steer_random_features=int(r_st_feat),
+        p_steer_random_features=float(p_st_feat),
+        p_steer_random_features_holm=float(p_st_feat_h),
+        rank_steer_haar_directions=int(r_st_haar),
+        p_steer_haar_directions=float(p_st_haar),
+        p_steer_haar_directions_holm=float(p_st_haar_h),
+        top_aligned_neurons=top_aligned,
+        max_mlp_cosine=max_mlp_cos,
+        unembed_energy=unembed_energy,
+        eta_u=eta_u,
+        null_space_proxy=null_proxy,
+        n_controls=nc_eff,
+        n_mixtures=nm_req,
+        seed=seed_i,
+        warnings=warnings,
+        caveat=caveat,
     )

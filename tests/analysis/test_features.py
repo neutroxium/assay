@@ -11,7 +11,16 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
-from assay.analysis.features import SAEWeights, load_sae, save_sae, tiny_sae
+from assay.analysis.features import (
+    SAEFeatureAuditResult,
+    SAEWeights,
+    audit_sae_feature,
+    load_sae,
+    sae_ablate_residual,
+    save_sae,
+    tiny_sae,
+)
+from assay.core.hooks import count_hooks
 from assay.core.model import MAX_CONFIG_BYTES
 from assay.core.testing import tiny_model
 
@@ -183,3 +192,81 @@ def test_load_sae_security_boundary_rejections(tmp_path: Path):
     ):
         with pytest.raises(ValueError):
             load_sae(bad_src)
+
+
+@pytest.mark.parametrize("activation", ("relu", "topk", "jumprelu"))
+def test_sae_error_term_preserving_ablation_identity_float64(activation: str):
+    h = tiny_model("qwen3", seed=3, n_layers=2, d_model=24, d_mlp=48, dtype="float64")
+    sae = tiny_sae(h, layer=0, n_features=40, activation=activation, k=6, seed=4)
+    g = torch.Generator().manual_seed(9)
+    x = torch.randn(4, 6, 24, generator=g, dtype=torch.float64)
+
+    x_hat, z = sae.forward(x)
+    err = x - x_hat
+    for f_idx in (0, 5, 19):
+        z_abl = z.clone()
+        z_abl[..., f_idx] = 0.0
+        x_full = sae.decode(z_abl) + err
+        x_fast = sae_ablate_residual(sae, x, f_idx)
+        assert float((x_fast - x_full).abs().max()) < 1e-12
+
+
+@pytest.mark.parametrize("layer", (0, 1))
+def test_audit_sae_feature_full_axes_planted_alignment_and_sibling_warning(layer: int):
+    h = tiny_model("qwen3", seed=4, n_layers=2, d_model=32, d_mlp=64, dtype="float64")
+    # Plant feature 0 along native MLP neuron 7's exact write column
+    w_n7 = h.w_out(layer)[:, 7].detach().double().cpu()
+    sae = tiny_sae(h, layer=layer, n_features=32, activation="relu", planted_direction=w_n7, seed=1)
+    # Plant a high-cosine sibling at feature 1 (cos ~ 0.90) to verify absorption warning triggers
+    with torch.no_grad():
+        sib = 0.9 * sae.W_dec[:, 0] + (1.0 - 0.9**2) ** 0.5 * sae.W_dec[:, 2]
+        sib = sib / torch.linalg.vector_norm(sib)
+        sae.W_dec[:, 1].copy_(sib)
+        sae.W_enc[1, :].copy_(sib)
+
+    texts = [
+        "The river rose over its banks and flooded the valley.",
+        "A small lighthouse stood above the rocky northern coast.",
+        "She calculated the integral and checked the boundary.",
+        "They gathered around the wooden table before dawn.",
+    ]
+    hooks_before = count_hooks(h)
+    res = audit_sae_feature(
+        h,
+        sae,
+        feature_idx=0,
+        target_texts=texts,
+        dose=0.5,
+        n_controls=5,
+        n_mixtures=5,
+        seed=2,
+        position="last",
+    )
+    assert isinstance(res, SAEFeatureAuditResult)
+    assert count_hooks(h) == hooks_before
+    assert res.features_mode == "sae" and res.layer == layer and res.feature_idx == 0
+    assert res.error_term_identity_max_diff < 1e-12
+    assert res.mean_l0 > 0.0 and res.recon_kl >= 0.0
+    # Absorption sibling detection
+    assert res.absorption_warning is True
+    assert res.top_siblings[0]["feature_idx"] == 1
+    assert res.max_sibling_cosine > 0.85
+    assert any("absorption" in w.lower() for w in res.warnings)
+    # Native MLP neuron alignment recovers exact planted neuron 7
+    assert res.top_aligned_neurons[0]["neuron"] == 7
+    assert abs(res.max_mlp_cosine - 1.0) < 1e-12
+    assert res.eta_u >= 0.0 and res.unembed_energy >= 0.0
+    # Null-calibrated p-values & Holm-Bonferroni monotonicity
+    for raw_p, holm_p in (
+        (res.p_ablation_kl, res.p_ablation_kl_holm),
+        (res.p_ablation_selectivity, res.p_ablation_selectivity_holm),
+        (res.p_steer_random_features, res.p_steer_random_features_holm),
+        (res.p_steer_haar_directions, res.p_steer_haar_directions_holm),
+    ):
+        assert 0.0 < raw_p <= holm_p <= 1.0
+    assert res.ablation_target_kl_ci_95[0] <= res.ablation_target_kl_ci_95[1]
+    assert res.steering_target_kl_ci_95[0] <= res.steering_target_kl_ci_95[1]
+    d = res.to_dict()
+    assert d["kind"] == "features"
+    json.dumps(d, allow_nan=False)
+
