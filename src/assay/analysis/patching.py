@@ -1689,6 +1689,7 @@ class PatchingResult:
     eval_effect: float | None = None
     significant: bool = False
     exploratory: bool = False
+    token_null_deltas: list[float] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
@@ -2030,19 +2031,20 @@ def activation_patching(
         for ut in null_vocab_draws:
             tr_tc = [col_to_pos[ut[m]] for m in tr_tmap]
             tr_fc = [col_to_pos[ut[m]] for m in tr_fmap]
-            tr_base_u = (
-                float((tr_corrupt_cols[ar_tr, tr_tc] - tr_corrupt_cols[ar_tr, tr_fc]).mean())
-                if mode == "denoise"
-                else float((tr_clean_cols[ar_tr, tr_tc] - tr_clean_cols[ar_tr, tr_fc]).mean())
-            )
+            tr_clean_u = float((tr_clean_cols[ar_tr, tr_tc] - tr_clean_cols[ar_tr, tr_fc]).mean())
+            tr_corrupt_u = float((tr_corrupt_cols[ar_tr, tr_tc] - tr_corrupt_cols[ar_tr, tr_fc]).mean())
+            null_tr_gap = tr_clean_u - tr_corrupt_u
+            null_tr_gap_valid = abs(null_tr_gap) >= 1e-9
+            tr_base_u = tr_corrupt_u if mode == "denoise" else tr_clean_u
             best_u: tuple[int, int] | int = unit_list[0]
             best_key: tuple[float, int, int] | None = None
             for u in unit_list:
                 p_mat = tr_patched_cols[u]
                 pld_u = float((p_mat[ar_tr, tr_tc] - p_mat[ar_tr, tr_fc]).mean())
                 raw_d_tr = (pld_u - tr_base_u) if mode == "denoise" else (tr_base_u - pld_u)
+                eff_tr_u = float(raw_d_tr / null_tr_gap) if null_tr_gap_valid else float(raw_d_tr)
                 tb = _unit_tiebreak(u)
-                cand_key = (-raw_d_tr, tb[0], tb[1])
+                cand_key = (-eff_tr_u, tb[0], tb[1])
                 if best_key is None or cand_key < best_key:
                     best_key = cand_key
                     best_u = u
@@ -2214,10 +2216,11 @@ def activation_patching(
             for c in train_components
         ]
 
-        actual_nc = min(actual_n_controls_list) if actual_n_controls_list else 0
-        if actual_nc < n_ctl_req:
+        loc_nc = min(actual_n_controls_list) if actual_n_controls_list else 0
+        actual_nc = min(loc_nc, len(null_eval_raw_deltas))
+        if loc_nc < n_ctl_req:
             warnings.append(
-                f"Only {actual_nc} distinct unselected {granularity} control(s) exist (requested n_controls={n_ctl_req}); "
+                f"Only {loc_nc} distinct unselected {granularity} control(s) exist (requested n_controls={n_ctl_req}); "
                 f"smallest attainable empirical p is {1.0 / (actual_nc + 1):.3g}."
             )
         if "same_layer" in scopes_used and len(scopes_used) == 1:
@@ -2284,6 +2287,7 @@ def activation_patching(
             eval_effect=best.eval_effect,
             significant=any_sig,
             exploratory=False,
+            token_null_deltas=null_eval_raw_deltas,
         )
 
     # Exploratory no-split path: never emit circular in-sample p-values.
@@ -3113,6 +3117,7 @@ class CircuitResult:
     token_null_sufficiency_deltas: list[float] = field(default_factory=list)
     token_null_necessity_deltas: list[float] = field(default_factory=list)
     exploratory: bool = False
+    n_controls_requested: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
@@ -3284,6 +3289,9 @@ def discover_and_verify_circuit(
 
     train_head_scores: dict[tuple[int, int], float] = {}
     null_token_circuits: list[list[tuple[int, int]]] = []
+    tr_clean_cols = tr_clean_run.logits_last[:, cols_t].numpy()
+    tr_corrupt_cols = tr_corrupt_run.logits_last[:, cols_t].numpy()
+    ar_tr = np.arange(len(tr_tmap), dtype=np.int64)
     if discovery == "atp":
         tr_tid_lists: list[list[int]] = [list(tr_res.target_ids)] + [
             [ut[m] for m in tr_tmap] for ut in null_vocab_draws
@@ -3305,8 +3313,19 @@ def discover_and_verify_circuit(
         for L, hd in all_heads:
             d_val = float(tr_deltas[L, hd])
             train_head_scores[(L, hd)] = (d_val / tr_gap) if tr_gap_valid else d_val
-        for idx_b in range(len(null_vocab_draws)):
-            ranked_b = sorted(all_heads, key=lambda c, b=idx_b + 1: (-float(atp_multi[b, c[0], c[1]]), c[0], c[1]))
+        for idx_b, ut in enumerate(null_vocab_draws):
+            tr_tc = [col_to_pos[ut[m]] for m in tr_tmap]
+            tr_fc = [col_to_pos[ut[m]] for m in tr_fmap]
+            tr_clean_b = (tr_clean_cols[ar_tr, tr_tc] - tr_clean_cols[ar_tr, tr_fc]).mean()
+            tr_corr_b = (tr_corrupt_cols[ar_tr, tr_tc] - tr_corrupt_cols[ar_tr, tr_fc]).mean()
+            null_tr_gap = float(tr_clean_b - tr_corr_b)
+            null_tr_gap_valid = abs(null_tr_gap) >= 1e-9
+            b_row = idx_b + 1
+            scores_b: dict[tuple[int, int], float] = {}
+            for L, hd in all_heads:
+                d_b = float(atp_multi[b_row, L, hd])
+                scores_b[(L, hd)] = (d_b / null_tr_gap) if null_tr_gap_valid else d_b
+            ranked_b = sorted(all_heads, key=lambda c: (-scores_b[c], c[0], c[1]))
             null_token_circuits.append(ranked_b[:k_i])
     else:
         tr_corrupt_ld = float(tr_corrupt_run.per_prompt_ld.mean())
@@ -3329,17 +3348,20 @@ def discover_and_verify_circuit(
             d_val = float(per_ld.mean()) - tr_corrupt_ld
             train_head_scores[(L, hd)] = (d_val / tr_gap) if tr_gap_valid else d_val
 
-        tr_corrupt_cols = tr_corrupt_run.logits_last[:, cols_t].numpy()
-        ar_tr = np.arange(len(tr_tmap), dtype=np.int64)
         for ut in null_vocab_draws:
             tr_tc = [col_to_pos[ut[m]] for m in tr_tmap]
             tr_fc = [col_to_pos[ut[m]] for m in tr_fmap]
-            tr_corr_b = float((tr_corrupt_cols[ar_tr, tr_tc] - tr_corrupt_cols[ar_tr, tr_fc]).mean())
-            scores_b: dict[tuple[int, int], float] = {}
+            tr_clean_arr = tr_clean_cols[ar_tr, tr_tc] - tr_clean_cols[ar_tr, tr_fc]
+            tr_corr_arr = tr_corrupt_cols[ar_tr, tr_tc] - tr_corrupt_cols[ar_tr, tr_fc]
+            tr_corr_b = float(tr_corr_arr.mean())
+            null_tr_gap = float(tr_clean_arr.mean() - tr_corr_arr.mean())
+            null_tr_gap_valid = abs(null_tr_gap) >= 1e-9
+            scores_b = {}
             for coord in all_heads:
                 h_mat = tr_head_cols[coord]
                 pld_b = float((h_mat[ar_tr, tr_tc] - h_mat[ar_tr, tr_fc]).mean())
-                scores_b[coord] = pld_b - tr_corr_b
+                d_b = pld_b - tr_corr_b
+                scores_b[coord] = (d_b / null_tr_gap) if null_tr_gap_valid else d_b
             ranked_b = sorted(all_heads, key=lambda c: (-scores_b[c], c[0], c[1]))
             null_token_circuits.append(ranked_b[:k_i])
 
@@ -3567,7 +3589,7 @@ def discover_and_verify_circuit(
         rank_necessity=rank_nec,
         p_necessity=p_nec,
         compile_check=comp_res,
-        n_controls=nc_i,
+        n_controls=0 if is_exploratory else min(nc_i, n_unique_null_circuits, len(tok_suff_deltas)),
         seed=seed_i,
         warnings=warnings,
         caveat=caveat,
@@ -3581,6 +3603,7 @@ def discover_and_verify_circuit(
         token_null_sufficiency_deltas=tok_suff_deltas,
         token_null_necessity_deltas=tok_nec_deltas,
         exploratory=is_exploratory,
+        n_controls_requested=nc_i,
     )
 
 
@@ -3665,6 +3688,7 @@ class MediatorAuditResult:
     n_unique_null_circuits: int = 0
     null_circuit_capacity: int = 0
     exploratory: bool = False
+    n_controls_requested: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
@@ -4257,7 +4281,7 @@ def mediator_interaction_audit(
         control_surpluses=ctrl_surpluses,
         rank_interaction=rank_int,
         p_interaction=p_int,
-        n_controls=nc_i,
+        n_controls=0 if is_exploratory else min(nc_i, n_unique_null_circuits),
         seed=seed_i,
         warnings=warnings,
         caveat=caveat,
@@ -4265,4 +4289,5 @@ def mediator_interaction_audit(
         n_unique_null_circuits=n_unique_null_circuits,
         null_circuit_capacity=null_circuit_capacity,
         exploratory=is_exploratory,
+        n_controls_requested=nc_i,
     )

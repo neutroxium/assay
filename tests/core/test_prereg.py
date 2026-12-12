@@ -692,3 +692,102 @@ def test_prereg_strict_value_equal_stochastic_seed_and_lrh_cli_defaults(capsys, 
     dup_pre.write_text('{"verb": "steer", "verb": "audit", "model": "m"}', encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate JSON key"):
         load_prereg(dup_pre)
+
+
+def test_prereg_verifies_realized_control_counts_and_rejects_collapsed_pools_and_duplicate_threshold_keys(
+    capsys, tmp_path: Path
+):
+    from assay import cli
+    from assay.analysis.patching import discover_and_verify_circuit, get_patching_preset, mediator_interaction_audit
+
+    # 2 layers x 4 heads = 8 total attention heads
+    h = tiny_model("qwen3", seed=0, n_layers=2, d_model=32, d_mlp=64, dtype="float32")
+    ioi = get_patching_preset("ioi")
+    clean = ioi["clean_prompts"][:8]
+    corrupt = ioi["corrupt_prompts"][:8]
+    targets = ioi["targets"][:8]
+    foils = ioi["foils"][:8]
+
+    spec_39 = PreregSpec(verb="patch", mode="circuit", model=h.name, n_controls=39, seed=0)
+
+    # 1. Astra case A: k_heads=8, n_controls=39 -> selects all 8 heads -> n_unique_null_circuits == 0 -> False!
+    cir_all = discover_and_verify_circuit(
+        h, clean, corrupt, targets, foils, k_heads=8, train_frac=0.5, n_controls=39, seed=0
+    )
+    assert cir_all.n_unique_null_circuits == 0
+    assert cir_all.n_controls == 0 and cir_all.n_controls_requested == 39
+    v_all = verify_result_against_prereg(cir_all.to_dict(), spec_39)
+    assert v_all.passed is False and v_all.checks["n_controls"] is False
+    # Even if a legacy/spoofed JSON payload left n_controls=39 while n_unique_null_circuits=0, verification still fails!
+    spoofed_all = {**cir_all.to_dict(), "n_controls": 39}
+    assert verify_result_against_prereg(spoofed_all, spec_39).passed is False
+
+    # 2. Astra case B: k_heads=1 on 4-head layer -> pool=3 < n_controls=39 -> False!
+    cir_pool3 = discover_and_verify_circuit(
+        h, clean, corrupt, targets, foils, k_heads=1, train_frac=0.5, n_controls=39, seed=0
+    )
+    assert cir_pool3.n_unique_null_circuits == 3
+    assert cir_pool3.n_controls == 3 and cir_pool3.n_controls_requested == 39
+    v_pool3 = verify_result_against_prereg(cir_pool3.to_dict(), spec_39)
+    assert v_pool3.passed is False and v_pool3.checks["n_controls"] is False
+    assert verify_result_against_prereg({**cir_pool3.to_dict(), "n_controls": 39}, spec_39).passed is False
+    # Honest spec with n_controls=3 passes cleanly
+    spec_3 = PreregSpec(verb="patch", mode="circuit", model=h.name, n_controls=3, seed=0)
+    assert verify_result_against_prereg(cir_pool3.to_dict(), spec_3).passed is True
+
+    # 3. Mediators collapsed pool (k_heads=8, n_controls=39 -> n_unique_null_circuits == 0) also fails prereg
+    med_all = mediator_interaction_audit(
+        h, clean, corrupt, targets, foils, heads=None, k_heads=8, train_frac=0.5, n_controls=39, seed=0
+    )
+    assert med_all.n_unique_null_circuits == 0 and med_all.n_controls == 0
+    spec_med_39 = PreregSpec(verb="patch", mode="mediators", model=h.name, n_controls=39, seed=0)
+    assert verify_result_against_prereg(med_all.to_dict(), spec_med_39).passed is False
+    assert verify_result_against_prereg({**med_all.to_dict(), "n_controls": 39}, spec_med_39).passed is False
+
+    # 4. Exploratory / degraded payloads (exploratory=True or all-None p_diag_cka) report 0 realized controls
+    assert (
+        verify_result_against_prereg(
+            {"kind": "features", "features_mode": "lrh", "model": "m", "n_controls": 79, "n_perm": 99,
+             "seed": 0, "exploratory": True},
+            PreregSpec(verb="features", mode="lrh", model="m", n_controls=1, seed=0),
+        ).passed
+        is False
+    )
+    assert (
+        verify_result_against_prereg(
+            {"kind": "geometry", "geometry_mode": "align", "model_base": "m", "n_perm": 19, "seed": 0,
+             "p_diag_cka": [None, None]},
+            PreregSpec(verb="geometry", mode="align", model="m", n_controls=1, seed=0),
+        ).passed
+        is False
+    )
+
+    # 5. CLI --thresholds-json and --threshold reject duplicate JSON keys with non-zero exit (code 2)
+    out_pre = tmp_path / "should_not_exist.json"
+    rc_dup = cli.main([
+        "prereg",
+        "create",
+        "--verb",
+        "audit",
+        "--model",
+        "tiny-qwen3-s0",
+        "--thresholds-json",
+        '{"limits":{"a":0.05,"a":0.9}}',
+        "--out",
+        str(out_pre),
+    ])
+    err_dup = capsys.readouterr().err
+    assert rc_dup != 0 and "duplicate JSON key" in err_dup and not out_pre.exists()
+
+    rc_dup_item = cli.main([
+        "prereg",
+        "create",
+        "--verb",
+        "audit",
+        "--model",
+        "tiny-qwen3-s0",
+        "--threshold",
+        'limits={"a":0.05,"a":0.9}',
+    ])
+    err_item = capsys.readouterr().err
+    assert rc_dup_item != 0 and "duplicate JSON key" in err_item

@@ -584,11 +584,17 @@ def test_patch_cli_all_modes_prompts_json_prereg_report_compare_and_exports(caps
         assert md.startswith("# Assay Report: patch") and "| " in md, tag
         assert html_doc.startswith("<!DOCTYPE html>") and "<script" not in html_doc.lower(), tag
 
-        # Prereg check passes for every mode (and dla works with n_controls=0, fails with n_controls=3)
-        req_nc = 0 if tag == "dla" else (1 if tag == "noise" else 2)
+        # Prereg check passes against realized control count (and dla works with n_controls=0, fails with n_controls=3;
+        # mediators on 4-head tiny layer where both k_heads=2 land in one layer has C(2,2)=1 realized unique circuit)
+        req_nc = 0 if tag == "dla" else (1 if tag in ("noise", "mediators") else 2)
         spec = PreregSpec(verb="patch", model=payload["model"], n_controls=req_nc, seed=0)
         v = verify_result_against_prereg(payload, spec)
         assert v.passed is True, (tag, v.deviations)
+        if tag == "mediators" and payload["n_unique_null_circuits"] == 1:
+            v_over = verify_result_against_prereg(
+                payload, PreregSpec(verb="patch", model=payload["model"], n_controls=2, seed=0)
+            )
+            assert v_over.passed is False and v_over.checks["n_controls"] is False
 
     # Demanding controls on deterministic dla fails prereg cleanly
     dla_fail = verify_result_against_prereg(
@@ -1240,3 +1246,194 @@ def test_dla_olmo_v1_final_norm_eps_and_indexed_lm_head(monkeypatch):
     r_q = direct_logit_attribution(h_q, ["2 + 2 =", "3 + 3 ="], [" 4", " 4"], [" 5", " 5"])
     assert selected_lens == [2], f"expected indexing exactly 2 unique lm_head rows, got {selected_lens}"
     assert r_q.residual_reconstruction_max_abs_err < 1e-5
+
+
+@pytest.mark.parametrize("discovery_mode", ("atp", "exact"))
+def test_random_token_null_replay_oracle_circuit_discovery_seed_7210(monkeypatch, discovery_mode: str):
+    """Tuple-by-tuple replay oracle at seed=7210: every random-token draw U^(b) matches public n_controls=0 replay."""
+    from assay.analysis import patching as P
+
+    h = tiny_model("qwen3", seed=7210, n_layers=3, d_model=32, d_mlp=64, dtype="float32")
+    ioi = get_patching_preset("ioi")
+    clean = ioi["clean_prompts"]
+    corrupt = ioi["corrupt_prompts"]
+    targets = ioi["targets"]
+    foils = ioi["foils"]
+
+    captured: dict[str, object] = {}
+    orig_sampler = P._sample_random_vocab_tuples
+
+    def spy_sampler(vocab_size, target_ids, foil_ids, n_draws, rng):
+        out = orig_sampler(vocab_size, target_ids, foil_ids, n_draws, rng)
+        if n_draws > 0:
+            captured["t_map"] = list(out[1])
+            captured["f_map"] = list(out[2])
+            captured["draws"] = [list(u) for u in out[3]]
+        return out
+
+    monkeypatch.setattr(P, "_sample_random_vocab_tuples", spy_sampler)
+
+    res = discover_and_verify_circuit(
+        h,
+        clean,
+        corrupt,
+        targets,
+        foils,
+        k_heads=3,
+        train_frac=0.5,
+        discovery=discovery_mode,
+        n_controls=19,
+        seed=7210,
+        preset="ioi",
+    )
+    draws = captured["draws"]
+    t_map = captured["t_map"]
+    f_map = captured["f_map"]
+    assert isinstance(draws, list) and len(draws) == 19
+    assert len(res.token_null_sufficiency_deltas) == 19
+    assert len(res.token_null_necessity_deltas) == 19
+
+    max_suff_diff = 0.0
+    max_nec_diff = 0.0
+    n_pos_gap = 0
+    n_neg_gap = 0
+    mismatches = 0
+    for b, ut in enumerate(draws):
+        t_ids_b = [int(ut[m]) for m in t_map]  # type: ignore[index]
+        f_ids_b = [int(ut[m]) for m in f_map]  # type: ignore[index]
+        rep_b = discover_and_verify_circuit(
+            h,
+            clean,
+            corrupt,
+            t_ids_b,
+            f_ids_b,
+            k_heads=3,
+            train_frac=0.5,
+            discovery=discovery_mode,
+            n_controls=0,
+            seed=7210,
+        )
+        assert rep_b.train_effective_positions == res.train_effective_positions
+        assert rep_b.eval_effective_positions == res.eval_effective_positions
+        if rep_b.train_baseline_gap > 1e-9:
+            n_pos_gap += 1
+        elif rep_b.train_baseline_gap < -1e-9:
+            n_neg_gap += 1
+        suff_diff = abs(res.token_null_sufficiency_deltas[b] - rep_b.eval_sufficiency_delta)
+        nec_diff = abs(res.token_null_necessity_deltas[b] - rep_b.eval_necessity_delta)
+        max_suff_diff = max(max_suff_diff, suff_diff)
+        max_nec_diff = max(max_nec_diff, nec_diff)
+        if suff_diff >= 1e-12 or nec_diff >= 1e-12:
+            mismatches += 1
+
+    assert n_pos_gap >= 1 and n_neg_gap >= 1, (n_pos_gap, n_neg_gap)
+    assert mismatches == 0
+    assert max_suff_diff < 1e-12, (discovery_mode, max_suff_diff)
+    assert max_nec_diff < 1e-12, (discovery_mode, max_nec_diff)
+
+
+@pytest.mark.parametrize("patch_mode", ("denoise", "noise"))
+def test_random_token_null_replay_oracle_activation_patching_seed_7210(monkeypatch, patch_mode: str):
+    """Tuple-by-tuple replay oracle at seed=7210 for activation_patching across all 19 random-token draws."""
+    from assay.analysis import patching as P
+    from assay.core.stats import empirical_p_upper
+
+    h = tiny_model("qwen3", seed=7210, n_layers=3, d_model=32, d_mlp=64, dtype="float32")
+    ioi = get_patching_preset("ioi")
+    clean = ioi["clean_prompts"]
+    corrupt = ioi["corrupt_prompts"]
+    targets = ioi["targets"]
+    foils = ioi["foils"]
+
+    captured: dict[str, object] = {}
+    orig_sampler = P._sample_random_vocab_tuples
+
+    def spy_sampler(vocab_size, target_ids, foil_ids, n_draws, rng):
+        out = orig_sampler(vocab_size, target_ids, foil_ids, n_draws, rng)
+        if n_draws > 0:
+            captured["t_map"] = list(out[1])
+            captured["f_map"] = list(out[2])
+            captured["draws"] = [list(u) for u in out[3]]
+        return out
+
+    monkeypatch.setattr(P, "_sample_random_vocab_tuples", spy_sampler)
+
+    res = activation_patching(
+        h,
+        clean,
+        corrupt,
+        targets,
+        foils,
+        mode=patch_mode,
+        granularity="head",
+        top_k=2,
+        n_controls=19,
+        seed=7210,
+        preset="ioi",
+    )
+    draws = captured["draws"]
+    t_map = captured["t_map"]
+    f_map = captured["f_map"]
+    assert isinstance(draws, list) and len(draws) == 19
+    assert len(res.token_null_deltas) == 19
+
+    tr_idx = res.train_indices
+    ev_idx = res.eval_indices
+    tr_clean = [res.prompts[i] for i in tr_idx]
+    tr_corrupt = [res.corrupt_prompts[i] for i in tr_idx]
+    ev_clean = [res.prompts[i] for i in ev_idx]
+    ev_corrupt = [res.corrupt_prompts[i] for i in ev_idx]
+
+    replayed_deltas: list[float] = []
+    max_diff = 0.0
+    n_pos_gap = 0
+    n_neg_gap = 0
+    mismatches = 0
+    for b, ut in enumerate(draws):
+        t_ids_b = [int(ut[m]) for m in t_map]  # type: ignore[index]
+        f_ids_b = [int(ut[m]) for m in f_map]  # type: ignore[index]
+        ap_tr = activation_patching(
+            h,
+            tr_clean,
+            tr_corrupt,
+            [t_ids_b[i] for i in tr_idx],
+            [f_ids_b[i] for i in tr_idx],
+            mode=patch_mode,
+            granularity="head",
+            top_k=1,
+            n_controls=0,
+            split_inference=False,
+            positions=res.effective_positions,
+        )
+        if ap_tr.baseline_gap > 1e-9:
+            n_pos_gap += 1
+        elif ap_tr.baseline_gap < -1e-9:
+            n_neg_gap += 1
+        winner_ref = ap_tr.top_components[0].ref
+
+        ap_ev = activation_patching(
+            h,
+            ev_clean,
+            ev_corrupt,
+            [t_ids_b[i] for i in ev_idx],
+            [f_ids_b[i] for i in ev_idx],
+            mode=patch_mode,
+            granularity="head",
+            top_k=1,
+            n_controls=0,
+            split_inference=False,
+            positions=res.effective_positions,
+        )
+        comp_ev = next(c for c in ap_ev.components if c.ref == winner_ref)
+        replayed_deltas.append(comp_ev.delta_logit_diff)
+        diff = abs(res.token_null_deltas[b] - comp_ev.delta_logit_diff)
+        max_diff = max(max_diff, diff)
+        if diff >= 1e-12:
+            mismatches += 1
+
+    assert n_pos_gap >= 1 and n_neg_gap >= 1, (n_pos_gap, n_neg_gap)
+    assert mismatches == 0
+    assert max_diff < 1e-12, (patch_mode, max_diff)
+    for comp in res.top_components:
+        _, exp_p_task = empirical_p_upper(comp.delta_logit_diff, replayed_deltas)
+        assert comp.p_task_raw == pytest.approx(exp_p_task, abs=1e-15)

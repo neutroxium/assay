@@ -451,3 +451,34 @@ def test_compare_runs_structural_path_escaping_mixed_int_float_and_duplicate_jso
     dup_nested.write_text('{"kind": "erasure", "settings": {"a": 1, "a": 2}}', encoding="utf-8")
     with pytest.raises(ValueError, match="duplicate JSON key: 'a'"):
         load_result_json(dup_nested)
+
+
+def test_compare_runs_empty_dicts_list_lengths_leading_delimiter_paths_and_exact_int_operands():
+    base = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "n_controls": 2}
+
+    # 1. {"rows": [{}]} vs {"rows": [{}, {}]} -> exact_match = False
+    cmp_empty_rows = compare_runs({**base, "rows": [{}]}, {**base, "rows": [{}, {}]})
+    assert cmp_empty_rows.exact_match is False
+    assert len(cmp_empty_rows.setting_diffs) >= 1
+
+    # 2. {"rows": [{"layer": 0}, {}]} vs {"rows": [{"layer": 0}]} -> exact_match = False
+    cmp_trailing_empty = compare_runs({**base, "rows": [{"layer": 0}, {}]}, {**base, "rows": [{"layer": 0}]})
+    assert cmp_trailing_empty.exact_match is False
+    assert len(cmp_trailing_empty.setting_diffs) >= 1
+
+    # 3. {"": {"x": 1}} (//x) vs {"x": 1} (/x) -> NEVER collide -> exact_match = False
+    cmp_empty_key = compare_runs({**base, "": {"x": 1}}, {**base, "x": 1})
+    assert cmp_empty_key.exact_match is False
+    assert len(cmp_empty_key.setting_diffs) >= 2
+
+    # 4. MetricDiff preserves exact original int | float operands a and b (never casting 2**53 + 1 to 9007199254740992.0)
+    big_a = 2**53
+    big_b = 2**53 + 1  # 9007199254740993
+    cmp_big = compare_runs({**base, "exact_id": big_a}, {**base, "exact_id": big_b})
+    assert cmp_big.exact_match is False and cmp_big.numeric_match is False
+    md = next(m for m in cmp_big.metric_diffs if m.name == "exact_id")
+    assert type(md.a) is int and md.a == 9007199254740992
+    assert type(md.b) is int and md.b == 9007199254740993
+    assert md.delta == 1.0 and md.within_tol is False
+    serialized = json.dumps(cmp_big.to_dict(), allow_nan=False)
+    assert "9007199254740993" in serialized

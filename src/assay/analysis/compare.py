@@ -278,8 +278,8 @@ _SKIP_METRIC_LEAF_NAMES: frozenset[str] = frozenset(
 @dataclass(frozen=True)
 class MetricDiff:
     name: str
-    a: float
-    b: float
+    a: int | float
+    b: int | float
     delta: float  # b - a
     rel_delta: float  # |b - a| / max(|a|, |b|, 1e-12)
     sign_changed: bool
@@ -318,14 +318,25 @@ class RunComparison:
         return d
 
 
-def _put_unique(out: dict[str, Any], key: str, val: Any) -> None:
-    if key not in out:
-        out[key] = val
+def _put_unique_entry(out: dict[str, tuple[str, Any]], ptr_key: str, disp_name: str, val: Any) -> None:
+    if ptr_key not in out:
+        out[ptr_key] = (disp_name, val)
         return
     n = 2
-    while f"{key}#{n}" in out:
+    while f"{ptr_key}#{n}" in out:
         n += 1
-    out[f"{key}#{n}"] = val
+    out[f"{ptr_key}#{n}"] = (f"{disp_name}#{n}", val)
+
+
+def _escape_pointer_segment(seg: str) -> str:
+    """RFC-6901 style segment escaping ('~' -> '~0', '/' -> '~1') plus '[' -> '~2', ']' -> '~3', '#' -> '~4'."""
+    return (
+        seg.replace("~", "~0")
+        .replace("/", "~1")
+        .replace("[", "~2")
+        .replace("]", "~3")
+        .replace("#", "~4")
+    )
 
 
 def _escape_key_segment(seg: str) -> str:
@@ -339,20 +350,28 @@ def _escape_key_segment(seg: str) -> str:
     )
 
 
-def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
-    """Flatten nested dicts (and keyed lists of dicts) into unambiguous structural paths."""
-    out: dict[str, Any] = {}
+def _flatten_entries(
+    obj: Any,
+    ptr_prefix: str = "",
+    disp_prefix: str | None = None,
+) -> dict[str, tuple[str, Any]]:
+    """Flatten nested dicts and keyed lists of dicts into RFC-6901 pointer keys ``/seg`` with dotted display names."""
+    out: dict[str, tuple[str, Any]] = {}
     if isinstance(obj, Mapping):
         for k, v in obj.items():
-            seg = _escape_key_segment(str(k))
-            path = f"{prefix}.{seg}" if prefix else seg
+            raw_k = str(k)
+            ptr_seg = _escape_pointer_segment(raw_k)
+            disp_seg = _escape_key_segment(raw_k)
+            ptr = f"{ptr_prefix}/{ptr_seg}"
+            disp = f"{disp_prefix}.{disp_seg}" if disp_prefix is not None else disp_seg
             if isinstance(v, Mapping):
                 if v:
-                    for sk, sv in _flatten(v, path).items():
-                        _put_unique(out, sk, sv)
+                    for sk, (sdisp, sv) in _flatten_entries(v, ptr, disp).items():
+                        _put_unique_entry(out, sk, sdisp, sv)
                 else:
-                    _put_unique(out, path, {})
+                    _put_unique_entry(out, ptr, disp, {})
             elif isinstance(v, list) and v and all(isinstance(it, Mapping) for it in v):
+                _put_unique_entry(out, f"{ptr}#__len__", f"{disp}#len", len(v))
                 seen_list_keys: dict[str, int] = {}
                 for idx, it in enumerate(v):
                     if "layer" in it and "head" in it and it["head"] is not None:
@@ -373,15 +392,28 @@ def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
                         base_key = f"frac={it['frac']}"
                     else:
                         base_key = str(idx)
-                    esc_base = _escape_key_segment(base_key)
-                    cnt = seen_list_keys.get(esc_base, 0) + 1
-                    seen_list_keys[esc_base] = cnt
-                    key = esc_base if cnt == 1 else f"{esc_base}#{cnt}"
-                    for sk, sv in _flatten(it, f"{path}[{key}]").items():
-                        _put_unique(out, sk, sv)
+                    ptr_base = _escape_pointer_segment(base_key)
+                    disp_base = _escape_key_segment(base_key)
+                    cnt = seen_list_keys.get(ptr_base, 0) + 1
+                    seen_list_keys[ptr_base] = cnt
+                    ptr_key = ptr_base if cnt == 1 else f"{ptr_base}#{cnt}"
+                    disp_key = disp_base if cnt == 1 else f"{disp_base}#{cnt}"
+                    ptr_item = f"{ptr}[{ptr_key}]"
+                    disp_item = f"{disp}[{disp_key}]"
+                    sub_entries = _flatten_entries(it, ptr_item, disp_item)
+                    if sub_entries:
+                        for sk, (sdisp, sv) in sub_entries.items():
+                            _put_unique_entry(out, sk, sdisp, sv)
+                    else:
+                        _put_unique_entry(out, ptr_item, disp_item, {})
             else:
-                _put_unique(out, path, v)
+                _put_unique_entry(out, ptr, disp, v)
     return out
+
+
+def _flatten(obj: Any) -> dict[str, Any]:
+    """Return RFC-6901 pointer-keyed structural map ``{ptr: value}`` (never colliding on empty string keys)."""
+    return {ptr: val for ptr, (_, val) in _flatten_entries(obj).items()}
 
 
 def _strict_equal(a: Any, b: Any) -> bool:
@@ -473,9 +505,9 @@ def compare_runs(
     if ka != kb:
         raise ValueError(f"cannot compare different assay kinds: {ka!r} ({label_a}) vs {kb!r} ({label_b})")
 
-    fa = _flatten(da)
-    fb = _flatten(db)
-    all_keys = sorted(set(fa) | set(fb))
+    fa_entries = _flatten_entries(da)
+    fb_entries = _flatten_entries(db)
+    all_ptrs = sorted(set(fa_entries) | set(fb_entries))
 
     setting_diffs: list[FieldDiff] = []
     verdict_changes: list[FieldDiff] = []
@@ -523,11 +555,13 @@ def compare_runs(
                 raise ValueError(f"metric {name!r} difference overflows float64 ({a_f!r} vs {b_f!r})")
             within = abs_d <= atol_f + rtol_f * max(abs(a_f), abs(b_f))
             sign_flip = bool((a_f > atol_f and b_f < -atol_f) or (a_f < -atol_f and b_f > atol_f))
+        a_orig: int | float = int(a_val) if isinstance(a_val, int) else a_f
+        b_orig: int | float = int(b_val) if isinstance(b_val, int) else b_f
         metric_diffs.append(
             MetricDiff(
                 name=name,
-                a=a_f,
-                b=b_f,
+                a=a_orig,
+                b=b_orig,
                 delta=delta,
                 rel_delta=rel_d,
                 sign_changed=sign_flip,
@@ -561,11 +595,16 @@ def compare_runs(
             else:
                 _compare_scalar_pair(elem_name, ea, eb)
 
-    for k in all_keys:
-        in_a = k in fa
-        in_b = k in fb
-        va = fa.get(k)
-        vb = fb.get(k)
+    for ptr in all_ptrs:
+        in_a = ptr in fa_entries
+        in_b = ptr in fb_entries
+        disp_a, va = fa_entries[ptr] if in_a else ("", None)
+        disp_b, vb = fb_entries[ptr] if in_b else ("", None)
+        k = disp_a if in_a else disp_b
+        if ptr.endswith("#__len__"):
+            if not (in_a and in_b) or va != vb:
+                setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
+            continue
         clean_k = _strip_collision_suffix(k)
         if clean_k in _SETTING_KEYS or clean_k.startswith("settings."):
             if not (in_a and in_b) or not _strict_equal(va, vb):
@@ -579,6 +618,8 @@ def compare_runs(
             continue
         leaf = clean_k.rsplit(".", 1)[-1]
         if leaf in _SKIP_METRIC_LEAF_NAMES:
+            if not (in_a and in_b) or not _strict_equal(va, vb):
+                setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
             continue
 
         if isinstance(va, bool) or isinstance(vb, bool):

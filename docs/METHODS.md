@@ -313,11 +313,12 @@ JSON payload with integrity digest `spec_sha256 = SHA-256(canonical_json)`. Load
 a valid lowercase 64-hex `spec_sha256` matching the canonical payload and rejects unknown top-level keys or mismatched
 derived fields.
 
-`verify_result_against_prereg` checks verb identity, model name, canonical recipe and recipe SHA-256, control budget
-(`actual >= frozen` for null-calibrated verbs), exact seed (when stochastic), prompt count and text equality, and every
-frozen threshold (missing threshold keys are reported as deviations). `provenance_receipt` binds raw file SHA-256
-hashes of both files plus the canonical result JSON hash into a deterministic `receipt_sha256` (CLI exits `0` on
-compliance, `1` on deviation or integrity failure).
+`verify_result_against_prereg` checks verb identity, model name, canonical recipe and recipe SHA-256, realized control
+budget (`realized_n_controls >= frozen` for null-calibrated verbs, taking `min(n_controls, n_unique_null_circuits, ...)`
+on combinatorial circuit/mediator pools and `0` whenever a split-inference run falls back to `exploratory=True`), exact
+seed (when stochastic), prompt count and text equality, and every frozen threshold (missing threshold keys are reported
+as deviations). `provenance_receipt` binds raw file SHA-256 hashes of both files plus the canonical result JSON hash
+into a deterministic `receipt_sha256` (CLI exits `0` on compliance, `1` on deviation or integrity failure).
 
 *Caveat:* SHA-256 is unkeyed, so anyone with write access to the file can recompute `spec_sha256`. Tamper-evidence and
 proof that the specification predated data inspection require committing or timestamping `spec_sha256` externally
@@ -389,10 +390,12 @@ rotation from genuine late computation.
 ## 12. Run comparison and reporting (`assay compare`, `assay report`)
 
 - **Side-by-side comparison (`assay.analysis.compare.compare_runs`):** validates that both inputs share a recognized
-  assay kind, flattens nested structures into keyed dotted paths, checks every comparable finite scalar within
-  `|b - a| <= atol + rtol * max(|a|, |b|)` (defaults `rtol = 1e-9`, `atol = 1e-12`), and surfaces setting/provenance
-  differences, boolean or categorical verdict changes, and scalar sign flips. `exact_match` requires zero setting diffs,
-  zero verdict changes, zero sign flips, and all numeric metrics within tolerance.
+  assay kind, flattens nested structures into collision-free RFC-6901 pointer keys (`/seg`, preserving empty dicts and
+  list lengths) paired with readable dotted display paths, checks every comparable finite scalar within
+  `|b - a| <= atol + rtol * max(|a|, |b|)` (defaults `rtol = 1e-9`, `atol = 1e-12`, using exact arbitrary-precision
+  rational differences above `2**53` and preserving exact original `int | float` operands on `MetricDiff`), and surfaces
+  setting/provenance differences, boolean or categorical verdict changes, and scalar sign flips. `exact_match` requires
+  zero setting diffs, zero verdict changes, zero sign flips, and all numeric metrics within tolerance.
 - **Technical reports (`assay.analysis.report`):** `render_markdown_report` and `render_html_report` render any saved
   `assay --json` payload into GitHub-flavoured Markdown or standalone zero-external-asset HTML5 (every data string
   strictly escaped via `html.escape(..., quote=True)`, zero `<script>` tags, zero external URLs).
@@ -419,10 +422,16 @@ rotation from genuine late computation.
   when the same-layer pool is smaller), while `p_task_raw` repeats the full `TRAIN argmax -> EVAL raw signed delta`
   pipeline across `n_controls` random-vocabulary equivalence-class tuples `U^(b)` (preserving exact target/foil token
   repetition classes with zero extra forward passes via column slicing), preventing random-weight head heterogeneity from
-  producing false positives. Reports `train_effect`, `eval_effect`, `p_localization_raw`, `p_task_raw`, `p_raw`,
-  step-down `holm_bonferroni` `p_holm` across `top_k`, and 95% bootstrap CIs (`inference_mode="split_train_eval"`). When
-  `split_inference=False`, `< 4` unique pairs are supplied (`allow_overlap=True`), or `n_controls == 0`, runs in
-  `exploratory_no_split` mode (`exploratory=True`, `p_raw=None`, `p_holm=None`, `significant=False`).
+  producing false positives. Both observed discovery and every random-vocabulary draw `U^(b)` rank TRAIN units by the
+  exact same rule (`delta / train_gap` when `|train_gap| >= 1e-9` else raw signed `delta`, tie-broken by `(layer, head)`),
+  while `p_task_raw` compares raw signed `delta_logit_diff` on EVAL via `empirical_p_upper` (avoiding division by
+  near-zero random-token EVAL gaps). Under a reverse-signed contrast (`train_gap < -1e-9`), recovery ranking selects
+  negative-`delta` units that move corrupt toward clean, whereas upper-tail `p_task_raw` tests positive
+  `target - foil` shifts; clean-favored tokens should therefore be passed as `target_tokens` (`baseline_gap > 0`).
+  Reports `train_effect`, `eval_effect`, `p_localization_raw`, `p_task_raw`, `p_raw`, step-down `holm_bonferroni`
+  `p_holm` across `top_k`, and 95% bootstrap CIs (`inference_mode="split_train_eval"`). When `split_inference=False`,
+  `< 4` unique pairs are supplied (`allow_overlap=True`), or `n_controls == 0`, runs in `exploratory_no_split` mode
+  (`exploratory=True`, `p_raw=None`, `p_holm=None`, `significant=False`).
 - **Attribution Patching with faithfulness verification (`attribution_patching`, `--mode atp`):** computes first-order
   linearized head and MLP attributions in O(2) forwards + O(1) backward using zero-parameter-grad `torch.autograd.grad`,
   then verifies the top-`k` heads plus matched random controls against exact causal patching and reports empirical
@@ -436,9 +445,13 @@ rotation from genuine late computation.
   bootstrap CIs. Calibrates via intersection-union `p_sufficiency = max(p_sufficiency_vs_random_circuits,
   p_sufficiency_vs_random_tokens)` and `p_necessity = max(p_necessity_vs_random_circuits, p_necessity_vs_random_tokens)`:
   random circuits are sampled strictly **without replacement** up to `min(n_controls, null_circuit_capacity)` unique
-  matched-per-layer-cardinality circuits, and random-token nulls repeat the full `TRAIN discovery -> EVAL raw signed
-  sufficiency/necessity delta` pipeline on `n_controls` random-vocabulary equivalence-class tuples. Optionally verifies
-  multi-layer compiled `o_proj` parity (`--compile-check`).
+  matched-per-layer-cardinality circuits (recording realized `n_controls` alongside `n_controls_requested`), and
+  random-token nulls repeat the full `TRAIN discovery -> EVAL raw signed sufficiency/necessity delta` pipeline on
+  `n_controls` random-vocabulary equivalence-class tuples `U^(b)`. Every tuple `U^(b)` computes its own `null_train_gap`
+  on TRAIN and ranks heads by the identical recovery rule (`delta / null_train_gap` when `|null_train_gap| >= 1e-9` else
+  `delta`, tie-broken by `(layer, head)`) as observed discovery, then compares raw signed EVAL sufficiency/necessity
+  deltas via `empirical_p_upper` (so `target_tokens` should denote the clean-favored token, `baseline_gap > 0`).
+  Optionally verifies multi-layer compiled `o_proj` parity (`--compile-check`).
 - **Multiple-mediator & backup-head audit (`mediator_interaction_audit`, `--mode mediators`):** freezes `positions="auto"`
   across all pairs, deduplicates unique prompt-pair observations before splitting, compares the joint circuit causal
   effect against the sum of marginal single-head effects (`interaction_surplus`, `additivity_ratio`,

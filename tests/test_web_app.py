@@ -1187,3 +1187,80 @@ def test_v06_verbs_security_modes_reports_compare_and_charts_js(shared):
         assert parsed["kinds"] == expected_kinds
         for k, info in parsed["rendered"].items():
             assert info["ok"] is True and info["svg"] is True, (k, info)
+
+
+def test_load_preload_and_raw_json_workbench_ingestion_preserve_large_ints_and_reject_duplicate_keys(
+    server, tmp_path: Path
+):
+    # 1. load_preload rejects duplicate keys fail-closed (both directly and via CLI --preload)
+    dup_file = tmp_path / "dup_preload.json"
+    dup_file.write_text('{"passed": false, "passed": true}', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        load_preload(dup_file)
+    assert cli.main(["serve", "--port", "0", "--no-browser", "--preload", str(dup_file)]) == 2
+
+    dup_nested_file = tmp_path / "dup_nested_preload.json"
+    dup_nested_file.write_text('{"settings": {"a": 1, "a": 2}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        load_preload(dup_nested_file)
+
+    # 2. /api/inspect-json with {"raw_json": ...} rejects duplicate keys with HTTP 400 and preserves 9007199254740993
+    st_dup_ins, resp_dup_ins = post(server, "/api/inspect-json", {"raw_json": '{"passed":false,"passed":true}'})
+    assert st_dup_ins == 400 and resp_dup_ins["ok"] is False
+
+    raw_big_b = (
+        '{"kind":"erasure","model":"tiny-qwen3-s0","layer":1,"target_kl":0.4,'
+        '"control_target_kls":[0.1,0.2],"n_controls":2,"big_id":9007199254740993}'
+    )
+    raw_big_a = (
+        '{"kind":"erasure","model":"tiny-qwen3-s0","layer":1,"target_kl":0.4,'
+        '"control_target_kls":[0.1,0.2],"n_controls":2,"big_id":9007199254740992}'
+    )
+    st_ins, _, raw_ins_bytes = request(
+        server,
+        "POST",
+        "/api/inspect-json",
+        json.dumps({"raw_json": raw_big_b}).encode("utf-8"),
+        token=server.token,
+    )
+    assert st_ins == 200
+    assert b"9007199254740993" in raw_ins_bytes
+    assert strict(raw_ins_bytes)["data"]["big_id"] == 9007199254740993
+
+    # 3. /api/report with raw_json rejects duplicate keys with HTTP 400 and preserves exact 9007199254740993 in report
+    st_dup_rep, resp_dup_rep = post(
+        server, "/api/report", {"format": "md", "raw_json": '{"passed":false,"passed":true}'}
+    )
+    assert st_dup_rep == 400 and resp_dup_rep["ok"] is False
+
+    raw_unknown_big = '{"exact_nonce": 9007199254740993}'
+    st_rep, resp_rep = post(server, "/api/report", {"format": "md", "raw_json": raw_unknown_big})
+    assert st_rep == 200 and resp_rep["ok"] is True
+    assert "9007199254740993" in resp_rep["content"]
+
+    # 4. /api/compare with raw_a / raw_b rejects duplicate keys with HTTP 400 and distinguishes 2**53 vs 2**53 + 1
+    st_dup_cmp, resp_dup_cmp = post(
+        server,
+        "/api/compare",
+        {"raw_a": '{"passed":false,"passed":true}', "raw_b": raw_big_b},
+    )
+    assert st_dup_cmp == 400 and resp_dup_cmp["ok"] is False
+
+    st_cmp, _, raw_cmp_bytes = request(
+        server,
+        "POST",
+        "/api/compare",
+        json.dumps({"raw_a": raw_big_a, "raw_b": raw_big_b}).encode("utf-8"),
+        token=server.token,
+    )
+    assert st_cmp == 200
+    assert b"9007199254740993" in raw_cmp_bytes
+    cmp_obj = strict(raw_cmp_bytes)["comparison"]
+    assert cmp_obj["exact_match"] is False and cmp_obj["numeric_match"] is False
+    md_big = next(m for m in cmp_obj["metric_diffs"] if m["name"] == "big_id")
+    assert md_big["a"] == 9007199254740992 and md_big["b"] == 9007199254740993 and md_big["delta"] == 1.0
+
+    # Verify app.js routes saved-file ingestion, report export, and compare through raw_json / raw_a / raw_b
+    app_src = (STATIC / "app.js").read_text(encoding="utf-8")
+    assert "JSON.parse(raw)" not in app_src
+    assert "raw_json" in app_src and "raw_a" in app_src and "raw_b" in app_src

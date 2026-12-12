@@ -14,7 +14,7 @@
 
   let session = null;
   const watching = {}; // view -> id of the job whose progress it is showing
-  const localFiles = []; // saved --json files opened in this page; they never leave the browser
+  const localFiles = []; // saved --json files opened in this page (keeping exact raw_json text)
 
   // ------------------------------------------------------------------ API
   async function api(path, body) {
@@ -57,15 +57,18 @@
     return String(name || "assay").replace(/\.json$/i, "").replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 80) || "assay";
   }
 
-  function exportJsonButton(data, name) {
+  function exportJsonButton(data, name, rawJson) {
     const button = h("button", { type: "button", class: "button-quiet", text: "Export JSON" });
     button.addEventListener("click", () => {
-      downloadBlob(JSON.stringify(data, null, 2) + "\n", fileStem(name) + ".json", "application/json");
+      const content = typeof rawJson === "string"
+        ? (rawJson.endsWith("\n") ? rawJson : rawJson + "\n")
+        : JSON.stringify(data, null, 2) + "\n";
+      downloadBlob(content, fileStem(name) + ".json", "application/json");
     });
     return button;
   }
 
-  function exportReportButton(data, name, fmt, label) {
+  function exportReportButton(data, name, fmt, label, rawJson) {
     const button = h("button", { type: "button", class: "button-quiet", text: label });
     if (!data || typeof data !== "object" || Array.isArray(data)) {
       button.disabled = true;
@@ -76,7 +79,10 @@
       const orig = button.textContent;
       button.textContent = "Exporting…";
       try {
-        const res = await api("/api/report", JSON.stringify({ format: fmt, data, title: name }));
+        const reqBody = typeof rawJson === "string"
+          ? { format: fmt, raw_json: rawJson, title: name }
+          : { format: fmt, data, title: name };
+        const res = await api("/api/report", JSON.stringify(reqBody));
         downloadBlob(res.content, res.filename || (fileStem(name) + "." + fmt), res.content_type || "text/plain");
       } catch (error) {
         button.title = error.message;
@@ -120,7 +126,7 @@
     return button;
   }
 
-  function resultBlock(data, name) {
+  function resultBlock(data, name, rawJson) {
     const kind = detectKind(data);
     const rendered = renderResult(data);
     return h("div", null,
@@ -128,9 +134,9 @@
         h("div", null, h("h2", { text: name }),
           h("p", { class: "subtitle", text: kind === "unknown" ? "unrecognised JSON" : kind.replace(/_/g, " ") })),
         h("div", { class: "actions export-bar" },
-          exportJsonButton(data, name),
-          exportReportButton(data, name, "md", "Export Markdown"),
-          exportReportButton(data, name, "html", "Export HTML"),
+          exportJsonButton(data, name, rawJson),
+          exportReportButton(data, name, "md", "Export Markdown", rawJson),
+          exportReportButton(data, name, "html", "Export HTML", rawJson),
           exportSvgButton(rendered, name))),
       rendered);
   }
@@ -439,7 +445,7 @@
 
   function resolveCompareArg(id) {
     const local = localFiles.find((f) => f.id === id);
-    if (local) return { ref: local.data, label: local.name };
+    if (local) return { raw: local.raw_json, label: local.name };
     const found = comparableRuns.find((r) => r.id === id);
     return { ref: id, label: found ? found.name : id };
   }
@@ -457,9 +463,12 @@
       go.disabled = true;
       out.replaceChildren(h("p", { class: "hint", text: "Comparing…" }));
       try {
-        const res = await api("/api/compare", JSON.stringify({
-          a: a.ref, b: b.ref, label_a: a.label, label_b: b.label,
-        }));
+        const reqBody = { label_a: a.label, label_b: b.label };
+        if (typeof a.raw === "string") reqBody.raw_a = a.raw;
+        else reqBody.a = a.ref;
+        if (typeof b.raw === "string") reqBody.raw_b = b.raw;
+        else reqBody.b = b.ref;
+        const res = await api("/api/compare", JSON.stringify(reqBody));
         out.replaceChildren(resultBlock(res.comparison, `Compare: ${a.label} vs ${b.label}`));
       } catch (error) {
         out.replaceChildren(notice(error.message));
@@ -509,7 +518,7 @@
     const local = localFiles.find((f) => f.id === id);
     if (local) {
       watching.runs = id;
-      resultsOf("runs").replaceChildren(resultBlock(local.data, local.name));
+      resultsOf("runs").replaceChildren(resultBlock(local.data, local.name, local.raw_json));
     } else {
       watch(id, "runs");
     }
@@ -518,13 +527,9 @@
 
   async function readSaved(file) {
     if (file.size > MAX_FILE_BYTES) throw new Error(`over the ${MAX_FILE_BYTES / 1048576} MiB limit`);
-    const raw = await file.text(); // UTF-8 decoding already drops a byte-order mark
-    try {
-      return JSON.parse(raw);
-    } catch (error) {
-      // Older files may hold bare NaN or Infinity: the local server turns those into strict JSON.
-      return (await api("/api/inspect-json", raw)).data;
-    }
+    const raw_json = await file.text(); // UTF-8 decoding already drops a byte-order mark
+    const data = (await api("/api/inspect-json", JSON.stringify({ raw_json }))).data;
+    return { data, raw_json };
   }
 
   async function openFiles(files) {
@@ -532,9 +537,9 @@
     let first = null;
     for (const file of [...files].slice(0, 20)) {
       try {
-        const data = await readSaved(file);
+        const { data, raw_json } = await readSaved(file);
         const id = "local-" + (localFiles.length + 1);
-        localFiles.push({ id, name: file.name, data });
+        localFiles.push({ id, name: file.name, data, raw_json });
         first = first || id;
       } catch (error) {
         failures.push(`${file.name}: ${error.message}`);

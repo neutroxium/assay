@@ -455,9 +455,11 @@ def _read_lines(path: str, flag: str = "--pos-file/--neg-file") -> list[str]:
 
 
 def _roles_file(path: str) -> dict[str, tuple[list[str], list[str]]]:
+    from assay.core.prereg import _no_duplicate_object_pairs
+
     try:
-        data = json.loads(_read_text_file(path, "--roles-json"))
-    except json.JSONDecodeError as e:
+        data = json.loads(_read_text_file(path, "--roles-json"), object_pairs_hook=_no_duplicate_object_pairs)
+    except (json.JSONDecodeError, ValueError) as e:
         raise CLIError(f"--roles-json {path}: not valid JSON ({e})") from None
     return _check_roles(data)
 
@@ -1167,11 +1169,14 @@ def _cmd_trajectory(args: argparse.Namespace) -> int:
 
 # ============================================================================ 12b. patch
 def _read_patch_prompts_json(path: str, *, need_corrupt: bool) -> tuple[list[str], list[str], list[Any], list[Any]]:
+    from assay.core.prereg import _no_duplicate_object_pairs
+
     raw_text = _read_text_file(path, "--prompts-json")
     try:
         data = json.loads(
             raw_text,
             parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non-finite number {c} in JSON")),
+            object_pairs_hook=_no_duplicate_object_pairs,
         )
     except (json.JSONDecodeError, ValueError) as e:
         raise CLIError(f"--prompts-json {path}: invalid JSON ({e})") from None
@@ -2051,6 +2056,8 @@ def _cmd_cache(args: argparse.Namespace) -> int:
 
 # ============================================================================ 17. prereg
 def _parse_threshold_item(raw: str) -> tuple[str, Any]:
+    from assay.core.prereg import _no_duplicate_object_pairs
+
     if "=" not in raw:
         raise CLIError(f"--threshold must have the form KEY=VALUE, got {raw!r}")
     key, val_s = raw.split("=", 1)
@@ -2061,16 +2068,20 @@ def _parse_threshold_item(raw: str) -> tuple[str, Any]:
     if val_stripped.lower() in ("nan", "inf", "+inf", "-inf", "infinity", "+infinity", "-infinity"):
         raise CLIError(f"--threshold {key!r}: value must be finite, got {val_stripped!r}")
     try:
-        val = json.loads(val_stripped, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non-finite {c}")))
+        val = json.loads(
+            val_stripped,
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non-finite {c}")),
+            object_pairs_hook=_no_duplicate_object_pairs,
+        )
     except ValueError as e:
-        if "non-finite" in str(e):
-            raise CLIError(f"--threshold {key!r}: values must be finite") from None
+        if "non-finite" in str(e) or "duplicate JSON key" in str(e):
+            raise CLIError(f"--threshold {key!r}: {e}") from None
         val = val_stripped
     return key, val
 
 
 def _cmd_prereg(args: argparse.Namespace) -> int:
-    from assay.core.prereg import PreregSpec, provenance_receipt
+    from assay.core.prereg import PreregSpec, _no_duplicate_object_pairs, provenance_receipt
 
     if args.subaction == "create":
         prompts = [p for p in (args.prompt or []) if p.strip()]
@@ -2082,6 +2093,7 @@ def _cmd_prereg(args: argparse.Namespace) -> int:
                 raw_t = json.loads(
                     args.thresholds_json,
                     parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non-finite {c}")),
+                    object_pairs_hook=_no_duplicate_object_pairs,
                 )
             except ValueError as e:
                 raise CLIError(f"--thresholds-json: {e}") from None

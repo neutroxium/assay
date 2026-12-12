@@ -701,74 +701,166 @@ def _extract_n_controls(result: Mapping[str, Any], verb: str) -> int | None:
         rm = result.get("rotated_mixture_controls")
         settings = result.get("settings")
         counts: list[int] = []
-        if isinstance(rn, Mapping) and isinstance(rn.get("n_controls"), int) and not isinstance(rn["n_controls"], bool):
+        if isinstance(rn, Mapping) and _is_clean_int(rn.get("n_controls")):
             counts.append(int(rn["n_controls"]))
-        elif isinstance(settings, Mapping) and isinstance(settings.get("n_controls"), int) and not isinstance(settings["n_controls"], bool):
+        elif isinstance(settings, Mapping) and _is_clean_int(settings.get("n_controls")):
             counts.append(int(settings["n_controls"]))
-        if isinstance(rm, Mapping) and isinstance(rm.get("n_mixtures"), int) and not isinstance(rm["n_mixtures"], bool):
+        if isinstance(rm, Mapping) and _is_clean_int(rm.get("n_mixtures")):
             counts.append(int(rm["n_mixtures"]))
-        elif isinstance(settings, Mapping) and isinstance(settings.get("n_mixtures"), int) and not isinstance(settings["n_mixtures"], bool):
+        elif isinstance(settings, Mapping) and _is_clean_int(settings.get("n_mixtures")):
             counts.append(int(settings["n_mixtures"]))
         if counts:
             return min(counts)
     if verb == "phase_curve":
         v = result.get("n_mixtures")
-        if isinstance(v, int) and not isinstance(v, bool):
+        if _is_clean_int(v):
             return int(v)
     if verb == "decompose":
-        v = result.get("n_rotations")
-        if isinstance(v, int) and not isinstance(v, bool):
-            return int(v)
+        counts_d: list[int] = []
+        for k_d in ("n_rotations", "n_random"):
+            v = result.get(k_d)
+            if _is_clean_int(v):
+                counts_d.append(int(v))
+        if counts_d:
+            return min(counts_d)
         roles = result.get("roles")
         if isinstance(roles, Mapping) and roles:
-            first = next(iter(roles.values()))
-            if isinstance(first, Mapping) and isinstance(first.get("n_rotations"), int):
-                return int(first["n_rotations"])
+            role_counts: list[int] = []
+            for r_val in roles.values():
+                if isinstance(r_val, Mapping):
+                    for k_d in ("n_rotations", "n_random"):
+                        if _is_clean_int(r_val.get(k_d)):
+                            role_counts.append(int(r_val[k_d]))
+            if role_counts:
+                return min(role_counts)
     if verb == "scan":
+        eff_scan_mode = _extract_mode(result, verb)
+        if eff_scan_mode in ("weight", "outliers"):
+            return 0
         v = result.get("n_perm")
-        if isinstance(v, int) and not isinstance(v, bool):
+        if _is_clean_int(v):
             return int(v)
     eff_mode = _extract_mode(result, verb)
-    if verb == "trajectory" and eff_mode == "tuned_lens":
+    if verb == "patch":
+        if eff_mode == "dla":
+            return 0
+        if result.get("exploratory") is True or result.get("inference_mode") == "exploratory_no_split":
+            return 0
+        vc = result.get("n_controls")
+        if not _is_clean_int(vc):
+            return None
+        counts_p: list[int] = [int(vc)]
+        if "n_unique_null_circuits" in result:
+            v_uniq = result.get("n_unique_null_circuits")
+            if not _is_clean_int(v_uniq):
+                return None
+            counts_p.append(int(v_uniq))
+        for list_k in (
+            "control_sufficiency_scores",
+            "control_necessity_scores",
+            "token_null_sufficiency_deltas",
+            "token_null_necessity_deltas",
+            "token_null_deltas",
+            "control_surpluses",
+            "control_heads",
+        ):
+            if list_k in result and isinstance(result[list_k], list):
+                counts_p.append(len(result[list_k]))
+        return min(counts_p)
+    if (verb == "trajectory" and eff_mode == "tuned_lens") or (verb == "geometry" and eff_mode == "tuned_lens"):
+        if result.get("exploratory") is True:
+            return 0
         v = result.get("n_perm")
-        return int(v) if isinstance(v, int) and not isinstance(v, bool) else None
+        if not _is_clean_int(v):
+            return None
+        n_p = int(v)
+        layers_list = result.get("layers")
+        if (
+            n_p > 0
+            and isinstance(layers_list, list)
+            and len(layers_list) > 0
+            and all(isinstance(ls, Mapping) and ls.get("p_kl_reduction") is None for ls in layers_list)
+        ):
+            return 0
+        return n_p
     if verb == "features":
+        if result.get("exploratory") is True:
+            return 0
         if eff_mode == "sae":
             counts_f: list[int] = []
             for k_f in ("n_controls", "n_mixtures"):
                 v = result.get(k_f)
-                if isinstance(v, int) and not isinstance(v, bool):
+                if _is_clean_int(v):
                     counts_f.append(int(v))
                 else:
                     return None
+            for list_k in (
+                "control_ablation_target_kls",
+                "control_ablation_selectivities",
+                "control_steer_feature_kls",
+                "control_steer_haar_kls",
+            ):
+                if list_k in result and isinstance(result[list_k], list):
+                    counts_f.append(len(result[list_k]))
             return min(counts_f) if counts_f else None
         if eff_mode == "lrh":
             vc = result.get("n_controls")
             vp = result.get("n_perm")
-            if isinstance(vc, int) and not isinstance(vc, bool) and isinstance(vp, int) and not isinstance(vp, bool):
-                return min(int(vc), int(vp))
-            return None
+            if not (_is_clean_int(vc) and _is_clean_int(vp)):
+                return None
+            counts_lrh = [int(vc), int(vp)]
+            ax_pwr = result.get("axis_power")
+            if isinstance(ax_pwr, Mapping):
+                for ax_info in ax_pwr.values():
+                    if isinstance(ax_info, Mapping) and _is_clean_int(ax_info.get("n_null")):
+                        counts_lrh.append(int(ax_info["n_null"]))
+            return min(counts_lrh)
         if eff_mode == "compare":
             vc = result.get("n_controls")
-            return int(vc) if isinstance(vc, int) and not isinstance(vc, bool) else None
+            return int(vc) if _is_clean_int(vc) else None
     if verb == "geometry":
         if eff_mode == "spectrum":
             return 0
         v = result.get("n_perm")
-        return int(v) if isinstance(v, int) and not isinstance(v, bool) else None
+        if not _is_clean_int(v):
+            return None
+        n_p = int(v)
+        p_diag = result.get("p_diag_cka")
+        if n_p > 0 and isinstance(p_diag, list) and len(p_diag) > 0 and all(x is None for x in p_diag):
+            return 0
+        return n_p
+    if verb == "ablate":
+        counts_ab: list[int] = []
+        if _is_clean_int(result.get("n_controls")):
+            counts_ab.append(int(result["n_controls"]))
+        if isinstance(result.get("control_deltas"), list):
+            counts_ab.append(len(result["control_deltas"]))
+        if counts_ab:
+            return min(counts_ab)
+    if verb == "erasure":
+        counts_er: list[int] = []
+        if _is_clean_int(result.get("n_controls")):
+            counts_er.append(int(result["n_controls"]))
+        if isinstance(result.get("control_target_kls"), list):
+            counts_er.append(len(result["control_target_kls"]))
+        if counts_er:
+            return min(counts_er)
     for key in ("n_controls", "n_mixtures", "n_perm"):
         v = result.get(key)
-        if isinstance(v, int) and not isinstance(v, bool):
+        if _is_clean_int(v):
             return int(v)
     for sub in ("settings", "controls"):
         m = result.get(sub)
         if isinstance(m, Mapping):
+            sub_counts: list[int] = []
             v = m.get("n_controls")
-            if isinstance(v, int) and not isinstance(v, bool):
-                return int(v)
+            if _is_clean_int(v):
+                sub_counts.append(int(v))
             ckl = m.get("control_kl")
             if isinstance(ckl, list):
-                return len(ckl)
+                sub_counts.append(len(ckl))
+            if sub_counts:
+                return min(sub_counts)
     if verb == "verify" and "controls" in result and result["controls"] is None:
         return 0
     if _is_deterministic_result(verb, result):

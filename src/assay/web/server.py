@@ -94,8 +94,12 @@ def load_preload(path: str | os.PathLike) -> tuple[str, Any]:
     if len(raw) > MAX_PRELOAD_BYTES:
         raise ValueError(f"over the {MAX_PRELOAD_BYTES}-byte limit")
     try:
-        data = json_safe(json.loads(raw.decode("utf-8-sig")))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as e:
+        data = json_safe(
+            json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_no_duplicate_object_pairs)
+        )
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError) as e:
+        if isinstance(e, ValueError) and "duplicate JSON key" in str(e):
+            raise ValueError(f"invalid JSON file ({e})") from None
         raise ValueError(f"not a JSON file ({type(e).__name__})") from None
     if not isinstance(data, (dict, list)):
         raise ValueError("the JSON must be an object or a list")
@@ -332,13 +336,39 @@ class _Handler(BaseHTTPRequestHandler):
         else:
             self._json(200, {"ok": True, "job": job})
 
+    def _parse_raw_json_field(self, raw_text: Any, what: str, *, strict_constants: bool) -> Any | None:
+        """Parse a raw JSON string field server-side with duplicate-key rejection and arbitrary-precision ints."""
+        if not isinstance(raw_text, str):
+            self._error(400, f"{what} must be a JSON string")
+            return None
+        if len(raw_text.encode("utf-8", "replace")) > MAX_INSPECT_BODY:
+            self._error(413, f"{what} is over the {MAX_INSPECT_BODY}-byte limit")
+            return None
+        clean_text = raw_text[1:] if raw_text.startswith("\ufeff") else raw_text
+        try:
+            return json.loads(
+                clean_text,
+                parse_constant=_reject_constant if strict_constants else None,
+                parse_float=_parse_finite_float if strict_constants else None,
+                object_pairs_hook=_no_duplicate_object_pairs,
+            )
+        except (ValueError, RecursionError):
+            self._error(400, f"{what} is not valid JSON")
+            return None
+
     def _inspect(self, body: Any) -> None:
-        """A saved result file the browser could not parse (bare NaN / Infinity literals), returned as strict JSON."""
-        if not isinstance(body, (dict, list)):
+        """Validate a saved result file (or ``{"raw_json": "..."}``) and return strict RFC-8259 JSON."""
+        target = body
+        if isinstance(body, dict) and set(body.keys()) == {"raw_json"}:
+            parsed = self._parse_raw_json_field(body["raw_json"], "raw_json", strict_constants=False)
+            if parsed is None:
+                return
+            target = parsed
+        if not isinstance(target, (dict, list)):
             self._error(400, "the JSON must be an object or a list")
             return
         try:
-            self._json(200, {"ok": True, "data": json_safe(body)})
+            self._json(200, {"ok": True, "data": json_safe(target)})
         except RecursionError:
             self._error(400, "the JSON is nested too deeply")
 
@@ -366,16 +396,39 @@ class _Handler(BaseHTTPRequestHandler):
     def _compare(self, body: Any) -> None:
         from assay.analysis.compare import compare_runs
 
-        allowed = {"a", "b", "label_a", "label_b", "rtol", "atol"}
-        if not isinstance(body, dict) or set(body) - allowed or "a" not in body or "b" not in body:
-            self._error(400, 'send {"a": <job_id|object>, "b": <job_id|object>}')
+        allowed = {"a", "b", "raw_a", "raw_b", "label_a", "label_b", "rtol", "atol"}
+        if not isinstance(body, dict) or set(body) - allowed:
+            self._error(400, 'send {"a"|"raw_a": <job_id|object|json_str>, "b"|"raw_b": <job_id|object|json_str>}')
             return
-        ra = self._resolve_result(body["a"], "a")
-        if ra is None:
+        has_a, has_raw_a = body.get("a") is not None, body.get("raw_a") is not None
+        has_b, has_raw_b = body.get("b") is not None, body.get("raw_b") is not None
+        if has_a == has_raw_a or has_b == has_raw_b:
+            self._error(400, 'provide exactly one of a or raw_a, and exactly one of b or raw_b')
             return
-        rb = self._resolve_result(body["b"], "b")
-        if rb is None:
-            return
+        if has_raw_a:
+            parsed_a = self._parse_raw_json_field(body["raw_a"], "raw_a", strict_constants=True)
+            if parsed_a is None:
+                return
+            if not isinstance(parsed_a, dict):
+                self._error(400, "raw_a must decode to a JSON object")
+                return
+            ra: tuple[dict[str, Any], str] | None = (parsed_a, "a")
+        else:
+            ra = self._resolve_result(body["a"], "a")
+            if ra is None:
+                return
+        if has_raw_b:
+            parsed_b = self._parse_raw_json_field(body["raw_b"], "raw_b", strict_constants=True)
+            if parsed_b is None:
+                return
+            if not isinstance(parsed_b, dict):
+                self._error(400, "raw_b must decode to a JSON object")
+                return
+            rb: tuple[dict[str, Any], str] | None = (parsed_b, "b")
+        else:
+            rb = self._resolve_result(body["b"], "b")
+            if rb is None:
+                return
         data_a, default_la = ra
         data_b, default_lb = rb
         labels: list[str] = []
@@ -400,9 +453,9 @@ class _Handler(BaseHTTPRequestHandler):
     def _report(self, body: Any) -> None:
         from assay.analysis.report import render_html_report, render_markdown_report
 
-        allowed = {"format", "job_id", "data", "title"}
+        allowed = {"format", "job_id", "data", "raw_json", "title"}
         if not isinstance(body, dict) or set(body) - allowed:
-            self._error(400, 'send {"format": "md"|"html", "job_id": "..." | "data": {...}}')
+            self._error(400, 'send {"format": "md"|"html", "job_id": "..." | "data": {...} | "raw_json": "..."}')
             return
         fmt = body.get("format", "md")
         if fmt not in ("md", "html"):
@@ -410,8 +463,9 @@ class _Handler(BaseHTTPRequestHandler):
             return
         has_job = body.get("job_id") is not None
         has_data = body.get("data") is not None
-        if has_job == has_data:
-            self._error(400, "provide exactly one of job_id or data")
+        has_raw = body.get("raw_json") is not None
+        if int(has_job) + int(has_data) + int(has_raw) != 1:
+            self._error(400, "provide exactly one of job_id, data, or raw_json")
             return
         if has_job:
             if not isinstance(body["job_id"], str):
@@ -421,6 +475,14 @@ class _Handler(BaseHTTPRequestHandler):
             if resolved is None:
                 return
             payload, default_name = resolved
+        elif has_raw:
+            parsed_raw = self._parse_raw_json_field(body["raw_json"], "raw_json", strict_constants=True)
+            if parsed_raw is None:
+                return
+            if not isinstance(parsed_raw, dict):
+                self._error(400, "raw_json must decode to a JSON object; file paths are not read over HTTP")
+                return
+            payload, default_name = parsed_raw, "assay-report"
         else:
             if not isinstance(body["data"], dict):
                 self._error(400, "data must be a JSON object; file paths are not read over HTTP")
