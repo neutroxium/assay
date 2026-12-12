@@ -181,6 +181,14 @@ class ModelHandle:
         return self.adapter.d_mlp
 
     @property
+    def n_heads(self) -> int:
+        return self.adapter.n_heads()
+
+    @property
+    def head_dim(self) -> int:
+        return self.adapter.head_dim()
+
+    @property
     def vocab_size(self) -> int:
         w = getattr(self.adapter.lm_head(), "weight", None)
         return int(w.shape[0]) if w is not None else int(self.adapter.text_config.vocab_size)
@@ -215,6 +223,9 @@ class ModelHandle:
             n = int(p.numel())
             n_params += n
             param_bytes += n * int(p.element_size())
+        has_attn = bool(self.adapter.attn_layers())
+        n_heads = self.n_heads if has_attn else None
+        head_dim = self.head_dim if has_attn else None
         return json_safe(
             {
                 "name": self.name,
@@ -222,9 +233,12 @@ class ModelHandle:
                 "n_layers": self.n_layers,
                 "d_model": self.d_model,
                 "d_mlp": self.d_mlp,
+                "n_heads": n_heads,
+                "head_dim": head_dim,
                 "vocab_size": self.vocab_size,
                 "gated": self.adapter.gated,
                 "tied_embeddings": self.adapter.tied,
+                "has_post_attn_norm": self.adapter.has_post_attn_norm(),
                 "has_post_mlp_norm": self.adapter.has_post_mlp_norm,
                 "parallel_residual": self.adapter.parallel_residual,
                 "loop_steps": self.adapter.loop_steps,
@@ -383,6 +397,14 @@ class ModelHandle:
     def w_out(self, layer: int) -> torch.Tensor:
         """W_down[d_model, d_mlp] (view). Column n is neuron n's write direction."""
         return self.adapter.w_down(layer)
+
+    def w_o(self, layer: int) -> torch.Tensor:
+        """W_o[d_model, n_heads * head_dim] (view) of the attention output projection."""
+        return self.adapter.w_o(layer)
+
+    def w_o_head(self, layer: int, head: int) -> torch.Tensor:
+        """W_o_head[d_model, head_dim] (view) for attention head ``head`` at ``layer``."""
+        return self.adapter.w_o_head(layer, head)
 
     def to_tokens(self, text: str) -> list[str]:
         ids = self.tokenizer(text)["input_ids"]

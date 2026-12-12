@@ -476,6 +476,7 @@ def tiny_looped_model(
                 total_ut_steps=total_ut_steps,
                 vocab_size=vocab_size,
                 hidden_size=d_model,
+                num_attention_heads=1,
                 max_position_embeddings=512,
             )
             self.model = _OuroInner(self.config)

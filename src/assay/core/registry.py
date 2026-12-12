@@ -28,6 +28,7 @@ Detection is automatic (:func:`get_adapter`) from the model class name /
 
 from __future__ import annotations
 
+import operator
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -66,6 +67,9 @@ class FamilySpec:
     gated: bool = True
     parallel_residual: bool = False
     post_mlp_norm_attr: str | None = None   # Gemma2/3 post_feedforward_layernorm
+    attn_attr: str = "self_attn"
+    o_proj_attr: str = "o_proj"
+    post_attn_norm_attr: str | None = None  # Gemma2/3 / OLMo2/3 post_attention_layernorm, Ouro input_layernorm_2
     model_types: tuple[str, ...] = ()
     class_prefixes: tuple[str, ...] = ()
 
@@ -113,6 +117,7 @@ register_family(
         model_types=("olmo", "olmo2", "olmo3"),
         class_prefixes=("OlmoFor", "Olmo2For", "Olmo3For"),
         post_mlp_norm_attr="post_feedforward_layernorm",  # OLMo2/3 only; absent on OLMo v1
+        post_attn_norm_attr="post_attention_layernorm",   # OLMo2/3 only (pre-MLP on OLMo v1)
         **_LLAMA_LIKE,
     )
 )
@@ -122,6 +127,7 @@ register_family(
         model_types=("ouro",),
         class_prefixes=("OuroFor",),
         post_mlp_norm_attr="post_attention_layernorm_2",
+        post_attn_norm_attr="input_layernorm_2",
         **_LLAMA_LIKE,
     )
 )
@@ -139,6 +145,7 @@ register_family(
         model_types=("gemma2",),
         class_prefixes=("Gemma2For",),
         post_mlp_norm_attr="post_feedforward_layernorm",
+        post_attn_norm_attr="post_attention_layernorm",
         **_LLAMA_LIKE,
     )
 )
@@ -148,6 +155,7 @@ register_family(
         model_types=("gemma3", "gemma3_text"),
         class_prefixes=("Gemma3For",),
         post_mlp_norm_attr="post_feedforward_layernorm",
+        post_attn_norm_attr="post_attention_layernorm",
         **_LLAMA_LIKE,
     )
 )
@@ -167,6 +175,8 @@ register_family(
         lm_head_paths=("lm_head",),
         conv1d=True,
         gated=False,
+        attn_attr="attn",
+        o_proj_attr="c_proj",
     )
 )
 register_family(
@@ -185,6 +195,8 @@ register_family(
         lm_head_paths=("lm_head", "embed_out"),
         gated=False,
         parallel_residual=True,  # actual value read from config at runtime
+        attn_attr="attention",
+        o_proj_attr="dense",
     )
 )
 
@@ -365,6 +377,108 @@ class Adapter:
     def post_mlp_norm(self, i: int) -> nn.Module | None:
         a = self.spec.post_mlp_norm_attr
         return getattr(self.layer(i), a, None) if a else None
+
+    # --------------------------------------------------------------- attention
+    def has_attn_o_proj(self, i: int) -> bool:
+        """True iff layer ``i`` has a standard attention block with an output projection."""
+        attn_mod = getattr(self.layer(i), self.spec.attn_attr, None)
+        return attn_mod is not None and getattr(attn_mod, self.spec.o_proj_attr, None) is not None
+
+    def attn_layers(self) -> list[int]:
+        """Layer indices that expose a standard attention output projection."""
+        return [i for i in range(self.n_layers) if self.has_attn_o_proj(i)]
+
+    def attn(self, i: int) -> nn.Module:
+        """Standard attention submodule of layer ``i`` (raises ValueError on hybrid linear-attention layers)."""
+        attn_mod = getattr(self.layer(i), self.spec.attn_attr, None)
+        if attn_mod is None:
+            raise ValueError(
+                f"layer {i} of family {self.family!r} has no standard attention module {self.spec.attn_attr!r} "
+                "(e.g. hybrid linear-attention layer)"
+            )
+        return attn_mod
+
+    def o_proj(self, i: int) -> nn.Module:
+        """Attention output projection whose forward *input* is the concatenated per-head activations."""
+        if not self.has_attn_o_proj(i):
+            raise ValueError(
+                f"layer {i} of family {self.family!r} has no standard attention output projection "
+                f"{self.spec.attn_attr}.{self.spec.o_proj_attr} (e.g. hybrid linear-attention layer)"
+            )
+        return getattr(getattr(self.layer(i), self.spec.attn_attr), self.spec.o_proj_attr)
+
+    def post_attn_norm(self, i: int) -> nn.Module | None:
+        """Norm applied directly to attention output before residual addition, or None."""
+        a = self.spec.post_attn_norm_attr
+        if not a:
+            return None
+        # OLMo v1 uses post_attention_layernorm as a pre-MLP norm (it lacks post_feedforward_layernorm);
+        # OLMo2/3 apply post_attention_layernorm directly to the attention output.
+        if self.spec.name == "olmo" and self.post_mlp_norm(i) is None:
+            return None
+        return getattr(self.layer(i), a, None)
+
+    def has_post_attn_norm(self, layer: int | None = None) -> bool:
+        """True if a post-attention norm is applied directly to attention output (Gemma2/3, OLMo2/3, Ouro)."""
+        if layer is None:
+            return any(self.post_attn_norm(i) is not None for i in range(self.n_layers))
+        return self.post_attn_norm(layer) is not None
+
+    def n_heads(self, layer: int | None = None) -> int:
+        """Number of attention query heads at ``layer`` (or the first standard-attention layer)."""
+        if layer is None:
+            al = self.attn_layers()
+            idx = al[0] if al else 0
+        else:
+            idx = operator.index(layer)
+        attn_mod = getattr(self.layer(idx), self.spec.attn_attr, None)
+        if attn_mod is not None:
+            for attr in ("num_heads", "num_attention_heads", "n_head"):
+                v = getattr(attn_mod, attr, None)
+                if not isinstance(v, bool) and isinstance(v, int) and v >= 1:
+                    return int(v)
+        cfg = self.text_config
+        for attr in ("num_attention_heads", "n_head", "num_heads"):
+            v = getattr(cfg, attr, None)
+            if not isinstance(v, bool) and isinstance(v, int) and v >= 1:
+                return int(v)
+        raise ValueError(f"cannot determine n_heads for family {self.family!r} at layer {idx}")
+
+    def w_o(self, i: int) -> torch.Tensor:
+        """[d_model, n_heads * head_dim] view (no copy) of the attention output projection weight."""
+        w = self.o_proj(i).weight
+        return w.t() if self.spec.conv1d else w
+
+    def b_o(self, i: int) -> torch.Tensor | None:
+        return getattr(self.o_proj(i), "bias", None)
+
+    def head_dim(self, layer: int | None = None) -> int:
+        """Per-head dimension derived from ``o_proj`` input width (handles ``n_heads * head_dim != d_model``)."""
+        if layer is None:
+            al = self.attn_layers()
+            if not al:
+                raise ValueError(f"family {self.family!r} has no standard attention layers with {self.spec.o_proj_attr}")
+            idx = al[0]
+        else:
+            idx = operator.index(layer)
+        in_dim = int(self.w_o(idx).shape[1])
+        nh = self.n_heads(idx)
+        if in_dim % nh != 0:
+            raise ValueError(
+                f"layer {idx} of {self.family!r}: o_proj input dim {in_dim} is not divisible by n_heads={nh}"
+            )
+        return in_dim // nh
+
+    def w_o_head(self, layer: int, head: int) -> torch.Tensor:
+        """[d_model, head_dim] view (no copy) of head ``head``'s output projection slice."""
+        if isinstance(head, bool):
+            raise TypeError(f"head index must be an int, got {type(head).__name__}")
+        h_idx = operator.index(head)
+        nh = self.n_heads(layer)
+        if not 0 <= h_idx < nh:
+            raise IndexError(f"head {h_idx} out of range [0, {nh}) at layer {layer}")
+        hd = self.head_dim(layer)
+        return self.w_o(layer)[:, h_idx * hd : (h_idx + 1) * hd]
 
     # ----------------------------------------------------------------- weights
     def _canon_in(self, mod: nn.Module) -> torch.Tensor:
