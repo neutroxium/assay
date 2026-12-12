@@ -5,19 +5,24 @@ Runs 5 null-calibrated mechanistic studies across public, ungated Qwen3 Base -> 
   - Pair 2 (qwen3_1.7b): Qwen/Qwen3-1.7B-Base -> Qwen/Qwen3-1.7B
 
 Three strict execution modes (configured via CLI flags or environment variables):
-  1. TINY_REHEARSAL=1: offline end-to-end rehearsal on tiny_model / tiny_transplant_pair (0.00 CU, HF_HUB_OFFLINE=1).
-  2. CANARY=1 (default safe mode): <= 1.0 CU gate (CAP_CU=1.0, STOP_CU=0.8, MAX_WALL_S=300) on Qwen3-0.6B only
-     with small control budgets (n_controls=3, n_perm=5), checking VRAM/disk fit, zero NaN/Inf, compiled o_proj
-     and down_proj weight parity + SHA-256 restore, provenance_receipt compliance, and full-run wall-time extrapolation.
-  3. CANARY=0: full pre-registered benchmark (CAP_CU=12.0, STOP_CU=9.5, MAX_WALL_S=2400) across both model pairs
-     (n_controls=19, n_perm=19, n_perm_lrh=49).
+  1. TINY_REHEARSAL=1: offline end-to-end rehearsal on tiny_transplant_pair (CAP_CU=0.0, STOP_CU=0.0,
+     MAX_WALL_S=300, rate_cu_per_hr=0.0, HF_HUB_OFFLINE=1).
+  2. CANARY=1 (default safe mode — EXPLORATORY / TIMING, PARITY & PIPELINE CANARY ONLY): <= 1.0 CU gate
+     (CAP_CU=1.0, STOP_CU=0.8, MAX_WALL_S=300) on Qwen3-0.6B only with small control budgets (n_controls=3,
+     n_perm=5), checking VRAM/disk fit, zero NaN/Inf, compiled o_proj and down_proj BF16 weight parity +
+     SHA-256 restore, provenance_receipt compliance, and heuristic timing. Not used for formal Holm claims.
+  3. CANARY=0: full pre-registered confirmatory benchmark (CAP_CU=12.0, STOP_CU=9.5, MAX_WALL_S=2400, L4 GPU
+     preferred, MIN_VRAM_GB=20.0) across both model pairs with Holm-reachable null budgets (m / (B + 1) <= 0.05
+     for every study family).
 
 Security & governance guarantees:
   - Never uses Colab secrets/userdata APIs; optional HF_TOKEN is read strictly from os.environ.
   - Resolves exact Hugging Face commit SHAs via huggingface_hub.model_info(repo_id).sha and pins revision=sha.
-  - Freezes PreregSpec BEFORE each study and verifies every result via provenance_receipt on disk.
-  - Incremental atomic writes + deterministic resume (skips studies with valid on-disk receipts bit-for-bit).
-  - Error isolation: one failing study never loses completed paid results; manifest.json is always emitted.
+  - Freezes PreregSpec to disk strictly BEFORE invoking each study runner and verifies provenance_receipt on disk.
+  - Binds primary result, extras_sha256, config_sha256, and study_config into receipt.json; parameter-bound resume
+    invalidates automatically on any config, seed, mode, dtype, driver, revision, or extras drift.
+  - Closes ModelHandle hooks/caches explicitly (releasing h_base immediately after Study 4) to prevent VRAM leaks.
+  - Incremental atomic persistence after every study + error isolation across SHA resolution, model loads, and studies.
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from __future__ import annotations
 import argparse
 import gc
 import hashlib
+import inspect
 import json
 import math
 import os
@@ -47,9 +53,13 @@ from assay.core.norms import _atomic_write_text
 from assay.core.prereg import PreregSpec, provenance_receipt
 from assay.core.stats import json_safe
 
-MIN_VRAM_GB: float = 14.0
+MIN_VRAM_GB: float = 20.0
 MIN_DISK_GB: float = 25.0
 IDLE_WATCHDOG_S: float = 240.0
+
+TINY_CAP_CU: float = 0.0
+TINY_STOP_CU: float = 0.0
+TINY_MAX_WALL_S: float = 300.0
 
 CANARY_CAP_CU: float = 1.0
 CANARY_STOP_CU: float = 0.8
@@ -60,24 +70,26 @@ FULL_STOP_CU: float = 9.5
 FULL_MAX_WALL_S: float = 2400.0
 
 RATE_CU_PER_HR: dict[str, float] = {
-    "L4": 2.2,
-    "A100": 11.8,
-    "G4": 17.0,
-    "B200": 17.0,
-    "BLACKWELL": 17.0,
+    "L4": 4.8,
+    "A100": 7.5,
+    "G4": 16.84,
+    "B200": 16.84,
+    "BLACKWELL": 16.84,
     "DEFAULT": 15.0,
 }
 
-MODEL_PAIRS: tuple[dict[str, str], ...] = (
+MODEL_PAIRS: tuple[dict[str, Any], ...] = (
     {
         "slug": "qwen3_0.6b",
         "base": "Qwen/Qwen3-0.6B-Base",
         "target": "Qwen/Qwen3-0.6B",
+        "n_layers": 28,
     },
     {
         "slug": "qwen3_1.7b",
         "base": "Qwen/Qwen3-1.7B-Base",
         "target": "Qwen/Qwen3-1.7B",
+        "n_layers": 28,
     },
 )
 
@@ -88,6 +100,10 @@ STUDY_ORDER: tuple[str, ...] = (
     "study4_transplant_geometry",
     "study5_tuned_lens",
 )
+
+
+class _BudgetExceededError(RuntimeError):
+    """Raised by mid-study budget heartbeats when CU or wall-clock ceilings are reached."""
 
 
 @dataclass(frozen=True)
@@ -108,6 +124,17 @@ def sha256_file(path: Path) -> str:
                 break
             h.update(chunk)
     return h.hexdigest()
+
+
+def _canonical_json_sha256(payload: Mapping[str, Any]) -> str:
+    safe = json_safe(dict(payload))
+    blob = json.dumps(safe, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()
+
+
+def _driver_sha256() -> str:
+    here = Path(__file__).resolve()
+    return sha256_file(here) if here.is_file() else ""
 
 
 def _write_json_atomic(path: Path, payload: Any) -> str:
@@ -133,8 +160,19 @@ def _assert_no_nonfinite(obj: Any, where: str = "root") -> None:
             _assert_no_nonfinite(v, f"{where}[{i}]")
 
 
+def _anchor_layers(n_total: int, max_anchors: int = 7) -> list[int]:
+    """Deterministic evenly-spaced canonical depth anchors across ``[0, n_total - 1]``."""
+    if n_total <= 0 or max_anchors <= 0:
+        return []
+    if n_total <= max_anchors:
+        return list(range(n_total))
+    if max_anchors == 1:
+        return [0]
+    return sorted({round(i * (n_total - 1) / (max_anchors - 1)) for i in range(max_anchors)})
+
+
 def detect_gpu_rate_cu_per_hr(gpu_name: str | None = None) -> tuple[str, float]:
-    """Map GPU device name to conservative Colab compute-unit burn rate (CU/hour)."""
+    """Map GPU device name to calibrated Colab compute-unit burn rate (CU/hour)."""
     if gpu_name is None:
         if torch.cuda.is_available():
             gpu_name = str(torch.cuda.get_device_name(0))
@@ -149,6 +187,14 @@ def detect_gpu_rate_cu_per_hr(gpu_name: str | None = None) -> tuple[str, float]:
     return gpu_name, RATE_CU_PER_HR["DEFAULT"]
 
 
+def _resolve_existing_disk_probe(target: Path) -> Path:
+    """Return ``target`` (or its nearest existing ancestor directory) for ``shutil.disk_usage``."""
+    cand = target.expanduser()
+    while not cand.exists() and cand.parent != cand:
+        cand = cand.parent
+    return cand.resolve() if cand.exists() else Path.cwd()
+
+
 def preflight_hardware(
     out_dir: Path,
     *,
@@ -156,10 +202,21 @@ def preflight_hardware(
     min_disk_gb: float = MIN_DISK_GB,
     require_gpu: bool = True,
 ) -> dict[str, Any]:
-    """Verify minimum GPU VRAM and free disk space before loading real checkpoints."""
+    """Verify minimum GPU VRAM (>=20 GB, blocking T4) and free disk on BOTH out_dir and HF hub cache."""
+    from assay.core.model import default_hub_cache
+
     out_dir.mkdir(parents=True, exist_ok=True)
-    disk = shutil.disk_usage(out_dir)
-    free_disk_gb = disk.free / (1024.0 ** 3)
+    out_disk = shutil.disk_usage(out_dir)
+    free_out_disk_gb = out_disk.free / (1024.0 ** 3)
+
+    hub_cache_path = Path(default_hub_cache()).expanduser()
+    if require_gpu:
+        hub_cache_path.parent.mkdir(parents=True, exist_ok=True)
+    hub_probe = _resolve_existing_disk_probe(hub_cache_path)
+    hub_disk = shutil.disk_usage(hub_probe)
+    free_hub_disk_gb = hub_disk.free / (1024.0 ** 3)
+    free_disk_gb = min(free_out_disk_gb, free_hub_disk_gb)
+
     cuda_ok = bool(torch.cuda.is_available())
     vram_gb = 0.0
     gpu_name = "CPU"
@@ -173,6 +230,10 @@ def preflight_hardware(
         "gpu_name": gpu_name,
         "vram_gb": round(vram_gb, 2),
         "free_disk_gb": round(free_disk_gb, 2),
+        "free_out_disk_gb": round(free_out_disk_gb, 2),
+        "free_hub_cache_disk_gb": round(free_hub_disk_gb, 2),
+        "out_dir": str(out_dir),
+        "hub_cache_dir": str(hub_cache_path),
         "min_vram_gb": min_vram_gb,
         "min_disk_gb": min_disk_gb,
     }
@@ -181,8 +242,15 @@ def preflight_hardware(
             raise RuntimeError("CUDA GPU required for real-model benchmark (use TINY_REHEARSAL=1 for CPU rehearsal)")
         if vram_gb < min_vram_gb:
             raise RuntimeError(f"GPU VRAM {vram_gb:.2f} GB < required MIN_VRAM_GB={min_vram_gb:.1f} GB")
-        if free_disk_gb < min_disk_gb:
-            raise RuntimeError(f"Free disk {free_disk_gb:.2f} GB < required MIN_DISK_GB={min_disk_gb:.1f} GB")
+        if free_out_disk_gb < min_disk_gb:
+            raise RuntimeError(
+                f"Free disk on out_dir ({out_dir}) {free_out_disk_gb:.2f} GB < required MIN_DISK_GB={min_disk_gb:.1f} GB"
+            )
+        if free_hub_disk_gb < min_disk_gb:
+            raise RuntimeError(
+                f"Free disk on HF hub cache ({hub_cache_path}) {free_hub_disk_gb:.2f} GB < "
+                f"required MIN_DISK_GB={min_disk_gb:.1f} GB"
+            )
     return info
 
 
@@ -216,8 +284,14 @@ def _clear_hf_repo_cache(repo_ids: tuple[str, ...]) -> list[str]:
 
 
 def _release_models(*handles: Any) -> None:
+    """Close ModelHandle hooks/caches to break reference cycles, then run GC and empty CUDA cache."""
     for h in handles:
-        del h
+        if h is not None and hasattr(h, "close"):
+            try:
+                h.close()
+            except Exception:  # noqa: BLE001
+                pass
+    handles = ()
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -261,18 +335,233 @@ def _study_paths(out_dir: Path, run_id: str) -> dict[str, Path]:
     }
 
 
-def _has_valid_completed_study(paths: dict[str, Path]) -> tuple[bool, dict[str, Any] | None]:
-    """Return (True, receipt) iff prereg, result, and receipt exist and provenance_receipt passes cleanly."""
-    if not (paths["prereg"].is_file() and paths["result"].is_file() and paths["receipt"].is_file()):
+def _resolve_study_params(
+    study_name: str,
+    *,
+    n_layers: int,
+    canary: bool,
+    tiny_rehearsal: bool,
+) -> dict[str, Any]:
+    """Single source of truth for prospective PreregSpec, study_config hashing, and study execution."""
+    fast = bool(canary or tiny_rehearsal)
+    mid_layer = n_layers // 2
+    late_layer = min(n_layers - 1, max(mid_layer + 1, (3 * n_layers) // 4))
+
+    if study_name == "study1_patching_circuits":
+        k_heads = 2 if tiny_rehearsal else (3 if canary else 4)
+        return {
+            "verb": "patch",
+            "prereg_mode": "circuit",
+            "presets": ["ioi"] if fast else ["ioi", "factual", "syntax"],
+            "k_heads": k_heads,
+            "k_heads_mediators": min(k_heads, 3),
+            "verify_top_k": 3 if fast else 6,
+            "train_frac": 0.5,
+            "n_controls": 3 if fast else 39,
+            "compile_check": True,
+            "down_proj_compile_check": True,
+        }
+    if study_name == "study2_lrh_4axis":
+        return {
+            "verb": "features",
+            "prereg_mode": "lrh",
+            "layers": [mid_layer] if fast else [mid_layer, late_layer],
+            "presets": ["factual_vs_math"] if fast else ["factual_vs_math", "formal_vs_casual", "sentiment"],
+            "dose": 1.0,
+            "alpha": 0.05,
+            "train_frac": 0.5,
+            "n_controls": 3 if fast else 79,
+            "n_perm": 3 if tiny_rehearsal else (5 if canary else 99),
+        }
+    if study_name == "study3_basis_showdown":
+        return {
+            "verb": "features",
+            "prereg_mode": "compare",
+            "layer": mid_layer,
+            "presets": ["factual_vs_math"] if fast else ["factual_vs_math", "formal_vs_casual"],
+            "n_ica": 4 if fast else 8,
+            "dose": 1.0,
+            "train_frac": 0.5,
+            "n_controls": 3 if fast else 59,
+        }
+    if study_name == "study4_transplant_geometry":
+        return {
+            "verb": "transplant",
+            "prereg_mode": None,
+            "k_fracs": [0.05, 0.25] if fast else [0.01, 0.05, 0.10, 0.25],
+            "n_controls": 3 if fast else 79,
+            "run_necessity": True,
+            "run_depth_quartiles": True,
+            "run_layer_profile": not canary,
+            "run_component_synergy": True,
+            "run_procrustes": True,
+            "procrustes_layers": _anchor_layers(n_layers, 7),
+            "procrustes_permutations": 3 if tiny_rehearsal else (5 if canary else 139),
+            "run_neuron_transplant": True,
+            "run_recruitment": True,
+            "n_perm_cka": 3 if tiny_rehearsal else (5 if canary else 599),
+            "n_align_passages": 4 if fast else 8,
+        }
+    if study_name == "study5_tuned_lens":
+        return {
+            "verb": "geometry",
+            "prereg_mode": "tuned_lens",
+            "tuned_lens_layers": _anchor_layers(max(1, n_layers - 1), 7),
+            "spectral_layers": list(range(n_layers)),
+            "ridge_alpha": 1.0,
+            "n_perm": 3 if tiny_rehearsal else (5 if canary else 139),
+            "n_eval_passages": 4 if fast else 8,
+        }
+    raise ValueError(f"unknown study_name {study_name!r}")
+
+
+def _study_protocol(
+    study_name: str,
+    *,
+    mode: str,
+    canary: bool,
+    tiny_rehearsal: bool,
+    pair: Mapping[str, Any],
+    prereg_model_name: str,
+    prereg_model_revision: str | None,
+    base_rev_cfg: str,
+    target_rev_cfg: str,
+    n_layers: int,
+    dtype: str,
+    seed: int,
+    driver_sha256: str,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """Construct prospective ``PreregSpec`` kwargs, full ``study_config``, and ``config_sha256`` BEFORE running."""
+    params = _resolve_study_params(
+        study_name,
+        n_layers=n_layers,
+        canary=canary,
+        tiny_rehearsal=tiny_rehearsal,
+    )
+
+    if study_name == "study1_patching_circuits":
+        thresholds: dict[str, Any] = {
+            "k_heads": params["k_heads"],
+            "train_frac": params["train_frac"],
+        }
+        n_controls_spec = int(params["n_controls"])
+        notes = (
+            f"Study 1 ({mode}) patching/circuits/mediators presets={params['presets']} "
+            f"k_heads_circuit={params['k_heads']} k_heads_mediators={params['k_heads_mediators']} compile_check=True"
+        )
+    elif study_name == "study2_lrh_4axis":
+        thresholds = {
+            "layer": params["layers"][0],
+            "dose": params["dose"],
+            "train_frac": params["train_frac"],
+            "n_perm": params["n_perm"],
+            "alpha": params["alpha"],
+        }
+        n_controls_spec = int(params["n_controls"])
+        notes = f"Study 2 ({mode}) 4-axis LRH audit layers={params['layers']} presets={params['presets']}"
+    elif study_name == "study3_basis_showdown":
+        thresholds = {
+            "layer": params["layer"],
+            "dose": params["dose"],
+            "train_frac": params["train_frac"],
+        }
+        n_controls_spec = int(params["n_controls"])
+        notes = f"Study 3 ({mode}) 3-way basis showdown (Probe/MLP/FastICA) presets={params['presets']}"
+    elif study_name == "study4_transplant_geometry":
+        thresholds = {
+            "k_fracs": params["k_fracs"],
+            "run_layer_profile": params["run_layer_profile"],
+            "run_component_synergy": params["run_component_synergy"],
+            "run_procrustes": params["run_procrustes"],
+            "procrustes_layers": params["procrustes_layers"],
+            "procrustes_permutations": params["procrustes_permutations"],
+        }
+        n_controls_spec = int(params["n_controls"])
+        notes = (
+            f"Study 4 ({mode}) Base->Target transplant (layer_profile={params['run_layer_profile']}, "
+            f"procrustes_layers={params['procrustes_layers']}, n_perm_cka={params['n_perm_cka']})"
+        )
+    elif study_name == "study5_tuned_lens":
+        thresholds = {"ridge_alpha": params["ridge_alpha"]}
+        n_controls_spec = int(params["n_perm"])
+        notes = (
+            f"Study 5 ({mode}) closed-form Tuned Lens anchors={params['tuned_lens_layers']} + "
+            f"all-layer spectral anisotropy"
+        )
+    else:
+        raise ValueError(f"unknown study_name {study_name!r}")
+
+    prereg_kwargs: dict[str, Any] = {
+        "verb": str(params["verb"]),
+        "mode": params["prereg_mode"],
+        "model": prereg_model_name,
+        "model_revision": prereg_model_revision,
+        "thresholds": thresholds,
+        "n_controls": n_controls_spec,
+        "seed": int(seed),
+        "notes": notes,
+    }
+    study_config: dict[str, Any] = {
+        "study": study_name,
+        "mode": mode,
+        "canary": bool(canary),
+        "tiny_rehearsal": bool(tiny_rehearsal),
+        "pair": {
+            "slug": str(pair["slug"]),
+            "base": str(pair["base"]),
+            "target": str(pair["target"]),
+        },
+        "base_revision": base_rev_cfg,
+        "target_revision": target_rev_cfg,
+        "n_layers": int(n_layers),
+        "dtype": str(dtype),
+        "seed": int(seed),
+        "driver_sha256": driver_sha256,
+        "assay_version": assay.__version__,
+        **params,
+    }
+    config_sha256 = _canonical_json_sha256(study_config)
+    return prereg_kwargs, study_config, config_sha256
+
+
+def _has_valid_completed_study(
+    paths: dict[str, Path],
+    expected_config_sha256: str,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Return ``(True, stored_receipt)`` iff all 4 study files exist and config, extras, and provenance match."""
+    if not all(paths[k].is_file() for k in ("prereg", "result", "extras", "receipt")):
         return False, None
     try:
         stored = json.loads(paths["receipt"].read_text(encoding="utf-8"))
+        if not isinstance(stored, dict):
+            return False, None
+        if stored.get("config_sha256") != expected_config_sha256:
+            return False, None
+        expected_extras_sha = stored.get("extras_sha256")
+        if not isinstance(expected_extras_sha, str) or sha256_file(paths["extras"]) != expected_extras_sha:
+            return False, None
         fresh = provenance_receipt(paths["prereg"], paths["result"])
-    except Exception:
+    except Exception:  # noqa: BLE001
         return False, None
     if fresh.get("passed") is True and stored.get("receipt_sha256") == fresh.get("receipt_sha256"):
-        return True, fresh
+        return True, stored
     return False, None
+
+
+def _budget_exceeded(el_now: float, cu_now: float, budget: RunBudget) -> str | None:
+    """Check positive CU and wall-clock ceilings; 0.0 ceilings disable that guard (e.g. TINY_REHEARSAL=1)."""
+    if budget.stop_cu > 0.0 and cu_now >= budget.stop_cu:
+        return f"estimated CU {cu_now:.4f} >= STOP_CU {budget.stop_cu:.4f}"
+    if budget.cap_cu > 0.0 and cu_now >= budget.cap_cu:
+        return f"estimated CU {cu_now:.4f} >= CAP_CU {budget.cap_cu:.4f}"
+    if budget.max_wall_s > 0.0 and el_now >= budget.max_wall_s:
+        return f"elapsed {el_now:.2f}s >= MAX_WALL_S {budget.max_wall_s:.1f}s"
+    return None
+
+
+def _ping(check_budget: Callable[[str], None] | None, label: str) -> None:
+    if check_budget is not None:
+        check_budget(label)
 
 
 # ============================================================================ 5 Pre-Registered Studies
@@ -282,16 +571,26 @@ def _run_study1_patching_circuits(
     canary: bool,
     tiny_rehearsal: bool,
     seed: int,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Study 1: DLA + AtP faithfulness + split circuit (o_proj parity) + mediator/backup-head audit."""
-    n_controls = 3 if (canary or tiny_rehearsal) else 19
-    presets = ("ioi",) if (canary or tiny_rehearsal) else ("ioi", "factual", "syntax")
-    k_heads = 2 if tiny_rehearsal else (3 if canary else 4)
-    verify_top_k = 3 if (canary or tiny_rehearsal) else 6
+    check_budget: Callable[[str], None] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Study 1: DLA + AtP faithfulness + split circuit (o_proj parity) + down_proj parity + mediator audit."""
+    p = _resolve_study_params(
+        "study1_patching_circuits",
+        n_layers=h_target.n_layers,
+        canary=canary,
+        tiny_rehearsal=tiny_rehearsal,
+    )
+    n_controls = int(p["n_controls"])
+    presets = tuple(p["presets"])
+    k_heads = int(p["k_heads"])
+    k_heads_med = int(p["k_heads_mediators"])
+    verify_top_k = int(p["verify_top_k"])
+    train_frac = float(p["train_frac"])
 
     all_presets: dict[str, Any] = {}
     primary: dict[str, Any] | None = None
     for preset in presets:
+        _ping(check_budget, f"study1.{preset}.dla_atp")
         suite = assay.get_patching_preset(preset)
         clean, corrupt, targets, foils = (
             suite["clean_prompts"],
@@ -311,6 +610,7 @@ def _run_study1_patching_circuits(
             seed=seed,
             preset=preset,
         )
+        _ping(check_budget, f"study1.{preset}.circuit")
         cir = assay.discover_and_verify_circuit(
             h_target,
             clean,
@@ -318,20 +618,21 @@ def _run_study1_patching_circuits(
             targets,
             foils,
             k_heads=k_heads,
-            train_frac=0.5,
+            train_frac=train_frac,
             n_controls=n_controls,
             seed=seed,
             compile_check=True,
             preset=preset,
         )
+        _ping(check_budget, f"study1.{preset}.mediators")
         med = assay.mediator_interaction_audit(
             h_target,
             clean,
             corrupt,
             targets,
             foils,
-            k_heads=min(k_heads, 3),
-            train_frac=0.5,
+            k_heads=k_heads_med,
+            train_frac=train_frac,
             n_controls=n_controls,
             seed=seed,
             preset=preset,
@@ -349,26 +650,16 @@ def _run_study1_patching_circuits(
             primary = cir_d
 
     assert primary is not None
-    # Canary also verifies down_proj compiled weight parity & bit-for-bit restore explicitly.
-    down_proj_check: dict[str, Any] | None = None
-    if canary or tiny_rehearsal:
-        mid_layer = h_target.n_layers // 2
-        cd = assay.extract_concept_direction(h_target, layer=mid_layer, preset="factual_vs_math", seed=seed)
-        eq_down = assay.erasure_equality_check(h_target, layer=mid_layer, direction=cd)
-        if not (eq_down.equal and eq_down.restored):
-            raise RuntimeError("study1 down_proj erasure compile_check failed")
-        down_proj_check = eq_down.to_dict()
+    _ping(check_budget, "study1.down_proj_compile_check")
+    mid_layer = h_target.n_layers // 2
+    cd = assay.extract_concept_direction(h_target, layer=mid_layer, preset="factual_vs_math", seed=seed)
+    eq_down = assay.erasure_equality_check(h_target, layer=mid_layer, direction=cd)
+    if not (eq_down.equal and eq_down.restored):
+        raise RuntimeError("study1 down_proj erasure compile_check failed")
+    down_proj_check = eq_down.to_dict()
 
     extras = {"presets": all_presets, "down_proj_compile_check": down_proj_check}
-    meta = {
-        "verb": "patch",
-        "model": h_target.name,
-        "n_controls": n_controls,
-        "seed": seed,
-        "thresholds": {"k_heads": k_heads, "train_frac": 0.5},
-        "notes": f"Study 1 patching/circuits/mediators presets={list(presets)} compile_check=True",
-    }
-    return primary, extras, meta
+    return primary, extras
 
 
 def _run_study2_lrh_4axis(
@@ -377,24 +668,35 @@ def _run_study2_lrh_4axis(
     canary: bool,
     tiny_rehearsal: bool,
     seed: int,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Study 2: arXiv:2612.06321 4-Axis LRH audit (READ | ERASE | STEER | CROSS-TEMPLATE)."""
-    n_controls = 3 if (canary or tiny_rehearsal) else 19
-    n_perm = 3 if tiny_rehearsal else (5 if canary else 49)
-    mid_layer = h_target.n_layers // 2
-    late_layer = min(h_target.n_layers - 1, max(mid_layer + 1, (3 * h_target.n_layers) // 4))
-    layers = (mid_layer,) if (canary or tiny_rehearsal) else (mid_layer, late_layer)
-    presets = ("factual_vs_math",) if (canary or tiny_rehearsal) else ("factual_vs_math", "formal_vs_casual", "sentiment")
+    check_budget: Callable[[str], None] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Study 2: 4-Axis LRH audit (READ | ERASE | STEER | CROSS-TEMPLATE) with exchangeable label-permutation nulls."""
+    p = _resolve_study_params(
+        "study2_lrh_4axis",
+        n_layers=h_target.n_layers,
+        canary=canary,
+        tiny_rehearsal=tiny_rehearsal,
+    )
+    n_controls = int(p["n_controls"])
+    n_perm = int(p["n_perm"])
+    layers = tuple(p["layers"])
+    presets = tuple(p["presets"])
+    dose = float(p["dose"])
+    alpha = float(p["alpha"])
+    train_frac = float(p["train_frac"])
 
     grid: dict[str, Any] = {}
     primary: dict[str, Any] | None = None
     for layer in layers:
         for preset in presets:
+            _ping(check_budget, f"study2.L{layer}.{preset}")
             res = assay.audit_linear_representation(
                 h_target,
                 layer=layer,
                 preset=preset,
-                dose=1.0,
+                dose=dose,
+                alpha=alpha,
+                train_frac=train_frac,
                 n_controls=n_controls,
                 n_perm=n_perm,
                 seed=seed,
@@ -406,15 +708,7 @@ def _run_study2_lrh_4axis(
 
     assert primary is not None
     extras = {"layers": list(layers), "presets": list(presets), "grid": grid}
-    meta = {
-        "verb": "features",
-        "model": h_target.name,
-        "n_controls": n_controls,
-        "seed": seed,
-        "thresholds": {"layer": mid_layer, "dose": 1.0},
-        "notes": f"Study 2 4-axis LRH audit layers={list(layers)} presets={list(presets)}",
-    }
-    return primary, extras, meta
+    return primary, extras
 
 
 def _run_study3_basis_showdown(
@@ -423,16 +717,26 @@ def _run_study3_basis_showdown(
     canary: bool,
     tiny_rehearsal: bool,
     seed: int,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    check_budget: Callable[[str], None] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
     """Study 3: 3-Way Concept-Basis Showdown (linear_probe vs native_mlp_neuron vs fastica)."""
-    n_controls = 3 if (canary or tiny_rehearsal) else 19
-    n_ica = 4 if (canary or tiny_rehearsal) else 8
-    mid_layer = h_target.n_layers // 2
-    presets = ("factual_vs_math",) if (canary or tiny_rehearsal) else ("factual_vs_math", "formal_vs_casual")
+    p = _resolve_study_params(
+        "study3_basis_showdown",
+        n_layers=h_target.n_layers,
+        canary=canary,
+        tiny_rehearsal=tiny_rehearsal,
+    )
+    n_controls = int(p["n_controls"])
+    n_ica = int(p["n_ica"])
+    mid_layer = int(p["layer"])
+    presets = tuple(p["presets"])
+    dose = float(p["dose"])
+    train_frac = float(p["train_frac"])
 
     by_preset: dict[str, Any] = {}
     primary: dict[str, Any] | None = None
     for preset in presets:
+        _ping(check_budget, f"study3.L{mid_layer}.{preset}")
         res = assay.compare_concept_bases(
             h_target,
             layer=mid_layer,
@@ -440,7 +744,8 @@ def _run_study3_basis_showdown(
             preset=preset,
             n_ica_components=n_ica,
             n_controls=n_controls,
-            dose=1.0,
+            dose=dose,
+            train_frac=train_frac,
             seed=seed,
         )
         res_d = res.to_dict()
@@ -450,15 +755,7 @@ def _run_study3_basis_showdown(
 
     assert primary is not None
     extras = {"layer": mid_layer, "presets": list(presets), "by_preset": by_preset}
-    meta = {
-        "verb": "features",
-        "model": h_target.name,
-        "n_controls": n_controls,
-        "seed": seed,
-        "thresholds": {"layer": mid_layer, "dose": 1.0},
-        "notes": f"Study 3 3-way basis showdown (Probe/MLP/FastICA) presets={list(presets)}",
-    }
-    return primary, extras, meta
+    return primary, extras
 
 
 def _run_study4_transplant_geometry(
@@ -468,51 +765,48 @@ def _run_study4_transplant_geometry(
     canary: bool,
     tiny_rehearsal: bool,
     seed: int,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Study 4: Base -> Target transplant (layer_profile, procrustes, synergy) + debiased CKA alignment."""
-    n_controls = 3 if (canary or tiny_rehearsal) else 19
-    n_perm = 3 if tiny_rehearsal else (5 if canary else 19)
-    k_fracs = (0.05, 0.25) if (canary or tiny_rehearsal) else (0.01, 0.05, 0.10, 0.25)
-    run_lp = not canary  # in 1.0-CU canary keep layer_profile skipped on 28-layer model; full & tiny run it
-
+    check_budget: Callable[[str], None] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Study 4: Base -> Target transplant (layer_profile, canonical Procrustes anchors, synergy) + debiased CKA."""
+    p = _resolve_study_params(
+        "study4_transplant_geometry",
+        n_layers=h_base.n_layers,
+        canary=canary,
+        tiny_rehearsal=tiny_rehearsal,
+    )
+    _ping(check_budget, "study4.audit_transplant")
     tr = assay.audit_transplant(
         h_base,
         h_target,
-        k_fracs=k_fracs,
-        n_controls=n_controls,
-        run_necessity=True,
-        run_depth_quartiles=True,
-        run_layer_profile=run_lp,
-        run_component_synergy=True,
-        run_procrustes=True,
-        procrustes_permutations=n_perm,
-        run_neuron_transplant=True,
-        run_recruitment=True,
+        k_fracs=tuple(p["k_fracs"]),
+        n_controls=int(p["n_controls"]),
+        run_necessity=bool(p["run_necessity"]),
+        run_depth_quartiles=bool(p["run_depth_quartiles"]),
+        run_layer_profile=bool(p["run_layer_profile"]),
+        run_component_synergy=bool(p["run_component_synergy"]),
+        run_procrustes=bool(p["run_procrustes"]),
+        procrustes_layers=list(p["procrustes_layers"]),
+        procrustes_permutations=int(p["procrustes_permutations"]),
+        run_neuron_transplant=bool(p["run_neuron_transplant"]),
+        run_recruitment=bool(p["run_recruitment"]),
         seed=seed,
     )
     if not tr.restored:
         raise RuntimeError("study4 transplant audit failed bit-for-bit weight restoration")
     tr_d = tr.to_dict()
 
-    align_texts = assay.heldout_passages(seed, max_chars=100)[: (4 if (canary or tiny_rehearsal) else 8)]
+    _ping(check_budget, "study4.alignment_matrix")
+    align_texts = assay.heldout_passages(seed, max_chars=100)[: int(p["n_align_passages"])]
     aln = assay.representation_alignment_matrix(
         h_base,
         h_target,
         texts=align_texts,
-        n_perm=n_perm,
+        n_perm=int(p["n_perm_cka"]),
         seed=seed,
         include_procrustes=True,
     )
     extras = {"alignment_matrix": aln.to_dict()}
-    meta = {
-        "verb": "transplant",
-        "model": h_base.name,
-        "n_controls": n_controls,
-        "seed": seed,
-        "thresholds": {},
-        "notes": f"Study 4 Base->Target transplant (layer_profile={run_lp}, procrustes=True, synergy=True) + CKA",
-    }
-    return tr_d, extras, meta
+    return tr_d, extras
 
 
 def _run_study5_tuned_lens(
@@ -521,38 +815,160 @@ def _run_study5_tuned_lens(
     canary: bool,
     tiny_rehearsal: bool,
     seed: int,
-) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
-    """Study 5: Closed-form train/eval Tuned Lens vs Raw Logit Lens + layerwise spectral anisotropy."""
-    n_perm = 3 if tiny_rehearsal else (5 if canary else 19)
-    eval_texts = assay.heldout_passages(seed, max_chars=100)[: (4 if (canary or tiny_rehearsal) else 8)]
+    check_budget: Callable[[str], None] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Study 5: Closed-form train/eval Tuned Lens on canonical intermediate anchors + all-layer spectral profile."""
+    p = _resolve_study_params(
+        "study5_tuned_lens",
+        n_layers=h_target.n_layers,
+        canary=canary,
+        tiny_rehearsal=tiny_rehearsal,
+    )
+    eval_texts = assay.heldout_passages(seed, max_chars=100)[: int(p["n_eval_passages"])]
+    _ping(check_budget, "study5.tuned_lens")
     tl = assay.evaluate_tuned_lens(
         h_target,
         eval_texts=eval_texts,
-        ridge_alpha=1.0,
-        n_perm=n_perm,
+        layers=list(p["tuned_lens_layers"]),
+        ridge_alpha=float(p["ridge_alpha"]),
+        n_perm=int(p["n_perm"]),
         seed=seed,
     )
+    _ping(check_budget, "study5.spectral_profile")
     spec = assay.layer_spectral_profile(h_target, texts=eval_texts)
     tl_d = tl.to_dict()
     extras = {"spectral_profile": spec.to_dict()}
-    meta = {
-        "verb": "geometry",
-        "model": h_target.name,
-        "n_controls": n_perm,
-        "seed": seed,
-        "thresholds": {"ridge_alpha": 1.0},
-        "notes": "Study 5 closed-form Tuned Lens vs Raw Logit Lens + layerwise spectral anisotropy",
-    }
-    return tl_d, extras, meta
+    return tl_d, extras
 
 
-STUDY_RUNNERS: dict[str, Callable[..., tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]] = {
+STUDY_RUNNERS: dict[str, Callable[..., Any]] = {
     "study1_patching_circuits": _run_study1_patching_circuits,
     "study2_lrh_4axis": _run_study2_lrh_4axis,
     "study3_basis_showdown": _run_study3_basis_showdown,
     "study4_transplant_geometry": _run_study4_transplant_geometry,
     "study5_tuned_lens": _run_study5_tuned_lens,
 }
+
+
+def _invoke_study_runner(
+    fn: Callable[..., Any],
+    *pos_args: Any,
+    canary: bool,
+    tiny_rehearsal: bool,
+    seed: int,
+    check_budget: Callable[[str], None],
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Invoke a study runner (supporting optional ``check_budget`` kwarg and 2-tuple or 3-tuple return)."""
+    kwargs: dict[str, Any] = {
+        "canary": canary,
+        "tiny_rehearsal": tiny_rehearsal,
+        "seed": seed,
+    }
+    try:
+        sig = inspect.signature(fn)
+        accepts_cb = "check_budget" in sig.parameters or any(
+            param.kind == inspect.Parameter.VAR_KEYWORD for param in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        accepts_cb = False
+    if accepts_cb:
+        kwargs["check_budget"] = check_budget
+
+    out = fn(*pos_args, **kwargs)
+    if isinstance(out, tuple) and len(out) == 2:
+        primary, extras = out
+    elif isinstance(out, tuple) and len(out) == 3:
+        primary, extras, _ = out
+    else:
+        raise RuntimeError(f"study runner returned unexpected result of type {type(out).__name__}")
+    return dict(primary), dict(extras)
+
+
+def _fmt_num(val: Any, fmt: str = ".3g") -> str:
+    if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)):
+        return format(float(val), fmt)
+    return "n/a"
+
+
+def _extract_study_highlights(
+    study_name: str,
+    primary: Mapping[str, Any],
+    extras: Mapping[str, Any],
+) -> str:
+    """Extract concise empirical metrics and null-calibration outcomes for Markdown reporting."""
+    try:
+        if study_name == "study1_patching_circuits":
+            p_suff = _fmt_num(primary.get("p_sufficiency"))
+            p_nec = _fmt_num(primary.get("p_necessity"))
+            cc = primary.get("compile_check") or {}
+            dc = extras.get("down_proj_compile_check") or {}
+            presets = extras.get("presets") or {}
+            first_p = next(iter(presets.values()), {}) if isinstance(presets, Mapping) else {}
+            rho = _fmt_num((first_p.get("atp") or {}).get("faithfulness_spearman_rho"), "+.2f")
+            med = first_p.get("mediators") or {}
+            p_int = _fmt_num(med.get("p_interaction"))
+            n_bk = med.get("n_backup_pairs", "n/a")
+            return (
+                f"p_suff={p_suff}, p_nec={p_nec}, o_proj={cc.get('equal')}, "
+                f"down_proj={dc.get('equal')}, AtP_rho={rho}, p_inter={p_int} (backup={n_bk})"
+            )
+        if study_name == "study2_lrh_4axis":
+            auc = _fmt_num(primary.get("read_auroc"), ".3f")
+            pr = _fmt_num(primary.get("p_read_holm"))
+            pe = _fmt_num(primary.get("p_erase_holm"))
+            ps = _fmt_num(primary.get("p_steer_holm"))
+            px = _fmt_num(primary.get("p_cross_template_holm"))
+            diss = primary.get("lrh_dissociation")
+            return f"AUROC={auc}, p_Holm(R/E/S/X)={pr}/{pe}/{ps}/{px}, dissoc={diss}"
+        if study_name == "study3_basis_showdown":
+            b_r = primary.get("best_by_heldout_auroc", "n/a")
+            b_e = primary.get("best_by_erasure_selectivity", "n/a")
+            b_s = primary.get("best_by_steering_kl", "n/a")
+            bases = primary.get("bases") or []
+            er_ps = [b["p_erasure_selectivity_holm"] for b in bases if isinstance(b, Mapping) and "p_erasure_selectivity_holm" in b]
+            st_ps = [b["p_steering_kl_holm"] for b in bases if isinstance(b, Mapping) and "p_steering_kl_holm" in b]
+            min_er = _fmt_num(min(er_ps)) if er_ps else "n/a"
+            min_st = _fmt_num(min(st_ps)) if st_ps else "n/a"
+            return f"best(R/E/S)={b_r}/{b_e}/{b_s}, min_p_Holm(E/S)={min_er}/{min_st}"
+        if study_name == "study4_transplant_geometry":
+            kl_bt = _fmt_num((primary.get("reference") or {}).get("kl_base_to_target"))
+            nts = primary.get("neuron_transplants") or []
+            nt_ps = [
+                nt["p_random_subset_holm"]
+                for nt in nts
+                if isinstance(nt, Mapping) and nt.get("p_random_subset_holm") is not None
+            ]
+            min_nt = _fmt_num(min(nt_ps)) if nt_ps else "n/a"
+            aln = extras.get("alignment_matrix") or {}
+            diag = [v for v in (aln.get("diag_debiased_cka") or []) if isinstance(v, (int, float))]
+            cka_ps = [v for v in (aln.get("p_diag_cka_holm") or []) if isinstance(v, (int, float))]
+            mean_cka = _fmt_num(sum(diag) / len(diag), ".3f") if diag else "n/a"
+            min_cka_p = _fmt_num(min(cka_ps)) if cka_ps else "n/a"
+            return f"KL(T||B)={kl_bt}, min_nt_p_Holm={min_nt}, diag_CKA={mean_cka} (min_p_Holm={min_cka_p})"
+        if study_name == "study5_tuned_lens":
+            red = _fmt_num(primary.get("mean_kl_reduction"), "+.3g")
+            layers = primary.get("layers") or []
+            tl_ps = [
+                ls["p_kl_reduction_holm"]
+                for ls in layers
+                if isinstance(ls, Mapping) and ls.get("p_kl_reduction_holm") is not None
+            ]
+            min_tl = _fmt_num(min(tl_ps)) if tl_ps else "n/a"
+            return f"mean_KL_red={red}, min_p_Holm={min_tl}, passes={primary.get('passes')}"
+    except Exception:  # noqa: BLE001
+        return "n/a"
+    return "n/a"
+
+
+def _load_highlights_from_disk(study_name: str, paths: Mapping[str, Path]) -> str:
+    try:
+        primary = json.loads(paths["result"].read_text(encoding="utf-8"))
+        extras = json.loads(paths["extras"].read_text(encoding="utf-8"))
+        if isinstance(primary, Mapping) and isinstance(extras, Mapping):
+            return _extract_study_highlights(study_name, primary, extras)
+    except Exception:  # noqa: BLE001
+        pass
+    return "n/a"
 
 
 def _render_benchmark_report(summary: dict[str, Any]) -> str:
@@ -569,21 +985,25 @@ def _render_benchmark_report(summary: dict[str, Any]) -> str:
     ]
     if summary.get("full_run_extrapolation"):
         ext = summary["full_run_extrapolation"]
+        rng_s = ext.get("estimated_full_seconds_range") or [ext["estimated_full_seconds"], ext["estimated_full_seconds"]]
+        rng_cu = ext.get("estimated_full_cu_range") or [ext["estimated_full_cu"], ext["estimated_full_cu"]]
         lines.append(
-            f"- **Full-run extrapolation:** ~`{ext['estimated_full_seconds']:.0f} s` "
-            f"(~`{ext['estimated_full_cu']:.2f} CU` on `{summary['budget']['gpu_name']}`)"
+            f"- **Heuristic full-run timing note (order-of-magnitude only):** "
+            f"~`{rng_s[0]:.0f}-{rng_s[1]:.0f} s` (~`{rng_cu[0]:.2f}-{rng_cu[1]:.2f} CU` on "
+            f"`{summary['budget']['gpu_name']}`) — {ext.get('note', '')}"
         )
     lines += [
         "",
         "## Studies",
         "",
-        "| Run ID | Pair | Study | Status | Receipt Passed | Seconds |",
-        "| --- | --- | --- | --- | --- | --- |",
+        "| Run ID | Pair | Study | Status | Receipt Passed | Seconds | Key Empirical Metrics & Null Outcomes |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
     ]
     for row in summary.get("studies", []):
+        hl = str(row.get("highlights") or "—").replace("|", "/")
         lines.append(
             f"| `{row['run_id']}` | `{row['pair']}` | `{row['study']}` | `{row['status']}` | "
-            f"`{row.get('receipt_passed')}` | {row.get('seconds', 0.0):.2f} |"
+            f"`{row.get('receipt_passed')}` | {row.get('seconds', 0.0):.2f} | {hl} |"
         )
     if summary.get("errors"):
         lines += ["", "## Errors", ""]
@@ -641,6 +1061,45 @@ def _build_manifest(
     }
 
 
+def _compute_canary_extrapolation(
+    *,
+    canary: bool,
+    tiny_rehearsal: bool,
+    elapsed_s: float,
+    budget: RunBudget,
+    study_rows: list[dict[str, Any]],
+    budget_stopped: bool,
+    errors: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Emit a clearly labeled heuristic timing note ONLY when all 5 canary studies ran fresh without skips."""
+    if not (canary and not tiny_rehearsal and elapsed_s > 0.0):
+        return None
+    if budget_stopped or errors or len(study_rows) != len(STUDY_ORDER):
+        return None
+    if not all(row.get("status") == "ok" for row in study_rows):
+        return None
+
+    low_s = elapsed_s * 15.0
+    mid_s = elapsed_s * 22.0
+    high_s = elapsed_s * 30.0
+    low_cu = (low_s / 3600.0) * budget.rate_cu_per_hr
+    mid_cu = (mid_s / 3600.0) * budget.rate_cu_per_hr
+    high_cu = (high_s / 3600.0) * budget.rate_cu_per_hr
+    return {
+        "heuristic": True,
+        "canary_seconds": round(elapsed_s, 2),
+        "estimated_full_seconds": round(mid_s, 1),
+        "estimated_full_seconds_range": [round(low_s, 1), round(high_s, 1)],
+        "estimated_full_cu": round(mid_cu, 3),
+        "estimated_full_cu_range": [round(low_cu, 3), round(high_cu, 3)],
+        "fits_full_stop_cu": high_cu <= FULL_STOP_CU,
+        "note": (
+            "HEURISTIC ORDER-OF-MAGNITUDE TIMING ESTIMATE ONLY (non-binding): CANARY=0 expands null budgets to "
+            "Holm-reachable sizes (B=39..599), enables layer_profile, widens preset/layer grids, and adds Qwen3-1.7B."
+        ),
+    }
+
+
 def run_all(
     out_dir: str | Path,
     *,
@@ -655,7 +1114,7 @@ def run_all(
     watchdog_s: float = IDLE_WATCHDOG_S,
     clear_hf_cache_between_pairs: bool = True,
     clock: Callable[[], float] = time.monotonic,
-    study_runners: Mapping[str, Callable[..., tuple[dict[str, Any], dict[str, Any], dict[str, Any]]]] | None = None,
+    study_runners: Mapping[str, Callable[..., Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute the pre-registered Assay v0.6 empirical benchmark suite with budget, resume, and error isolation."""
     out_path = Path(out_dir)
@@ -667,9 +1126,13 @@ def run_all(
     mode = "tiny_rehearsal" if tiny_rehearsal else ("canary" if canary else "full")
     gpu_name, detected_rate = detect_gpu_rate_cu_per_hr("CPU" if tiny_rehearsal else None)
     eff_rate = detected_rate if rate_cu_per_hr is None else float(rate_cu_per_hr)
-    default_cap = CANARY_CAP_CU if (canary or tiny_rehearsal) else FULL_CAP_CU
-    default_stop = CANARY_STOP_CU if (canary or tiny_rehearsal) else FULL_STOP_CU
-    default_wall = CANARY_MAX_WALL_S if (canary or tiny_rehearsal) else FULL_MAX_WALL_S
+    if tiny_rehearsal:
+        default_cap, default_stop, default_wall = TINY_CAP_CU, TINY_STOP_CU, TINY_MAX_WALL_S
+    elif canary:
+        default_cap, default_stop, default_wall = CANARY_CAP_CU, CANARY_STOP_CU, CANARY_MAX_WALL_S
+    else:
+        default_cap, default_stop, default_wall = FULL_CAP_CU, FULL_STOP_CU, FULL_MAX_WALL_S
+
     budget = RunBudget(
         cap_cu=default_cap if cap_cu is None else float(cap_cu),
         stop_cu=default_stop if stop_cu is None else float(stop_cu),
@@ -679,10 +1142,18 @@ def run_all(
     )
 
     hardware = preflight_hardware(out_path, require_gpu=not tiny_rehearsal)
+    driver_sha = _driver_sha256()
     t_start = clock()
 
     if tiny_rehearsal:
-        pairs: tuple[dict[str, str], ...] = ({"slug": "tiny_qwen3", "base": "tiny-qwen3-base", "target": "tiny-qwen3-target"},)
+        pairs: tuple[dict[str, Any], ...] = (
+            {
+                "slug": "tiny_qwen3",
+                "base": "tiny-qwen3-base",
+                "target": "tiny-qwen3-target",
+                "n_layers": 4,
+            },
+        )
     elif canary:
         pairs = (MODEL_PAIRS[0],)
     else:
@@ -697,14 +1168,147 @@ def run_all(
         el = max(0.0, float(clock() - t_start))
         return el, (el / 3600.0) * budget.rate_cu_per_hr
 
+    def _current_status(el_s: float, cu_val: float, *, final_pass: bool = False) -> tuple[str, bool]:
+        stopped = budget_stopped
+        if final_pass and (
+            (budget.cap_cu > 0.0 and cu_val >= budget.cap_cu)
+            or (budget.max_wall_s > 0.0 and el_s >= budget.max_wall_s)
+        ):
+            stopped = True
+        if stopped:
+            return "stopped_budget", True
+        if errors:
+            return "partial_error", False
+        return "ok", False
+
+    def _persist_progress(*, final_pass: bool = False) -> dict[str, Any]:
+        el_s, cu_val = _elapsed_and_cu()
+        status_now, stopped_now = _current_status(el_s, cu_val, final_pass=final_pass)
+        extrap = (
+            _compute_canary_extrapolation(
+                canary=canary,
+                tiny_rehearsal=tiny_rehearsal,
+                elapsed_s=el_s,
+                budget=budget,
+                study_rows=study_rows,
+                budget_stopped=stopped_now,
+                errors=errors,
+            )
+            if final_pass
+            else None
+        )
+        summary = {
+            "schema": "assay/v06-colab-benchmark-summary-v1",
+            "assay_version": assay.__version__,
+            "status": status_now,
+            "mode": mode,
+            "hardware": hardware,
+            "budget": {
+                "cap_cu": budget.cap_cu,
+                "stop_cu": budget.stop_cu,
+                "max_wall_s": budget.max_wall_s,
+                "rate_cu_per_hr": budget.rate_cu_per_hr,
+                "gpu_name": budget.gpu_name,
+            },
+            "elapsed_seconds": round(el_s, 3),
+            "estimated_cu_spent": round(cu_val, 5),
+            "full_run_extrapolation": extrap,
+            "resolved_revisions": resolved_revisions,
+            "studies": study_rows,
+            "errors": errors,
+        }
+        _write_json_atomic(out_path / "summary.json", summary)
+        _atomic_write_text(out_path / "benchmark_report.md", _render_benchmark_report(summary))
+        manifest = _build_manifest(
+            out_path,
+            status=status_now,
+            mode=mode,
+            budget=budget,
+            elapsed_s=el_s,
+            est_cu=cu_val,
+            resolved_revisions=resolved_revisions,
+            study_rows=study_rows,
+            errors=errors,
+            hardware=hardware,
+            extrapolation=extrap,
+        )
+        manifest_sha = _write_json_atomic(out_path / "manifest.json", manifest)
+        manifest["manifest_sha256"] = manifest_sha
+        return manifest
+
     for pair in pairs:
-        slug = pair["slug"]
-        # Check if all 5 studies for this pair already have valid on-disk receipts before loading any model.
+        slug = str(pair["slug"])
+        base_sha: str | None = None
+        target_sha: str | None = None
+        if tiny_rehearsal:
+            base_rev_cfg = "tiny"
+            target_rev_cfg = "tiny"
+            default_base_name = f"tiny-qwen3-s{seed}"
+            default_target_name = f"tiny-qwen3-s{seed}-target"
+        else:
+            try:
+                base_sha = resolve_hf_sha(str(pair["base"]))
+                target_sha = resolve_hf_sha(str(pair["target"]))
+                resolved_revisions[str(pair["base"])] = base_sha
+                resolved_revisions[str(pair["target"])] = target_sha
+                base_rev_cfg = base_sha
+                target_rev_cfg = target_sha
+                default_base_name = str(pair["base"])
+                default_target_name = str(pair["target"])
+            except Exception as exc:  # noqa: BLE001 - isolate HF SHA resolution errors per pair
+                tb_tail = traceback.format_exc().strip().splitlines()[-4:]
+                errors.append({
+                    "run_id": f"{slug}__resolve_hf_sha",
+                    "pair": slug,
+                    "study": "resolve_hf_sha",
+                    "error_type": type(exc).__name__,
+                    "message": str(exc),
+                    "traceback_tail": tb_tail,
+                })
+                for study_name in STUDY_ORDER:
+                    study_rows.append({
+                        "run_id": f"{slug}__{study_name}",
+                        "pair": slug,
+                        "study": study_name,
+                        "status": "error",
+                        "receipt_passed": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "seconds": 0.0,
+                    })
+                _persist_progress()
+                continue
+
+        # Parameter- & revision-bound resume check before loading weights into memory.
         pending_studies: list[str] = []
         for study_name in STUDY_ORDER:
             run_id = f"{slug}__{study_name}"
             paths = _study_paths(out_path, run_id)
-            ok_prev, prev_receipt = _has_valid_completed_study(paths)
+            probe_layers = int(pair.get("n_layers", 4 if tiny_rehearsal else 28))
+            if not tiny_rehearsal and paths["receipt"].is_file():
+                try:
+                    rec_disk = json.loads(paths["receipt"].read_text(encoding="utf-8"))
+                    cand_l = (rec_disk.get("study_config") or {}).get("n_layers")
+                    if isinstance(cand_l, int) and not isinstance(cand_l, bool) and cand_l >= 1:
+                        probe_layers = cand_l
+                except Exception:  # noqa: BLE001
+                    pass
+            is_s4 = study_name == "study4_transplant_geometry"
+            _, _, exp_cfg_sha = _study_protocol(
+                study_name,
+                mode=mode,
+                canary=canary,
+                tiny_rehearsal=tiny_rehearsal,
+                pair=pair,
+                prereg_model_name=default_base_name if is_s4 else default_target_name,
+                prereg_model_revision=base_sha if is_s4 else target_sha,
+                base_rev_cfg=base_rev_cfg,
+                target_rev_cfg=target_rev_cfg,
+                n_layers=probe_layers,
+                dtype=dtype,
+                seed=seed,
+                driver_sha256=driver_sha,
+            )
+            ok_prev, prev_receipt = _has_valid_completed_study(paths, exp_cfg_sha)
             if ok_prev and prev_receipt is not None:
                 study_rows.append({
                     "run_id": run_id,
@@ -714,16 +1318,20 @@ def run_all(
                     "receipt_passed": True,
                     "receipt_sha256": prev_receipt["receipt_sha256"],
                     "spec_sha256": prev_receipt["spec_sha256"],
+                    "config_sha256": prev_receipt["config_sha256"],
+                    "extras_sha256": prev_receipt["extras_sha256"],
+                    "highlights": _load_highlights_from_disk(study_name, paths),
                     "seconds": 0.0,
                 })
             else:
                 pending_studies.append(study_name)
 
         if not pending_studies:
+            _persist_progress()
             continue
 
         el_now, cu_now = _elapsed_and_cu()
-        if cu_now >= budget.stop_cu or el_now >= budget.max_wall_s:
+        if budget_stopped or _budget_exceeded(el_now, cu_now, budget) is not None:
             budget_stopped = True
             for study_name in pending_studies:
                 study_rows.append({
@@ -734,35 +1342,53 @@ def run_all(
                     "receipt_passed": None,
                     "seconds": 0.0,
                 })
-            break
+            _persist_progress()
+            continue
 
-        h_base = None
-        h_target = None
-        base_sha: str | None = None
-        target_sha: str | None = None
+        h_base: Any = None
+        h_target: Any = None
         try:
-            if tiny_rehearsal:
-                h_base, h_target = assay.tiny_transplant_pair(
-                    "qwen3", n_layers=4, d_model=64, d_mlp=256, dtype="float32", seed=seed
-                )
-            else:
-                base_sha = resolve_hf_sha(pair["base"])
-                target_sha = resolve_hf_sha(pair["target"])
-                resolved_revisions[pair["base"]] = base_sha
-                resolved_revisions[pair["target"]] = target_sha
-                h_target = assay.load_model(
-                    pair["target"],
-                    device="cuda",
-                    dtype=dtype,
-                    revision=target_sha,
-                    use_safetensors=True,
-                )
+            try:
+                if tiny_rehearsal:
+                    h_base, h_target = assay.tiny_transplant_pair(
+                        "qwen3", n_layers=4, d_model=64, d_mlp=256, dtype=dtype, seed=seed
+                    )
+                else:
+                    h_target = assay.load_model(
+                        str(pair["target"]),
+                        device="cuda",
+                        dtype=dtype,
+                        revision=target_sha,
+                        use_safetensors=True,
+                    )
+            except Exception as exc:  # noqa: BLE001 - isolate target model load failures (e.g. OOM)
+                tb_tail = traceback.format_exc().strip().splitlines()[-4:]
+                errors.append({
+                    "run_id": f"{slug}__load_target",
+                    "pair": slug,
+                    "study": "load_target",
+                    "error_type": type(exc).__name__,
+                    "message": str(exc),
+                    "traceback_tail": tb_tail,
+                })
+                for study_name in pending_studies:
+                    study_rows.append({
+                        "run_id": f"{slug}__{study_name}",
+                        "pair": slug,
+                        "study": study_name,
+                        "status": "error",
+                        "receipt_passed": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "seconds": 0.0,
+                    })
+                _persist_progress()
+                continue
 
             for study_name in pending_studies:
                 run_id = f"{slug}__{study_name}"
                 paths = _study_paths(out_path, run_id)
                 el_now, cu_now = _elapsed_and_cu()
-                if cu_now >= budget.stop_cu or el_now >= budget.max_wall_s:
+                if budget_stopped or _budget_exceeded(el_now, cu_now, budget) is not None:
                     budget_stopped = True
                     study_rows.append({
                         "run_id": run_id,
@@ -772,31 +1398,80 @@ def run_all(
                         "receipt_passed": None,
                         "seconds": 0.0,
                     })
+                    _persist_progress()
                     continue
 
-                if study_name == "study4_transplant_geometry" and h_base is None:
-                    h_base = assay.load_model(
-                        pair["base"],
-                        device="cuda",
-                        dtype=dtype,
-                        revision=base_sha,
-                        use_safetensors=True,
+                def _check_step_budget(label: str, _rid: str = run_id) -> None:
+                    el_hb, cu_hb = _elapsed_and_cu()
+                    print(
+                        f"[v06_colab_study] progress {_rid}:{label} | elapsed={el_hb:.1f}s est_cu={cu_hb:.4f}",
+                        flush=True,
                     )
+                    reason = _budget_exceeded(el_hb, cu_hb, budget)
+                    if reason is not None:
+                        raise _BudgetExceededError(reason)
 
                 step_t0 = clock()
+                is_s4 = study_name == "study4_transplant_geometry"
                 try:
                     with _StepWatchdog(run_id, watchdog_s) as wd:
+                        if is_s4 and h_base is None:
+                            _check_step_budget("load_base")
+                            h_base = assay.load_model(
+                                str(pair["base"]),
+                                device="cuda",
+                                dtype=dtype,
+                                revision=base_sha,
+                                use_safetensors=True,
+                            )
+
+                        rev_for_spec = base_sha if is_s4 else target_sha
+                        prereg_model_name = h_base.name if is_s4 else h_target.name
+                        prereg_kwargs, study_config, config_sha256 = _study_protocol(
+                            study_name,
+                            mode=mode,
+                            canary=canary,
+                            tiny_rehearsal=tiny_rehearsal,
+                            pair=pair,
+                            prereg_model_name=prereg_model_name,
+                            prereg_model_revision=rev_for_spec,
+                            base_rev_cfg=base_rev_cfg,
+                            target_rev_cfg=target_rev_cfg,
+                            n_layers=h_target.n_layers,
+                            dtype=dtype,
+                            seed=seed,
+                            driver_sha256=driver_sha,
+                        )
+
+                        # Clear any stale invalidated outputs before prospectively freezing PreregSpec to disk.
+                        for stale_key in ("result", "extras", "receipt"):
+                            if paths[stale_key].is_file():
+                                paths[stale_key].unlink(missing_ok=True)
+
+                        spec = PreregSpec(**prereg_kwargs)
+                        spec.save(paths["prereg"])
+                        prospective_saved_utc = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
                         fn = runners[study_name]
-                        if study_name == "study4_transplant_geometry":
-                            primary, extras, meta = fn(
-                                h_base, h_target, canary=canary, tiny_rehearsal=tiny_rehearsal, seed=seed
+                        if is_s4:
+                            primary, extras = _invoke_study_runner(
+                                fn,
+                                h_base,
+                                h_target,
+                                canary=canary,
+                                tiny_rehearsal=tiny_rehearsal,
+                                seed=seed,
+                                check_budget=_check_step_budget,
                             )
-                            rev_for_spec = base_sha
                         else:
-                            primary, extras, meta = fn(
-                                h_target, canary=canary, tiny_rehearsal=tiny_rehearsal, seed=seed
+                            primary, extras = _invoke_study_runner(
+                                fn,
+                                h_target,
+                                canary=canary,
+                                tiny_rehearsal=tiny_rehearsal,
+                                seed=seed,
+                                check_budget=_check_step_budget,
                             )
-                            rev_for_spec = target_sha
 
                         if rev_for_spec is not None:
                             primary = dict(primary)
@@ -804,23 +1479,22 @@ def run_all(
                         _assert_no_nonfinite(primary, f"{run_id}.primary")
                         _assert_no_nonfinite(extras, f"{run_id}.extras")
 
-                        spec = PreregSpec(
-                            verb=str(meta["verb"]),
-                            model=str(meta["model"]),
-                            model_revision=rev_for_spec,
-                            thresholds=dict(meta.get("thresholds") or {}),
-                            n_controls=int(meta["n_controls"]),
-                            seed=int(meta["seed"]),
-                            notes=str(meta.get("notes") or ""),
-                        )
-                        spec.save(paths["prereg"])
                         _write_json_atomic(paths["result"], primary)
-                        _write_json_atomic(paths["extras"], extras)
-                        # Reload from disk and verify provenance_receipt end-to-end
-                        receipt = provenance_receipt(paths["prereg"], paths["result"])
-                        _write_json_atomic(paths["receipt"], receipt)
-                        if receipt["passed"] is not True:
-                            raise RuntimeError(f"provenance_receipt failed: {receipt['deviations']}")
+                        extras_sha = _write_json_atomic(paths["extras"], extras)
+                        base_receipt = provenance_receipt(paths["prereg"], paths["result"])
+                        if base_receipt["passed"] is not True:
+                            raise RuntimeError(f"provenance_receipt failed: {base_receipt['deviations']}")
+
+                        full_receipt = {
+                            **base_receipt,
+                            "extras_file": paths["extras"].name,
+                            "extras_sha256": extras_sha,
+                            "extras_bytes": paths["extras"].stat().st_size,
+                            "config_sha256": config_sha256,
+                            "study_config": study_config,
+                            "prospective_prereg_saved_utc": prospective_saved_utc,
+                        }
+                        _write_json_atomic(paths["receipt"], full_receipt)
 
                     step_s = max(0.0, float(clock() - step_t0))
                     study_rows.append({
@@ -829,13 +1503,32 @@ def run_all(
                         "study": study_name,
                         "status": "ok",
                         "receipt_passed": True,
-                        "receipt_sha256": receipt["receipt_sha256"],
-                        "spec_sha256": receipt["spec_sha256"],
+                        "receipt_sha256": full_receipt["receipt_sha256"],
+                        "spec_sha256": full_receipt["spec_sha256"],
+                        "config_sha256": config_sha256,
+                        "extras_sha256": extras_sha,
+                        "highlights": _extract_study_highlights(study_name, primary, extras),
                         "watchdog_warned": wd.triggered,
+                        "seconds": round(step_s, 3),
+                    })
+                except _BudgetExceededError as exc:
+                    step_s = max(0.0, float(clock() - step_t0))
+                    budget_stopped = True
+                    if not paths["receipt"].is_file() and paths["prereg"].is_file():
+                        paths["prereg"].unlink(missing_ok=True)
+                    study_rows.append({
+                        "run_id": run_id,
+                        "pair": slug,
+                        "study": study_name,
+                        "status": "stopped_budget",
+                        "receipt_passed": None,
+                        "budget_reason": str(exc),
                         "seconds": round(step_s, 3),
                     })
                 except Exception as exc:  # noqa: BLE001 - isolate errors so completed paid results survive
                     step_s = max(0.0, float(clock() - step_t0))
+                    if not paths["receipt"].is_file() and paths["prereg"].is_file():
+                        paths["prereg"].unlink(missing_ok=True)
                     tb_tail = traceback.format_exc().strip().splitlines()[-4:]
                     errors.append({
                         "run_id": run_id,
@@ -854,71 +1547,35 @@ def run_all(
                         "error": f"{type(exc).__name__}: {exc}",
                         "seconds": round(step_s, 3),
                     })
+                finally:
+                    # Release Base model immediately after Study 4 so Study 5 holds only h_target in VRAM.
+                    if is_s4 and h_base is not None:
+                        if hasattr(h_base, "close"):
+                            try:
+                                h_base.close()
+                            except Exception:  # noqa: BLE001
+                                pass
+                        h_base = None
+                        _release_models()
+                    _persist_progress()
         finally:
-            _release_models(h_base, h_target)
-            h_base = h_target = None
+            if h_base is not None and hasattr(h_base, "close"):
+                try:
+                    h_base.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            if h_target is not None and hasattr(h_target, "close"):
+                try:
+                    h_target.close()
+                except Exception:  # noqa: BLE001
+                    pass
+            h_base = None
+            h_target = None
+            _release_models()
             if clear_hf_cache_between_pairs and not tiny_rehearsal:
-                _clear_hf_repo_cache((pair["base"], pair["target"]))
+                _clear_hf_repo_cache((str(pair["base"]), str(pair["target"])))
 
-    elapsed_s, est_cu = _elapsed_and_cu()
-    extrapolation: dict[str, Any] | None = None
-    if canary and not tiny_rehearsal and elapsed_s > 0:
-        # Conservative multiplier: ~6x control/preset breadth x ~3.5x across 0.6B + 1.7B pairs = ~21x canary time
-        est_full_s = elapsed_s * 21.0
-        extrapolation = {
-            "canary_seconds": round(elapsed_s, 2),
-            "multiplier": 21.0,
-            "estimated_full_seconds": round(est_full_s, 1),
-            "estimated_full_cu": round((est_full_s / 3600.0) * budget.rate_cu_per_hr, 3),
-            "fits_full_stop_cu": ((est_full_s / 3600.0) * budget.rate_cu_per_hr) <= FULL_STOP_CU,
-        }
-
-    if budget_stopped:
-        final_status = "stopped_budget"
-    elif errors:
-        final_status = "partial_error"
-    else:
-        final_status = "ok"
-
-    summary = {
-        "schema": "assay/v06-colab-benchmark-summary-v1",
-        "assay_version": assay.__version__,
-        "status": final_status,
-        "mode": mode,
-        "hardware": hardware,
-        "budget": {
-            "cap_cu": budget.cap_cu,
-            "stop_cu": budget.stop_cu,
-            "max_wall_s": budget.max_wall_s,
-            "rate_cu_per_hr": budget.rate_cu_per_hr,
-            "gpu_name": budget.gpu_name,
-        },
-        "elapsed_seconds": round(elapsed_s, 3),
-        "estimated_cu_spent": round(est_cu, 5),
-        "full_run_extrapolation": extrapolation,
-        "resolved_revisions": resolved_revisions,
-        "studies": study_rows,
-        "errors": errors,
-    }
-    _write_json_atomic(out_path / "summary.json", summary)
-    _atomic_write_text(out_path / "benchmark_report.md", _render_benchmark_report(summary))
-
-    manifest = _build_manifest(
-        out_path,
-        status=final_status,
-        mode=mode,
-        budget=budget,
-        elapsed_s=elapsed_s,
-        est_cu=est_cu,
-        resolved_revisions=resolved_revisions,
-        study_rows=study_rows,
-        errors=errors,
-        hardware=hardware,
-        extrapolation=extrapolation,
-    )
-    manifest_sha = _write_json_atomic(out_path / "manifest.json", manifest)
-    manifest["manifest_sha256"] = manifest_sha
-    return manifest
+    return _persist_progress(final_pass=True)
 
 
 def _env_flag(name: str, default: bool) -> bool:
@@ -931,24 +1588,40 @@ def _env_flag(name: str, default: bool) -> bool:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Assay v0.6.0 pre-registered empirical benchmark suite.")
     parser.add_argument("--out-dir", type=Path, default=None, help="directory for prereg, results, receipts, manifest")
-    parser.add_argument("--tiny-rehearsal", action="store_true",
-                        default=_env_flag("TINY_REHEARSAL", False),
-                        help="run all 5 studies offline on tiny_model (0.00 CU)")
-    parser.add_argument("--full", action="store_true",
-                        default=not _env_flag("CANARY", True),
-                        help="run full pre-registered benchmark (CANARY=0; CAP_CU=12.0, STOP_CU=9.5)")
+    parser.add_argument(
+        "--tiny-rehearsal",
+        action="store_true",
+        default=_env_flag("TINY_REHEARSAL", False),
+        help="run all 5 studies offline on tiny_transplant_pair (0.00 CU)",
+    )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        default=not _env_flag("CANARY", True),
+        help="run full pre-registered benchmark (CANARY=0; CAP_CU=12.0, STOP_CU=9.5)",
+    )
     parser.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
 
     canary = not args.full
     if args.out_dir is not None:
-        manifest = run_all(args.out_dir, canary=canary, tiny_rehearsal=args.tiny_rehearsal,
-                           seed=args.seed, dtype=args.dtype)
+        manifest = run_all(
+            args.out_dir,
+            canary=canary,
+            tiny_rehearsal=args.tiny_rehearsal,
+            seed=args.seed,
+            dtype=args.dtype,
+        )
     else:
         with tempfile.TemporaryDirectory(prefix="assay_v06_study_") as tmp:
-            manifest = run_all(Path(tmp), canary=canary, tiny_rehearsal=args.tiny_rehearsal,
-                               seed=args.seed, dtype=args.dtype)
+            manifest = run_all(
+                Path(tmp),
+                canary=canary,
+                tiny_rehearsal=args.tiny_rehearsal,
+                seed=args.seed,
+                dtype=args.dtype,
+            )
 
     print(
         f"v06_colab_study status={manifest['status']} mode={manifest['mode']} "
