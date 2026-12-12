@@ -18,6 +18,7 @@ Falsification-first mechanistic interpretability tools operating on attention he
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 from collections import Counter
@@ -1302,7 +1303,185 @@ def _capture_cached_run(
     )
 
 
-def _eval_patched_units(
+def _dedup_observation_pairs(
+    clean: Sequence[str],
+    corrupt: Sequence[str],
+    resolved: ResolvedTokenPairs,
+) -> tuple[list[int], int]:
+    """Return ``(first_seen_unique_indices, n_duplicates)`` keyed by canonical ``(clean, corrupt, target_id, foil_id)``."""
+    seen: set[tuple[str, str, int, int]] = set()
+    uniq_idx: list[int] = []
+    for idx in range(len(clean)):
+        key = (
+            clean[idx].strip(),
+            corrupt[idx].strip(),
+            int(resolved.target_ids[idx]),
+            int(resolved.foil_ids[idx]),
+        )
+        if key not in seen:
+            seen.add(key)
+            uniq_idx.append(idx)
+    return uniq_idx, len(clean) - len(uniq_idx)
+
+
+def _subset_resolved(resolved: ResolvedTokenPairs, indices: Sequence[int]) -> ResolvedTokenPairs:
+    idx_list = [int(i) for i in indices]
+    return ResolvedTokenPairs(
+        target_ids=[resolved.target_ids[i] for i in idx_list],
+        foil_ids=[resolved.foil_ids[i] for i in idx_list],
+        target_tokens=[resolved.target_tokens[i] for i in idx_list],
+        foil_tokens=[resolved.foil_tokens[i] for i in idx_list],
+        n_multi_token_fallbacks=resolved.n_multi_token_fallbacks,
+        warnings=list(resolved.warnings),
+    )
+
+
+def _sample_random_vocab_tuples(
+    vocab_size: int,
+    target_ids: Sequence[int],
+    foil_ids: Sequence[int],
+    n_draws: int,
+    rng: np.random.Generator,
+) -> tuple[list[int], list[int], list[int], list[list[int]]]:
+    """Sample ``n_draws`` random vocabulary tuples preserving exact target/foil token equivalence classes.
+
+    Draws tuples of length ``m = len(uniq_real)`` without replacement from ``{0..V-1} \\ uniq_real`` (falling back to
+    ``{0..V-1}`` with ``U^(b) != uniq_real`` only when ``V < 2 * m``).
+    """
+    uniq_real = list(dict.fromkeys([int(t) for t in target_ids] + [int(f) for f in foil_ids]))
+    m_u = len(uniq_real)
+    tok_to_cls = {tid: idx for idx, tid in enumerate(uniq_real)}
+    t_map = [tok_to_cls[int(tid)] for tid in target_ids]
+    f_map = [tok_to_cls[int(fid)] for fid in foil_ids]
+    if n_draws <= 0 or m_u == 0:
+        return uniq_real, t_map, f_map, []
+
+    real_set = set(uniq_real)
+    disjoint_pool = [v for v in range(int(vocab_size)) if v not in real_set]
+    use_full_vocab = len(disjoint_pool) < m_u
+    pool = list(range(int(vocab_size))) if use_full_vocab else disjoint_pool
+    if len(pool) < m_u:
+        return uniq_real, t_map, f_map, []
+
+    real_tup = tuple(uniq_real)
+    max_ordered = math.perm(len(pool), m_u) - (1 if use_full_vocab else 0)
+    b_eff = min(int(n_draws), max_ordered)
+    if b_eff <= 0:
+        return uniq_real, t_map, f_map, []
+
+    if max_ordered <= max(b_eff * 4, 256):
+        all_tups = [t for t in itertools.permutations(pool, m_u) if t != real_tup]
+        pick = rng.permutation(len(all_tups))[:b_eff]
+        return uniq_real, t_map, f_map, [list(all_tups[int(i)]) for i in pick]
+
+    seen_tups: set[tuple[int, ...]] = {real_tup}
+    draws: list[list[int]] = []
+    pool_arr = np.asarray(pool, dtype=np.int64)
+    while len(draws) < b_eff:
+        cand = tuple(int(x) for x in rng.choice(pool_arr, size=m_u, replace=False))
+        if cand in seen_tups:
+            continue
+        seen_tups.add(cand)
+        draws.append(list(cand))
+    return uniq_real, t_map, f_map, draws
+
+
+def _sample_unique_matched_circuits(
+    h: ModelHandle,
+    chosen_coords: Sequence[tuple[int, int]],
+    n_controls: int,
+    rng_null: np.random.Generator,
+    warnings: list[str],
+    *,
+    context_label: str = "discovered circuit",
+) -> tuple[list[list[tuple[int, int]]], int]:
+    """Sample up to ``min(n_controls, null_circuit_capacity)`` strictly unique matched-layer circuits."""
+    layer_counts = Counter(L for L, _ in chosen_coords)
+    chosen_by_layer = {L: {hd for L2, hd in chosen_coords if L2 == L} for L in layer_counts}
+    sorted_layers = sorted(layer_counts)
+    chosen_sorted = tuple(sorted((int(L), int(hd)) for L, hd in chosen_coords))
+
+    raw_capacity = 1
+    self_in_pool = True
+    layer_specs: list[tuple[int, int, list[int], list[int], bool]] = []
+    for L in sorted_layers:
+        cnt = int(layer_counts[L])
+        nh = h.adapter.n_heads(L)
+        outside = [hd for hd in range(nh) if hd not in chosen_by_layer[L]]
+        inside = sorted(chosen_by_layer[L])
+        if len(outside) >= cnt:
+            raw_capacity *= math.comb(len(outside), cnt)
+            self_in_pool = False
+            layer_specs.append((L, cnt, outside, inside, False))
+        else:
+            if n_controls > 0:
+                warnings.append(
+                    f"Layer {L} has only {len(outside)} head(s) outside the {context_label} (need {cnt}); "
+                    "matched-cardinality null circuits partially overlap on that layer."
+                )
+            need_more = cnt - len(outside)
+            raw_capacity *= math.comb(len(inside), need_more)
+            if len(outside) > 0:
+                self_in_pool = False
+            layer_specs.append((L, need_more, outside, inside, True))
+
+    null_circuit_capacity = max(0, raw_capacity - (1 if self_in_pool else 0))
+    if n_controls <= 0 or null_circuit_capacity == 0:
+        if n_controls > 0 and null_circuit_capacity == 0:
+            warnings.append(
+                f"Matched-cardinality null circuit pool has 0 distinct non-self circuit(s) "
+                f"(requested n_controls={n_controls}); empirical p defaults to 1.0."
+            )
+        return [], null_circuit_capacity
+
+    target_n = min(int(n_controls), null_circuit_capacity)
+    if null_circuit_capacity <= max(target_n * 8, 512):
+        per_layer_choices: list[list[list[tuple[int, int]]]] = []
+        for L, sub_cnt, outside, inside, partial_overlap in layer_specs:
+            if not partial_overlap:
+                opts = [[(L, hd) for hd in comb] for comb in itertools.combinations(outside, sub_cnt)]
+            else:
+                opts = [
+                    [(L, hd) for hd in sorted(outside + list(extra))]
+                    for extra in itertools.combinations(inside, sub_cnt)
+                ]
+            per_layer_choices.append(opts)
+
+        all_circuits: list[list[tuple[int, int]]] = []
+        for prod in itertools.product(*per_layer_choices):
+            flat = [coord for grp in prod for coord in grp]
+            if tuple(sorted(flat)) != chosen_sorted:
+                all_circuits.append(flat)
+        perm_idx = rng_null.permutation(len(all_circuits))[:target_n]
+        sampled = [all_circuits[int(i)] for i in perm_idx]
+    else:
+        seen_circuits: set[tuple[tuple[int, int], ...]] = {chosen_sorted}
+        sampled = []
+        while len(sampled) < target_n:
+            cand_coords: list[tuple[int, int]] = []
+            for L, sub_cnt, outside, inside, partial_overlap in layer_specs:
+                if not partial_overlap:
+                    picked = [int(x) for x in rng_null.choice(outside, size=sub_cnt, replace=False)]
+                else:
+                    extra = [int(x) for x in rng_null.choice(inside, size=sub_cnt, replace=False)]
+                    picked = outside + extra
+                cand_coords.extend((L, hd) for hd in sorted(picked))
+            key = tuple(sorted(cand_coords))
+            if key in seen_circuits:
+                continue
+            seen_circuits.add(key)
+            sampled.append(cand_coords)
+
+    if len(sampled) < n_controls:
+        warnings.append(
+            f"Matched-cardinality null circuit pool collapsed to {len(sampled)} unique circuit(s) across "
+            f"{n_controls} requested draws (combinatorial pool capacity={null_circuit_capacity}); "
+            f"sampled strictly without replacement (smallest attainable empirical p={1.0 / (len(sampled) + 1):.3g})."
+        )
+    return sampled, null_circuit_capacity
+
+
+def _eval_patched_units_with_cols(
     h: ModelHandle,
     dst_run: _CachedRun,
     src_run: _CachedRun,
@@ -1313,8 +1492,9 @@ def _eval_patched_units(
     target_ids: Sequence[int],
     foil_ids: Sequence[int],
     lp_clean: torch.Tensor,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Run ``dst_run`` while patching ``units`` from ``src_run``; return ``(per_prompt_ld, per_prompt_kl_to_clean)``."""
+    extra_cols: torch.Tensor | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Run ``dst_run`` while patching ``units`` from ``src_run``; optionally slice ``extra_cols`` from ``logits_last``."""
     n_total = len(target_ids)
     logits_out = torch.empty((n_total, h.vocab_size), dtype=torch.float64)
 
@@ -1382,6 +1562,35 @@ def _eval_patched_units(
         [float(logits_out[i, target_ids[i]] - logits_out[i, foil_ids[i]]) for i in range(n_total)],
         dtype=np.float64,
     )
+    sliced = logits_out[:, extra_cols].numpy().copy() if extra_cols is not None else None
+    return per_ld, per_kl, sliced
+
+
+def _eval_patched_units(
+    h: ModelHandle,
+    dst_run: _CachedRun,
+    src_run: _CachedRun,
+    *,
+    granularity: str,
+    units: Sequence[tuple[int, int] | int],
+    effective_positions: str,
+    target_ids: Sequence[int],
+    foil_ids: Sequence[int],
+    lp_clean: torch.Tensor,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run ``dst_run`` while patching ``units`` from ``src_run``; return ``(per_prompt_ld, per_prompt_kl_to_clean)``."""
+    per_ld, per_kl, _ = _eval_patched_units_with_cols(
+        h,
+        dst_run,
+        src_run,
+        granularity=granularity,
+        units=units,
+        effective_positions=effective_positions,
+        target_ids=target_ids,
+        foil_ids=foil_ids,
+        lp_clean=lp_clean,
+        extra_cols=None,
+    )
     return per_ld, per_kl
 
 
@@ -1427,6 +1636,8 @@ class PatchingComponent:
     rank: int | None = None
     p_raw: float | None = None
     p_holm: float | None = None
+    p_localization_raw: float | None = None
+    p_task_raw: float | None = None
     train_effect: float | None = None
     eval_effect: float | None = None
     significant: bool = False
@@ -1477,6 +1688,7 @@ class PatchingResult:
     train_effect: float | None = None
     eval_effect: float | None = None
     significant: bool = False
+    exploratory: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
@@ -1501,9 +1713,10 @@ def _score_unit_on_run(
     baseline_kl: float,
     gap_valid: bool,
     kl_valid: bool,
-) -> tuple[PatchingComponent, np.ndarray]:
+    extra_cols: torch.Tensor | None = None,
+) -> tuple[PatchingComponent, np.ndarray, np.ndarray | None]:
     dst_run, src_run = (corrupt_run, clean_run) if mode == "denoise" else (clean_run, corrupt_run)
-    per_ld, per_kl = _eval_patched_units(
+    per_ld, per_kl, sliced_cols = _eval_patched_units_with_cols(
         h,
         dst_run,
         src_run,
@@ -1513,6 +1726,7 @@ def _score_unit_on_run(
         target_ids=target_ids,
         foil_ids=foil_ids,
         lp_clean=clean_run.logprobs_last,
+        extra_cols=extra_cols,
     )
     patched_ld = float(per_ld.mean())
     kl_to_clean = float(per_kl.mean())
@@ -1558,7 +1772,7 @@ def _score_unit_on_run(
             kl_recovery=kl_rec,
             effect_score=eff_score,
         )
-    return comp, per_eff
+    return comp, per_eff, sliced_cols
 
 
 def activation_patching(
@@ -1578,15 +1792,15 @@ def activation_patching(
     preset: str = "custom",
     split_inference: bool = True,
     alpha: float = 0.05,
+    allow_overlap: bool = False,
 ) -> PatchingResult:
     """Run counterfactual activation patching (``denoise`` or ``noise``) over heads, MLPs, or resid.
 
-    When ``split_inference=True``, ``len(clean_prompts) >= 4``, and ``n_controls > 0``, splits prompt pairs 50/50
-    deterministically via ``SeedSequence(seed)`` into strictly disjoint TRAIN (component discovery/ranking) and EVAL
-    (null-calibrated evaluation of the pre-selected ``top_k`` hypotheses vs. matched-layer unselected controls) sets,
-    preventing circular post-selection p-values. When ``split_inference=False``, ``len(clean_prompts) < 4``, or
-    ``n_controls == 0``, runs in ``exploratory_no_split`` mode and omits empirical p-values (``p_raw=None``,
-    ``p_holm=None``, ``significant=False``).
+    When ``split_inference=True``, at least 4 unique prompt-pair observations exist, and ``n_controls > 0``,
+    deduplicates observation pairs, splits 50/50 deterministically via ``SeedSequence(seed)`` into strictly disjoint
+    TRAIN and EVAL sets, and calibrates each selected hypothesis via conservative intersection-union
+    ``p_raw = max(p_localization_raw, p_task_raw)`` (combining matched-layer random-unit localization with full-pipeline
+    random-vocabulary equivalence-class calibration), followed by Holm-Bonferroni FWER adjustment across ``top_k``.
     """
     if mode not in ("denoise", "noise"):
         raise ValueError(f"mode must be 'denoise' or 'noise', got {mode!r}")
@@ -1600,6 +1814,8 @@ def activation_patching(
         raise ValueError(f"top_k must be an integer >= 1, got {top_k!r}")
     if not isinstance(split_inference, bool):
         raise TypeError(f"split_inference must be a bool, got {type(split_inference).__name__}")
+    if not isinstance(allow_overlap, bool):
+        raise TypeError(f"allow_overlap must be a bool, got {type(allow_overlap).__name__}")
     if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (0.0 < float(alpha) < 1.0):
         raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}")
 
@@ -1611,6 +1827,38 @@ def activation_patching(
     clean, corrupt, resolved, eff_pos, warnings = _validate_pair_prompts(
         h, clean_prompts, corrupt_prompts, target_tokens, foil_tokens, positions=positions
     )
+    n_raw = len(clean)
+    uniq_idx, n_dups = _dedup_observation_pairs(clean, corrupt, resolved)
+    overlap_exploratory = False
+    if split_inference and n_raw >= 4:
+        if len(uniq_idx) < 4:
+            if not allow_overlap:
+                raise ValueError(
+                    f"activation_patching split_inference=True requires at least 4 unique prompt-pair observations "
+                    f"(>= 2 per TRAIN/EVAL split), got {len(uniq_idx)} unique out of {n_raw} pair(s); "
+                    "remove duplicate pairs or pass allow_overlap=True for exploratory mode"
+                )
+            overlap_exploratory = True
+            warnings.append(
+                f"allow_overlap=True with only {len(uniq_idx)} unique prompt-pair observation(s) out of {n_raw}: "
+                "marking exploratory=True and omitting empirical p-values."
+            )
+        elif n_dups > 0:
+            if allow_overlap:
+                overlap_exploratory = True
+                warnings.append(
+                    f"allow_overlap=True with {n_dups} duplicate prompt-pair observation(s): "
+                    "marking exploratory=True and omitting empirical p-values."
+                )
+            else:
+                clean = [clean[i] for i in uniq_idx]
+                corrupt = [corrupt[i] for i in uniq_idx]
+                resolved = _subset_resolved(resolved, uniq_idx)
+                warnings.append(
+                    f"Deduplicated {n_dups} duplicate prompt pair(s) to {len(uniq_idx)} unique observation pair(s) "
+                    "before TRAIN/EVAL splitting."
+                )
+
     layer_list = _resolve_patch_layers(h, granularity, layers)
     if granularity == "head" and not layer_list:
         raise ValueError(f"family {h.family!r} has no standard attention layers for head patching")
@@ -1634,16 +1882,31 @@ def activation_patching(
         else np.zeros(h.n_layers, dtype=np.float64)
     )
 
-    use_split = bool(split_inference and n_total >= 4 and n_ctl_req > 0)
+    use_split = bool(split_inference and not overlap_exploratory and n_total >= 4 and n_ctl_req > 0)
 
     if use_split:
         ss = np.random.SeedSequence(seed_i)
-        s_split, s_null, s_boot = ss.spawn(3)
+        s_split, s_null, s_boot, s_tok = ss.spawn(4)
         rng_split = np.random.default_rng(s_split)
         perm = rng_split.permutation(n_total).tolist()
         n_train = n_total // 2
         train_indices = sorted(perm[:n_train])
         eval_indices = sorted(perm[n_train:])
+
+        uniq_real, t_map_all, f_map_all, null_vocab_draws = _sample_random_vocab_tuples(
+            h.vocab_size,
+            resolved.target_ids,
+            resolved.foil_ids,
+            n_ctl_req,
+            np.random.default_rng(s_tok),
+        )
+        all_cols = sorted(set(uniq_real) | {tok for u in null_vocab_draws for tok in u})
+        col_to_pos = {tok: idx for idx, tok in enumerate(all_cols)}
+        cols_t = torch.tensor(all_cols, dtype=torch.long)
+        tr_tmap = [t_map_all[i] for i in train_indices]
+        tr_fmap = [f_map_all[i] for i in train_indices]
+        ev_tmap = [t_map_all[i] for i in eval_indices]
+        ev_fmap = [f_map_all[i] for i in eval_indices]
 
         tr_clean = [clean[i] for i in train_indices]
         tr_corrupt = [corrupt[i] for i in train_indices]
@@ -1706,10 +1969,11 @@ def activation_patching(
                 "delta_logit_diff."
             )
 
-        # Stage 1: Discovery strictly on TRAIN
+        # Stage 1: Discovery strictly on TRAIN (slicing all_cols simultaneously -> zero extra TRAIN forwards)
         train_components: list[PatchingComponent] = []
+        tr_patched_cols: dict[tuple[int, int] | int, np.ndarray] = {}
         for u in unit_list:
-            comp_tr, _ = _score_unit_on_run(
+            comp_tr, _, tr_cols_u = _score_unit_on_run(
                 h,
                 clean_run=tr_clean_run,
                 corrupt_run=tr_corrupt_run,
@@ -1725,7 +1989,10 @@ def activation_patching(
                 baseline_kl=tr_base_kl,
                 gap_valid=tr_gap_valid,
                 kl_valid=tr_kl_valid,
+                extra_cols=cols_t,
             )
+            assert tr_cols_u is not None
+            tr_patched_cols[u] = tr_cols_u
             comp_tr = replace(comp_tr, train_effect=comp_tr.effect_score)
             train_components.append(comp_tr)
             if granularity == "head":
@@ -1743,7 +2010,43 @@ def activation_patching(
         def _unit_of(c: PatchingComponent) -> tuple[int, int] | int:
             return (c.layer, int(c.head)) if granularity == "head" else c.layer
 
+        def _unit_tiebreak(u: tuple[int, int] | int) -> tuple[int, int]:
+            if granularity == "head":
+                assert isinstance(u, tuple)
+                return (int(u[0]), int(u[1]))
+            return (int(u), -1)  # type: ignore[arg-type]
+
         selected_units: set[tuple[int, int] | int] = {_unit_of(c) for c in top_train}
+
+        # Stage 1b: TRAIN argmax selection for each random-vocab equivalence-class draw U^(b)
+        tr_clean_cols = tr_clean_run.logits_last[:, cols_t].numpy()
+        tr_corrupt_cols = tr_corrupt_run.logits_last[:, cols_t].numpy()
+        ev_clean_cols = ev_clean_run.logits_last[:, cols_t].numpy()
+        ev_corrupt_cols = ev_corrupt_run.logits_last[:, cols_t].numpy()
+        ar_tr = np.arange(len(tr_tmap), dtype=np.int64)
+        ar_ev = np.arange(len(ev_tmap), dtype=np.int64)
+
+        null_winner_units: list[tuple[int, int] | int] = []
+        for ut in null_vocab_draws:
+            tr_tc = [col_to_pos[ut[m]] for m in tr_tmap]
+            tr_fc = [col_to_pos[ut[m]] for m in tr_fmap]
+            tr_base_u = (
+                float((tr_corrupt_cols[ar_tr, tr_tc] - tr_corrupt_cols[ar_tr, tr_fc]).mean())
+                if mode == "denoise"
+                else float((tr_clean_cols[ar_tr, tr_tc] - tr_clean_cols[ar_tr, tr_fc]).mean())
+            )
+            best_u: tuple[int, int] | int = unit_list[0]
+            best_key: tuple[float, int, int] | None = None
+            for u in unit_list:
+                p_mat = tr_patched_cols[u]
+                pld_u = float((p_mat[ar_tr, tr_tc] - p_mat[ar_tr, tr_fc]).mean())
+                raw_d_tr = (pld_u - tr_base_u) if mode == "denoise" else (tr_base_u - pld_u)
+                tb = _unit_tiebreak(u)
+                cand_key = (-raw_d_tr, tb[0], tb[1])
+                if best_key is None or cand_key < best_key:
+                    best_key = cand_key
+                    best_u = u
+            null_winner_units.append(best_u)
 
         # Stage 2: Choose matched-layer unselected controls before running EVAL
         rng_null = np.random.default_rng(s_null)
@@ -1809,13 +2112,21 @@ def activation_patching(
                 scopes_used.add("cross_layer_exhaustive")
             chosen_controls_per_top.append(chosen_u)
 
-        # Stage 3: Evaluate ONLY selected top_k units + chosen unselected controls on disjoint EVAL
+        # Stage 3: Evaluate selected top_k + localization controls + null-vocab winners on disjoint EVAL (each once)
+        primary_eval_units: set[tuple[int, int] | int] = set(
+            [_unit_of(c) for c in top_train] + [u for grp in chosen_controls_per_top for u in grp]
+        )
         eval_units_needed: list[tuple[int, int] | int] = list(
-            dict.fromkeys([_unit_of(c) for c in top_train] + [u for grp in chosen_controls_per_top for u in grp])
+            dict.fromkeys(
+                [_unit_of(c) for c in top_train]
+                + [u for grp in chosen_controls_per_top for u in grp]
+                + null_winner_units
+            )
         )
         eval_cache: dict[tuple[int, int] | int, tuple[PatchingComponent, np.ndarray]] = {}
+        ev_patched_cols: dict[tuple[int, int] | int, np.ndarray] = {}
         for u in eval_units_needed:
-            eval_cache[u] = _score_unit_on_run(
+            comp_u, per_u, ev_cols_u = _score_unit_on_run(
                 h,
                 clean_run=ev_clean_run,
                 corrupt_run=ev_corrupt_run,
@@ -1831,10 +2142,31 @@ def activation_patching(
                 baseline_kl=ev_base_kl,
                 gap_valid=ev_gap_valid,
                 kl_valid=ev_kl_valid,
+                extra_cols=cols_t,
             )
+            assert ev_cols_u is not None
+            eval_cache[u] = (comp_u, per_u)
+            ev_patched_cols[u] = ev_cols_u
+
+        null_eval_raw_deltas: list[float] = []
+        for u_b, ut in zip(null_winner_units, null_vocab_draws):
+            ev_tc = [col_to_pos[ut[m]] for m in ev_tmap]
+            ev_fc = [col_to_pos[ut[m]] for m in ev_fmap]
+            ev_base_u = (
+                float((ev_corrupt_cols[ar_ev, ev_tc] - ev_corrupt_cols[ar_ev, ev_fc]).mean())
+                if mode == "denoise"
+                else float((ev_clean_cols[ar_ev, ev_tc] - ev_clean_cols[ar_ev, ev_fc]).mean())
+            )
+            ev_mat = ev_patched_cols[u_b]
+            ev_pld_u = float((ev_mat[ar_ev, ev_tc] - ev_mat[ar_ev, ev_fc]).mean())
+            ev_raw_d = (ev_pld_u - ev_base_u) if mode == "denoise" else (ev_base_u - ev_pld_u)
+            _check_finite(ev_raw_d)
+            null_eval_raw_deltas.append(ev_raw_d)
 
         boot_seeds = s_boot.spawn(k_eff)
         actual_n_controls_list: list[int] = []
+        loc_ps: list[float] = []
+        task_ps: list[float] = []
         raw_ps: list[float] = []
         ranks: list[int] = []
         cis: list[tuple[float, float]] = []
@@ -1849,9 +2181,14 @@ def activation_patching(
                 [eval_cache[cu][0].effect_score for cu in chosen_controls_per_top[idx_t]], dtype=np.float64
             )
             actual_n_controls_list.append(int(ctrl_scores.size))
-            r_i, p_i = empirical_p_upper(comp_ev.effect_score, ctrl_scores)
-            ranks.append(r_i)
-            raw_ps.append(p_i)
+            r_loc, p_loc = empirical_p_upper(comp_ev.effect_score, ctrl_scores)
+            r_task, p_task = empirical_p_upper(comp_ev.delta_logit_diff, null_eval_raw_deltas)
+            p_comb = max(p_loc, p_task)
+            r_comb = max(r_loc, r_task)
+            loc_ps.append(p_loc)
+            task_ps.append(p_task)
+            ranks.append(r_comb)
+            raw_ps.append(p_comb)
             eval_top_comps.append(comp_ev)
 
         holm_ps = holm_bonferroni(raw_ps) if raw_ps else []
@@ -1862,6 +2199,8 @@ def activation_patching(
                 rank=ranks[i],
                 p_raw=raw_ps[i],
                 p_holm=holm_ps[i],
+                p_localization_raw=loc_ps[i],
+                p_task_raw=task_ps[i],
                 train_effect=top_train[i].effect_score,
                 eval_effect=eval_top_comps[i].effect_score,
                 significant=bool(holm_ps[i] <= alpha_f),
@@ -1869,9 +2208,9 @@ def activation_patching(
             for i in range(k_eff)
         ]
 
-        # Attach eval_effect onto components that were evaluated on EVAL
+        # Attach eval_effect onto primary evaluated components
         components = [
-            replace(c, eval_effect=eval_cache[_unit_of(c)][0].effect_score) if _unit_of(c) in eval_cache else c
+            replace(c, eval_effect=eval_cache[_unit_of(c)][0].effect_score) if _unit_of(c) in primary_eval_units else c
             for c in train_components
         ]
 
@@ -1896,8 +2235,9 @@ def activation_patching(
             f"Split train/eval activation patching ({mode}, granularity={granularity}, positions={eff_pos}) over "
             f"{n_total} prompt pair(s) ({len(train_indices)} TRAIN / {len(eval_indices)} EVAL) on {h.name} ({h.dtype}). "
             f"TRAIN-top unit {best.ref} achieved train_effect={best.train_effect:+.4g}, eval_effect="
-            f"{best.eval_effect:+.4g} on disjoint EVAL (rank {best.rank} of {actual_nc + 1}, p_raw={best.p_raw:.3g}, "
-            f"p_holm={best.p_holm:.3g} across {len(top_calibrated)} pre-selected unit(s); null_scope={null_scope}). "
+            f"{best.eval_effect:+.4g} on disjoint EVAL (p_loc={best.p_localization_raw:.3g}, "
+            f"p_task={best.p_task_raw:.3g}, p_raw={best.p_raw:.3g}, p_holm={best.p_holm:.3g} across "
+            f"{len(top_calibrated)} pre-selected unit(s); null_scope={null_scope}). "
             f"Single-component patching can miss redundant backup heads or nonlinear interactions. {EXPLORATORY}"
         )
 
@@ -1943,24 +2283,26 @@ def activation_patching(
             train_effect=best.train_effect,
             eval_effect=best.eval_effect,
             significant=any_sig,
+            exploratory=False,
         )
 
     # Exploratory no-split path: never emit circular in-sample p-values.
-    if not split_inference:
-        warnings.append(
-            "split_inference=False: discovery and evaluation share prompts; empirical p-values are omitted "
-            "(p_raw=None, p_holm=None, significant=False) to prevent circular post-selection inference."
-        )
-    elif n_total < 4:
-        warnings.append(
-            f"Only {n_total} prompt pair(s) provided (< 4 required for disjoint TRAIN/EVAL split inference); "
-            "discovery and evaluation share prompts, so empirical p-values are omitted "
-            "(p_raw=None, p_holm=None, significant=False)."
-        )
-    else:
-        warnings.append(
-            "n_controls=0: empirical p-values are omitted (p_raw=None, p_holm=None, significant=False)."
-        )
+    if not overlap_exploratory:
+        if not split_inference:
+            warnings.append(
+                "split_inference=False: discovery and evaluation share prompts; empirical p-values are omitted "
+                "(p_raw=None, p_holm=None, significant=False) to prevent circular post-selection inference."
+            )
+        elif n_total < 4:
+            warnings.append(
+                f"Only {n_total} prompt pair(s) provided (< 4 required for disjoint TRAIN/EVAL split inference); "
+                "discovery and evaluation share prompts, so empirical p-values are omitted "
+                "(p_raw=None, p_holm=None, significant=False)."
+            )
+        else:
+            warnings.append(
+                "n_controls=0: empirical p-values are omitted (p_raw=None, p_holm=None, significant=False)."
+            )
 
     force_single = _needs_unpadded_single_batches(h, clean) or _needs_unpadded_single_batches(h, corrupt)
     clean_chunks = _build_chunks(h, clean, force_single=force_single)
@@ -1985,7 +2327,7 @@ def activation_patching(
     components = []
     per_prompt_scores_map: dict[str, np.ndarray] = {}
     for u in unit_list:
-        comp, per_eff = _score_unit_on_run(
+        comp, per_eff, _ = _score_unit_on_run(
             h,
             clean_run=clean_run,
             corrupt_run=corrupt_run,
@@ -2023,6 +2365,8 @@ def activation_patching(
             rank=None,
             p_raw=None,
             p_holm=None,
+            p_localization_raw=None,
+            p_task_raw=None,
             train_effect=None,
             eval_effect=None,
             significant=False,
@@ -2080,6 +2424,7 @@ def activation_patching(
         train_effect=None,
         eval_effect=None,
         significant=False,
+        exploratory=True,
     )
 
 
@@ -2226,6 +2571,112 @@ def _compute_atp_scores(
             p.requires_grad_(rg)
 
     return head_deltas, mlp_deltas
+
+
+def _compute_atp_head_scores_multi_vocab(
+    h: ModelHandle,
+    clean_run: _CachedRun,
+    corrupt_run: _CachedRun,
+    *,
+    attn_layers: Sequence[int],
+    mode: str,
+    effective_positions: str,
+    target_id_lists: Sequence[Sequence[int]],
+    foil_id_lists: Sequence[Sequence[int]],
+) -> np.ndarray:
+    """Compute first-order AtP head delta scores across ``M`` target/foil vocab contrasts in ONE forward pass per chunk."""
+    m_vocab = len(target_id_lists)
+    if m_vocab == 0:
+        return np.zeros((0, h.n_layers, h.n_heads if attn_layers else 0), dtype=np.float64)
+    dst_run, src_run = (corrupt_run, clean_run) if mode == "denoise" else (clean_run, corrupt_run)
+    sign = 1.0 if mode == "denoise" else -1.0
+    n_total = len(target_id_lists[0])
+    n_layers = h.n_layers
+    n_heads = h.n_heads if attn_layers else 0
+    head_deltas = np.zeros((m_vocab, n_layers, n_heads), dtype=np.float64)
+
+    params = list(h.model.parameters())
+    saved_rg = [p.requires_grad for p in params]
+    try:
+        for p in params:
+            p.requires_grad_(False)
+
+        for c_idx, (dst_c, src_c) in enumerate(zip(dst_run.chunks, src_run.chunks)):
+            B = len(dst_c.indices)
+            ar = torch.arange(B, dtype=torch.long)
+            deltas_h: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+            handles = []
+
+            def _mk_h_leaf(L: int, store_d: dict[int, tuple[torch.Tensor, torch.Tensor]]):
+                def fn(module, args):
+                    if not args:
+                        return None
+                    x = args[0]
+                    d = torch.zeros_like(x, requires_grad=True)
+                    store_d[L] = (x.detach(), d)
+                    return (x + d,) + tuple(args[1:])
+
+                return fn
+
+            try:
+                for L in attn_layers:
+                    handles.append(h.adapter.o_proj(L).register_forward_pre_hook(_mk_h_leaf(L, deltas_h)))
+
+                with suspended(h), torch.enable_grad():
+                    logits = h.model(**dst_c.batch, use_cache=False).logits
+                    lg_last = logits[ar.to(logits.device), dst_c.last_pos.to(logits.device)]
+                    h_list = list(attn_layers)
+                    leaves = [deltas_h[L][1] for L in h_list]
+                    grads_per_vocab: list[tuple[torch.Tensor | None, ...]] = []
+                    for m_idx in range(m_vocab):
+                        t_ids_m = target_id_lists[m_idx]
+                        f_ids_m = foil_id_lists[m_idx]
+                        terms = [
+                            lg_last[b_i, t_ids_m[orig_i]] - lg_last[b_i, f_ids_m[orig_i]]
+                            for b_i, orig_i in enumerate(dst_c.indices)
+                        ]
+                        obj = torch.stack(terms).sum() / float(n_total)
+                        grads = torch.autograd.grad(
+                            obj,
+                            leaves,
+                            retain_graph=(m_idx < m_vocab - 1),
+                            allow_unused=True,
+                        )
+                        grads_per_vocab.append(grads)
+            finally:
+                for hd_h in handles:
+                    hd_h.remove()
+
+            for idx_l, L in enumerate(attn_layers):
+                nh = h.adapter.n_heads(L)
+                hd = h.adapter.head_dim(L)
+                x_dst = deltas_h[L][0].double().cpu()
+                if x_dst.dim() == 2:
+                    x_dst = x_dst.unsqueeze(0)
+                dst_4d = x_dst.reshape(B, -1, nh, hd)
+                src_4d = src_run.heads[c_idx][L].double()
+                diff_4d = (src_4d - dst_4d) if effective_positions == "all" else (
+                    src_4d[ar, src_c.last_pos] - dst_4d[ar, dst_c.last_pos]
+                )
+                for m_idx in range(m_vocab):
+                    g_raw = grads_per_vocab[m_idx][idx_l]
+                    if g_raw is None:
+                        continue
+                    g_cpu = g_raw.detach().double().cpu()
+                    if g_cpu.dim() == 2:
+                        g_cpu = g_cpu.unsqueeze(0)
+                    g_4d = g_cpu.reshape(B, -1, nh, hd)
+                    if effective_positions == "all":
+                        contrib = (g_4d * diff_4d).sum(dim=(0, 1, 3))
+                    else:
+                        g_last = g_4d[ar, dst_c.last_pos]
+                        contrib = (g_last * diff_4d).sum(dim=(0, 2))
+                    head_deltas[m_idx, L, :nh] += sign * contrib.numpy()
+    finally:
+        for p, rg in zip(params, saved_rg):
+            p.requires_grad_(rg)
+
+    return head_deltas
 
 
 @dataclass(frozen=True)
@@ -2602,7 +3053,7 @@ class CircuitCompileCheck:
 
 @dataclass(frozen=True)
 class CircuitResult:
-    """Train/eval-split circuit discovery with disjoint EVAL sufficiency, necessity, and matched random-circuit null."""
+    """Train/eval-split circuit discovery with disjoint EVAL sufficiency, necessity, and dual circuit/token nulls."""
 
     model: str
     family: str
@@ -2643,10 +3094,10 @@ class CircuitResult:
     eval_necessity_ci_95: tuple[float, float]
     control_sufficiency_scores: list[float]
     control_necessity_scores: list[float]
-    rank_sufficiency: int
-    p_sufficiency: float
-    rank_necessity: int
-    p_necessity: float
+    rank_sufficiency: int | None
+    p_sufficiency: float | None
+    rank_necessity: int | None
+    p_necessity: float | None
     compile_check: CircuitCompileCheck | None
     n_controls: int
     seed: int
@@ -2655,6 +3106,13 @@ class CircuitResult:
     preset: str = "custom"
     n_unique_null_circuits: int = 0
     null_circuit_capacity: int = 0
+    p_sufficiency_vs_random_circuits: float | None = None
+    p_necessity_vs_random_circuits: float | None = None
+    p_sufficiency_vs_random_tokens: float | None = None
+    p_necessity_vs_random_tokens: float | None = None
+    token_null_sufficiency_deltas: list[float] = field(default_factory=list)
+    token_null_necessity_deltas: list[float] = field(default_factory=list)
+    exploratory: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
@@ -2678,13 +3136,15 @@ def discover_and_verify_circuit(
     seed: int = 0,
     compile_check: bool = False,
     preset: str = "custom",
+    allow_overlap: bool = False,
 ) -> CircuitResult:
     """Discover a top-``k_heads`` attention-head circuit strictly on TRAIN and verify on disjoint EVAL.
 
-    Splits prompt pairs using ``SeedSequence(seed)`` with separate TRAIN and EVAL forward passes (zero eval leakage).
-    Evaluates circuit sufficiency (patching all circuit heads clean into corrupt) and necessity (patching all circuit
-    heads corrupt into clean) strictly on EVAL, calibrated against ``n_controls`` random circuits with the exact same
-    per-layer head cardinality.
+    Resolves ``positions='auto'`` once across the full validated prompt-pair list, deduplicates unique prompt-pair
+    observations before splitting (raising ``ValueError`` if fewer than 2 unique pairs exist on either split unless
+    ``allow_overlap=True``), samples matched per-layer-cardinality random circuits strictly without replacement, and
+    calibrates sufficiency and necessity against both matched random circuits and a full-pipeline random-vocabulary
+    equivalence-class null (``max(p_vs_random_circuits, p_vs_random_tokens)``).
     """
     if discovery not in ("atp", "exact"):
         raise ValueError(f"discovery must be 'atp' or 'exact', got {discovery!r}")
@@ -2696,6 +3156,8 @@ def discover_and_verify_circuit(
         raise ValueError(f"n_controls must be an integer >= 0, got {n_controls!r}")
     if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
         raise ValueError(f"seed must be an integer, got {seed!r}")
+    if not isinstance(allow_overlap, bool):
+        raise TypeError(f"allow_overlap must be a bool, got {type(allow_overlap).__name__}")
     if positions not in ("auto", "all", "last"):
         raise ValueError(f"positions must be 'auto', 'all', or 'last', got {positions!r}")
     if h.adapter.loop_steps > 1:
@@ -2703,20 +3165,25 @@ def discover_and_verify_circuit(
 
     if isinstance(clean_prompts, (str, bytes)) or isinstance(corrupt_prompts, (str, bytes)):
         raise TypeError("clean_prompts and corrupt_prompts must be sequences of strings, not bare strings")
-    clean_all = list(clean_prompts)
-    corrupt_all = list(corrupt_prompts)
-    if len(clean_all) < 2 or len(clean_all) != len(corrupt_all):
+    clean_raw = list(clean_prompts)
+    corrupt_raw = list(corrupt_prompts)
+    if len(clean_raw) < 2 or len(clean_raw) != len(corrupt_raw):
         raise ValueError(
             f"discover_and_verify_circuit requires at least 2 equal-length prompt pairs "
-            f"(got {len(clean_all)} clean, {len(corrupt_all)} corrupt)"
+            f"(got {len(clean_raw)} clean, {len(corrupt_raw)} corrupt)"
         )
-    if any(not isinstance(p, str) or not p.strip() for p in clean_all + corrupt_all):
+    if any(not isinstance(p, str) or not p.strip() for p in clean_raw + corrupt_raw):
         raise ValueError("all clean_prompts and corrupt_prompts must be non-empty strings")
 
     t_raw = list(target_tokens)
     f_raw = list(foil_tokens)
-    if len(t_raw) != len(clean_all) or len(f_raw) != len(clean_all):
+    if len(t_raw) != len(clean_raw) or len(f_raw) != len(clean_raw):
         raise ValueError("target_tokens and foil_tokens must match the number of prompt pairs")
+
+    # Resolve tokens and freeze effective_positions ONCE across the full dataset before splitting.
+    clean_val, corrupt_val, full_res, eff_pos, warnings = _validate_pair_prompts(
+        h, clean_raw, corrupt_raw, t_raw, f_raw, positions=positions
+    )
 
     attn_layers = _resolve_patch_layers(h, "head", layers)
     if not attn_layers:
@@ -2727,26 +3194,81 @@ def discover_and_verify_circuit(
         raise ValueError(f"k_heads={k_i} exceeds available attention heads ({len(all_heads)})")
     nc_i = int(n_controls)
     seed_i = int(seed)
+
+    uniq_idx, n_dups = _dedup_observation_pairs(clean_val, corrupt_val, full_res)
+    n_uniq = len(uniq_idx)
+    n_tr_u = max(1, min(n_uniq - 1, int(round(n_uniq * float(train_frac))))) if n_uniq >= 2 else 0
+    n_ev_u = n_uniq - n_tr_u
+    is_exploratory = False
+
+    if n_uniq < 4 or n_tr_u < 2 or n_ev_u < 2:
+        if not allow_overlap:
+            raise ValueError(
+                f"discover_and_verify_circuit requires at least 2 unique prompt-pair observations on both TRAIN and "
+                f"EVAL (got {n_uniq} unique out of {len(clean_val)} pair(s), split {n_tr_u}/{n_ev_u}); "
+                "provide at least 4 unique prompt pairs or pass allow_overlap=True for exploratory mode"
+            )
+        is_exploratory = True
+        warnings.append(
+            f"allow_overlap=True with insufficient unique prompt-pair observations ({n_uniq} unique across "
+            f"{len(clean_val)} pair(s)): marking exploratory=True and omitting empirical p-values."
+        )
+        clean_all, corrupt_all, work_res = clean_val, corrupt_val, full_res
+    elif n_dups > 0:
+        if allow_overlap:
+            is_exploratory = True
+            warnings.append(
+                f"allow_overlap=True with {n_dups} duplicate prompt-pair observation(s): "
+                "marking exploratory=True and omitting empirical p-values."
+            )
+            clean_all, corrupt_all, work_res = clean_val, corrupt_val, full_res
+        else:
+            clean_all = [clean_val[i] for i in uniq_idx]
+            corrupt_all = [corrupt_val[i] for i in uniq_idx]
+            work_res = _subset_resolved(full_res, uniq_idx)
+            warnings.append(
+                f"Deduplicated {n_dups} duplicate prompt pair(s) to {n_uniq} unique observation pair(s) "
+                "before TRAIN/EVAL splitting."
+            )
+    else:
+        clean_all, corrupt_all, work_res = clean_val, corrupt_val, full_res
+
     n_total = len(clean_all)
 
     # Disjoint TRAIN / EVAL split using independent RNG streams (split depends ONLY on N and seed -> zero eval leakage)
     ss = np.random.SeedSequence(seed_i)
-    s_split, s_null, s_boot_suff, s_boot_nec = ss.spawn(4)
+    s_split, s_null, s_boot_suff, s_boot_nec, s_tok = ss.spawn(5)
     rng_split = np.random.default_rng(s_split)
     perm = rng_split.permutation(n_total).tolist()
     n_train = max(1, min(n_total - 1, int(round(n_total * float(train_frac)))))
     train_idx = perm[:n_train]
     eval_idx = perm[n_train:]
 
-    # ---- Stage 1: TRAIN discovery (STRICTLY isolated from EVAL prompts, tokens, lengths, and forwards)
-    tr_clean, tr_corrupt, tr_res, tr_pos, tr_warn = _validate_pair_prompts(
-        h,
-        [clean_all[i] for i in train_idx],
-        [corrupt_all[i] for i in train_idx],
-        [t_raw[i] for i in train_idx],
-        [f_raw[i] for i in train_idx],
-        positions=positions,
+    tr_pos = eff_pos
+    ev_pos = eff_pos
+    tr_clean = [clean_all[i] for i in train_idx]
+    tr_corrupt = [corrupt_all[i] for i in train_idx]
+    tr_res = _subset_resolved(work_res, train_idx)
+    ev_clean = [clean_all[i] for i in eval_idx]
+    ev_corrupt = [corrupt_all[i] for i in eval_idx]
+    ev_res = _subset_resolved(work_res, eval_idx)
+
+    uniq_real, t_map_all, f_map_all, null_vocab_draws = _sample_random_vocab_tuples(
+        h.vocab_size,
+        work_res.target_ids,
+        work_res.foil_ids,
+        0 if is_exploratory else nc_i,
+        np.random.default_rng(s_tok),
     )
+    all_cols = sorted(set(uniq_real) | {tok for u in null_vocab_draws for tok in u})
+    col_to_pos = {tok: idx for idx, tok in enumerate(all_cols)}
+    cols_t = torch.tensor(all_cols, dtype=torch.long)
+    tr_tmap = [t_map_all[i] for i in train_idx]
+    tr_fmap = [f_map_all[i] for i in train_idx]
+    ev_tmap = [t_map_all[i] for i in eval_idx]
+    ev_fmap = [f_map_all[i] for i in eval_idx]
+
+    # ---- Stage 1: TRAIN discovery (STRICTLY isolated from EVAL forwards)
     train_sha = _pair_split_sha(tr_clean, tr_corrupt, tr_res.target_ids, tr_res.foil_ids)
     tr_single = _needs_unpadded_single_batches(h, tr_clean) or _needs_unpadded_single_batches(h, tr_corrupt)
     tr_clean_chunks = _build_chunks(h, tr_clean, force_single=tr_single)
@@ -2761,25 +3283,36 @@ def discover_and_verify_circuit(
     tr_gap_valid = abs(tr_gap) >= 1e-9
 
     train_head_scores: dict[tuple[int, int], float] = {}
+    null_token_circuits: list[list[tuple[int, int]]] = []
     if discovery == "atp":
-        tr_deltas, _ = _compute_atp_scores(
+        tr_tid_lists: list[list[int]] = [list(tr_res.target_ids)] + [
+            [ut[m] for m in tr_tmap] for ut in null_vocab_draws
+        ]
+        tr_fid_lists: list[list[int]] = [list(tr_res.foil_ids)] + [
+            [ut[m] for m in tr_fmap] for ut in null_vocab_draws
+        ]
+        atp_multi = _compute_atp_head_scores_multi_vocab(
             h,
             tr_clean_run,
             tr_corrupt_run,
             attn_layers=attn_layers,
-            mlp_layers=(),
             mode="denoise",
             effective_positions=tr_pos,
-            target_ids=tr_res.target_ids,
-            foil_ids=tr_res.foil_ids,
+            target_id_lists=tr_tid_lists,
+            foil_id_lists=tr_fid_lists,
         )
+        tr_deltas = atp_multi[0]
         for L, hd in all_heads:
             d_val = float(tr_deltas[L, hd])
             train_head_scores[(L, hd)] = (d_val / tr_gap) if tr_gap_valid else d_val
+        for idx_b in range(len(null_vocab_draws)):
+            ranked_b = sorted(all_heads, key=lambda c, b=idx_b + 1: (-float(atp_multi[b, c[0], c[1]]), c[0], c[1]))
+            null_token_circuits.append(ranked_b[:k_i])
     else:
         tr_corrupt_ld = float(tr_corrupt_run.per_prompt_ld.mean())
+        tr_head_cols: dict[tuple[int, int], np.ndarray] = {}
         for L, hd in all_heads:
-            per_ld, _ = _eval_patched_units(
+            per_ld, _, h_cols = _eval_patched_units_with_cols(
                 h,
                 tr_corrupt_run,
                 tr_clean_run,
@@ -2789,9 +3322,26 @@ def discover_and_verify_circuit(
                 target_ids=tr_res.target_ids,
                 foil_ids=tr_res.foil_ids,
                 lp_clean=tr_clean_run.logprobs_last,
+                extra_cols=cols_t,
             )
+            assert h_cols is not None
+            tr_head_cols[(L, hd)] = h_cols
             d_val = float(per_ld.mean()) - tr_corrupt_ld
             train_head_scores[(L, hd)] = (d_val / tr_gap) if tr_gap_valid else d_val
+
+        tr_corrupt_cols = tr_corrupt_run.logits_last[:, cols_t].numpy()
+        ar_tr = np.arange(len(tr_tmap), dtype=np.int64)
+        for ut in null_vocab_draws:
+            tr_tc = [col_to_pos[ut[m]] for m in tr_tmap]
+            tr_fc = [col_to_pos[ut[m]] for m in tr_fmap]
+            tr_corr_b = float((tr_corrupt_cols[ar_tr, tr_tc] - tr_corrupt_cols[ar_tr, tr_fc]).mean())
+            scores_b: dict[tuple[int, int], float] = {}
+            for coord in all_heads:
+                h_mat = tr_head_cols[coord]
+                pld_b = float((h_mat[ar_tr, tr_tc] - h_mat[ar_tr, tr_fc]).mean())
+                scores_b[coord] = pld_b - tr_corr_b
+            ranked_b = sorted(all_heads, key=lambda c: (-scores_b[c], c[0], c[1]))
+            null_token_circuits.append(ranked_b[:k_i])
 
     ranked_train = sorted(all_heads, key=lambda c: (-train_head_scores[c], c[0], c[1]))
     chosen_coords = ranked_train[:k_i]
@@ -2800,16 +3350,7 @@ def discover_and_verify_circuit(
         for L, hd in chosen_coords
     ]
 
-    # ---- Stage 2: Disjoint EVAL verification (circuit_entries and TRAIN position policy are now frozen)
-    ev_positions = "last" if tr_pos == "last" else positions
-    ev_clean, ev_corrupt, ev_res, ev_pos, ev_warn = _validate_pair_prompts(
-        h,
-        [clean_all[i] for i in eval_idx],
-        [corrupt_all[i] for i in eval_idx],
-        [t_raw[i] for i in eval_idx],
-        [f_raw[i] for i in eval_idx],
-        positions=ev_positions,
-    )
+    # ---- Stage 2: Disjoint EVAL verification (circuit_entries and position policy are frozen)
     eval_sha = _pair_split_sha(ev_clean, ev_corrupt, ev_res.target_ids, ev_res.foil_ids)
     ev_single = _needs_unpadded_single_batches(h, ev_clean) or _needs_unpadded_single_batches(h, ev_corrupt)
     ev_clean_chunks = _build_chunks(h, ev_clean, force_single=ev_single)
@@ -2829,46 +3370,50 @@ def discover_and_verify_circuit(
     ev_gap_valid = abs(ev_gap) >= 1e-9
     ev_kl_valid = ev_base_kl >= 1e-12
 
-    warnings: list[str] = []
-    for w in tr_warn + ev_warn:
-        if w not in warnings:
-            warnings.append(w)
-    if tr_pos != ev_pos:
-        warnings.append(
-            f"TRAIN resolved effective_positions={tr_pos!r} while EVAL fell back to {ev_pos!r} due to unequal EVAL "
-            "prompt token lengths; pass positions='last' explicitly to enforce identical positions across mixed-length splits."
-        )
     if not ev_gap_valid:
         warnings.append(
             f"EVAL |baseline_gap| = {abs(ev_gap):.3e} < 1e-9; recovery/drop ratios set to None and nulls rank raw deltas."
         )
 
-    def _eval_circuit_pair(coords: Sequence[tuple[int, int]]) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        suff_ld, suff_kl = _eval_patched_units(
-            h,
-            ev_corrupt_run,
-            ev_clean_run,
-            granularity="head",
-            units=coords,
-            effective_positions=ev_pos,
-            target_ids=ev_res.target_ids,
-            foil_ids=ev_res.foil_ids,
-            lp_clean=ev_clean_run.logprobs_last,
-        )
-        nec_ld, nec_kl = _eval_patched_units(
-            h,
-            ev_clean_run,
-            ev_corrupt_run,
-            granularity="head",
-            units=coords,
-            effective_positions=ev_pos,
-            target_ids=ev_res.target_ids,
-            foil_ids=ev_res.foil_ids,
-            lp_clean=ev_clean_run.logprobs_last,
-        )
-        return suff_ld, suff_kl, nec_ld, nec_kl
+    eval_circuit_cache: dict[
+        tuple[tuple[int, int], ...],
+        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+    ] = {}
 
-    suff_ld, suff_kl, nec_ld, nec_kl = _eval_circuit_pair(chosen_coords)
+    def _eval_circuit_pair_cached(
+        coords: Sequence[tuple[int, int]],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        key = tuple(sorted((int(L), int(hd)) for L, hd in coords))
+        if key not in eval_circuit_cache:
+            s_ld, s_kl, s_cols = _eval_patched_units_with_cols(
+                h,
+                ev_corrupt_run,
+                ev_clean_run,
+                granularity="head",
+                units=key,
+                effective_positions=ev_pos,
+                target_ids=ev_res.target_ids,
+                foil_ids=ev_res.foil_ids,
+                lp_clean=ev_clean_run.logprobs_last,
+                extra_cols=cols_t,
+            )
+            n_ld, n_kl, n_cols = _eval_patched_units_with_cols(
+                h,
+                ev_clean_run,
+                ev_corrupt_run,
+                granularity="head",
+                units=key,
+                effective_positions=ev_pos,
+                target_ids=ev_res.target_ids,
+                foil_ids=ev_res.foil_ids,
+                lp_clean=ev_clean_run.logprobs_last,
+                extra_cols=cols_t,
+            )
+            assert s_cols is not None and n_cols is not None
+            eval_circuit_cache[key] = (s_ld, s_kl, s_cols, n_ld, n_kl, n_cols)
+        return eval_circuit_cache[key]
+
+    suff_ld, suff_kl, _, nec_ld, nec_kl, _ = _eval_circuit_pair_cached(chosen_coords)
     per_suff_delta = suff_ld - ev_corrupt_run.per_prompt_ld
     per_nec_delta = ev_clean_run.per_prompt_ld - nec_ld
 
@@ -2890,95 +3435,92 @@ def discover_and_verify_circuit(
         seed=int(s_boot_nec.generate_state(1)[0]),
     )
 
-    # ---- Stage 3: Matched per-layer-cardinality random-circuit null on EVAL
+    # ---- Stage 3: Without-replacement matched random-circuit null + full-pipeline random-vocab null on EVAL
     layer_counts = Counter(L for L, _ in chosen_coords)
-    chosen_by_layer = {L: {hd for L2, hd in chosen_coords if L2 == L} for L in layer_counts}
-    rng_null = np.random.default_rng(s_null)
-    overlap_warned: set[int] = set()
-
-    null_circuit_capacity = 1
-    for L in sorted(layer_counts):
-        cnt = layer_counts[L]
-        nh = h.adapter.n_heads(L)
-        outside_n = nh - len(chosen_by_layer[L])
-        if outside_n >= cnt:
-            null_circuit_capacity *= math.comb(outside_n, cnt)
-        else:
-            need_more = cnt - outside_n
-            null_circuit_capacity *= math.comb(len(chosen_by_layer[L]), need_more)
-
-    sampled_null_circuits: set[tuple[tuple[int, int], ...]] = set()
     ctrl_suff_scores: list[float] = []
     ctrl_nec_scores: list[float] = []
-    for _ in range(nc_i):
-        null_coords: list[tuple[int, int]] = []
-        for L in sorted(layer_counts):
-            cnt = layer_counts[L]
-            nh = h.adapter.n_heads(L)
-            outside = [hd for hd in range(nh) if hd not in chosen_by_layer[L]]
-            if len(outside) >= cnt:
-                picked = [int(x) for x in rng_null.choice(outside, size=cnt, replace=False)]
-            else:
-                if L not in overlap_warned:
-                    overlap_warned.add(L)
-                    warnings.append(
-                        f"Layer {L} has only {len(outside)} head(s) outside the discovered circuit (need {cnt}); "
-                        "matched-cardinality null circuits partially overlap the discovered circuit on that layer."
-                    )
-                need_more = cnt - len(outside)
-                inside = sorted(chosen_by_layer[L])
-                extra = [int(x) for x in rng_null.choice(inside, size=need_more, replace=False)]
-                picked = outside + extra
-            null_coords.extend((L, hd) for hd in sorted(picked))
+    tok_suff_deltas: list[float] = []
+    tok_nec_deltas: list[float] = []
 
-        sampled_null_circuits.add(tuple(sorted(null_coords)))
-        c_sld, _, c_nld, _ = _eval_circuit_pair(null_coords)
-        cs_delta = float((c_sld - ev_corrupt_run.per_prompt_ld).mean())
-        cn_delta = float((ev_clean_run.per_prompt_ld - c_nld).mean())
-        ctrl_suff_scores.append((cs_delta / ev_gap) if ev_gap_valid else cs_delta)
-        ctrl_nec_scores.append((cn_delta / ev_gap) if ev_gap_valid else cn_delta)
-
-    n_unique_null_circuits = len(sampled_null_circuits)
-    if nc_i > 0 and n_unique_null_circuits < nc_i:
-        warnings.append(
-            f"Matched-cardinality null circuit pool collapsed to {n_unique_null_circuits} unique circuit(s) across "
-            f"{nc_i} requested draws (combinatorial pool capacity={null_circuit_capacity}); "
-            "duplicate null circuits reduce effective null resolution."
+    if is_exploratory:
+        n_unique_null_circuits = 0
+        null_circuit_capacity = 0
+        rank_suff: int | None = None
+        rank_nec: int | None = None
+        p_suff_circ: float | None = None
+        p_nec_circ: float | None = None
+        p_suff_tok: float | None = None
+        p_nec_tok: float | None = None
+        p_suff: float | None = None
+        p_nec: float | None = None
+    else:
+        rng_null = np.random.default_rng(s_null)
+        sampled_circuits, null_circuit_capacity = _sample_unique_matched_circuits(
+            h,
+            chosen_coords,
+            nc_i,
+            rng_null,
+            warnings,
+            context_label="discovered circuit",
         )
+        n_unique_null_circuits = len(sampled_circuits)
+        for null_coords in sampled_circuits:
+            c_sld, _, _, c_nld, _, _ = _eval_circuit_pair_cached(null_coords)
+            cs_delta = float((c_sld - ev_corrupt_run.per_prompt_ld).mean())
+            cn_delta = float((ev_clean_run.per_prompt_ld - c_nld).mean())
+            ctrl_suff_scores.append((cs_delta / ev_gap) if ev_gap_valid else cs_delta)
+            ctrl_nec_scores.append((cn_delta / ev_gap) if ev_gap_valid else cn_delta)
 
-    target_suff_stat = ev_suff_rec if ev_suff_rec is not None else ev_suff_delta
-    target_nec_stat = ev_nec_drop if ev_nec_drop is not None else ev_nec_delta
-    rank_suff, p_suff = empirical_p_upper(target_suff_stat, ctrl_suff_scores)
-    rank_nec, p_nec = empirical_p_upper(target_nec_stat, ctrl_nec_scores)
+        ev_clean_cols = ev_clean_run.logits_last[:, cols_t].numpy()
+        ev_corrupt_cols = ev_corrupt_run.logits_last[:, cols_t].numpy()
+        ar_ev = np.arange(len(ev_tmap), dtype=np.int64)
+        for circ_b, ut in zip(null_token_circuits, null_vocab_draws):
+            _, _, s_cols_b, _, _, n_cols_b = _eval_circuit_pair_cached(circ_b)
+            ev_tc = [col_to_pos[ut[m]] for m in ev_tmap]
+            ev_fc = [col_to_pos[ut[m]] for m in ev_fmap]
+            ev_cld_b = float((ev_clean_cols[ar_ev, ev_tc] - ev_clean_cols[ar_ev, ev_fc]).mean())
+            ev_xld_b = float((ev_corrupt_cols[ar_ev, ev_tc] - ev_corrupt_cols[ar_ev, ev_fc]).mean())
+            s_ld_b = float((s_cols_b[ar_ev, ev_tc] - s_cols_b[ar_ev, ev_fc]).mean())
+            n_ld_b = float((n_cols_b[ar_ev, ev_tc] - n_cols_b[ar_ev, ev_fc]).mean())
+            sd_b = s_ld_b - ev_xld_b
+            nd_b = ev_cld_b - n_ld_b
+            _check_finite(sd_b, nd_b)
+            tok_suff_deltas.append(sd_b)
+            tok_nec_deltas.append(nd_b)
+
+        target_suff_stat = ev_suff_rec if ev_suff_rec is not None else ev_suff_delta
+        target_nec_stat = ev_nec_drop if ev_nec_drop is not None else ev_nec_delta
+        r_sc, p_suff_circ = empirical_p_upper(target_suff_stat, ctrl_suff_scores)
+        r_nc, p_nec_circ = empirical_p_upper(target_nec_stat, ctrl_nec_scores)
+        r_st, p_suff_tok = empirical_p_upper(ev_suff_delta, tok_suff_deltas)
+        r_nt, p_nec_tok = empirical_p_upper(ev_nec_delta, tok_nec_deltas)
+        p_suff = max(p_suff_circ, p_suff_tok)
+        p_nec = max(p_nec_circ, p_nec_tok)
+        rank_suff = max(r_sc, r_st)
+        rank_nec = max(r_nc, r_nt)
 
     comp_res = _circuit_compile_check(h, chosen_coords, ev_clean) if compile_check else None
-
-    # Reconstruct full resolved token info in original prompt order for reporting/provenance
-    full_t_ids = [0] * n_total
-    full_f_ids = [0] * n_total
-    full_t_toks = [""] * n_total
-    full_f_toks = [""] * n_total
-    for pos_i, orig_i in enumerate(train_idx):
-        full_t_ids[orig_i] = tr_res.target_ids[pos_i]
-        full_f_ids[orig_i] = tr_res.foil_ids[pos_i]
-        full_t_toks[orig_i] = tr_res.target_tokens[pos_i]
-        full_f_toks[orig_i] = tr_res.foil_tokens[pos_i]
-    for pos_i, orig_i in enumerate(eval_idx):
-        full_t_ids[orig_i] = ev_res.target_ids[pos_i]
-        full_f_ids[orig_i] = ev_res.foil_ids[pos_i]
-        full_t_toks[orig_i] = ev_res.target_tokens[pos_i]
-        full_f_toks[orig_i] = ev_res.foil_tokens[pos_i]
 
     layer_card_str = {f"L{L}": int(layer_counts[L]) for L in sorted(layer_counts)}
     suff_str = "n/a" if ev_suff_rec is None else f"{ev_suff_rec:+.3f}"
     nec_str = "n/a" if ev_nec_drop is None else f"{ev_nec_drop:+.3f}"
-    caveat = (
-        f"Train/eval-split circuit discovery ({discovery}, k_heads={k_i}) over {n_total} prompt pair(s) "
-        f"({n_train} TRAIN / {len(eval_idx)} EVAL) on {h.name} ({h.dtype}). On disjoint EVAL: sufficiency recovery "
-        f"{suff_str} (rank {rank_suff}/{nc_i + 1}, p={p_suff:.3g}), necessity drop {nec_str} "
-        f"(rank {rank_nec}/{nc_i + 1}, p={p_nec:.3g}) against {nc_i} matched per-layer-cardinality random circuits "
-        f"{layer_card_str}. {EXPLORATORY}"
-    )
+    if is_exploratory:
+        caveat = (
+            f"Exploratory circuit discovery ({discovery}, k_heads={k_i}) over {n_total} prompt pair(s) "
+            f"({n_train} TRAIN / {len(eval_idx)} EVAL) on {h.name} ({h.dtype}): sufficiency recovery {suff_str}, "
+            f"necessity drop {nec_str}; empirical p-values are omitted due to allow_overlap=True. {EXPLORATORY}"
+        )
+    else:
+        assert p_suff is not None and p_nec is not None
+        assert p_suff_circ is not None and p_suff_tok is not None
+        assert p_nec_circ is not None and p_nec_tok is not None
+        caveat = (
+            f"Train/eval-split circuit discovery ({discovery}, k_heads={k_i}) over {n_total} prompt pair(s) "
+            f"({n_train} TRAIN / {len(eval_idx)} EVAL) on {h.name} ({h.dtype}). On disjoint EVAL: sufficiency recovery "
+            f"{suff_str} (p={p_suff:.3g}; p_circuits={p_suff_circ:.3g} across {n_unique_null_circuits} unique circuits, "
+            f"p_tokens={p_suff_tok:.3g}), necessity drop {nec_str} (p={p_nec:.3g}; p_circuits={p_nec_circ:.3g}, "
+            f"p_tokens={p_nec_tok:.3g}) for cardinality {layer_card_str}. {EXPLORATORY}"
+        )
 
     return CircuitResult(
         model=h.name,
@@ -2997,10 +3539,10 @@ def discover_and_verify_circuit(
         eval_split_sha256=eval_sha,
         prompts=clean_all,
         corrupt_prompts=corrupt_all,
-        target_ids=full_t_ids,
-        foil_ids=full_f_ids,
-        target_tokens=full_t_toks,
-        foil_tokens=full_f_toks,
+        target_ids=work_res.target_ids,
+        foil_ids=work_res.foil_ids,
+        target_tokens=work_res.target_tokens,
+        foil_tokens=work_res.foil_tokens,
         circuit_heads=circuit_entries,
         layer_cardinality=layer_card_str,
         train_baseline_gap=tr_gap,
@@ -3032,6 +3574,13 @@ def discover_and_verify_circuit(
         preset=preset,
         n_unique_null_circuits=n_unique_null_circuits,
         null_circuit_capacity=null_circuit_capacity,
+        p_sufficiency_vs_random_circuits=p_suff_circ,
+        p_necessity_vs_random_circuits=p_nec_circ,
+        p_sufficiency_vs_random_tokens=p_suff_tok,
+        p_necessity_vs_random_tokens=p_nec_tok,
+        token_null_sufficiency_deltas=tok_suff_deltas,
+        token_null_necessity_deltas=tok_nec_deltas,
+        exploratory=is_exploratory,
     )
 
 
@@ -3106,8 +3655,8 @@ class MediatorAuditResult:
     n_backup_pairs: int
     backup_heads: list[str]
     control_surpluses: list[float]
-    rank_interaction: int
-    p_interaction: float
+    rank_interaction: int | None
+    p_interaction: float | None
     n_controls: int
     seed: int
     warnings: list[str]
@@ -3115,6 +3664,7 @@ class MediatorAuditResult:
     preset: str = "custom"
     n_unique_null_circuits: int = 0
     null_circuit_capacity: int = 0
+    exploratory: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
@@ -3220,18 +3770,22 @@ def mediator_interaction_audit(
     n_controls: int = 19,
     seed: int = 0,
     preset: str = "custom",
+    allow_overlap: bool = False,
 ) -> MediatorAuditResult:
     """Audit multiple-mediator AND/OR interactions and conditional backup-head amplification.
 
     Operationalizes the multiple-mediator identifiability audit:
-      1. If ``heads`` is ``None``, discovers top ``k_heads`` strictly on a disjoint TRAIN split and freezes them before
-         running any EVAL forwards (zero eval leakage). If ``heads`` is explicit, evaluates directly on all prompts.
+      1. Resolves ``positions='auto'`` once across the full validated prompt-pair list and deduplicates unique
+         prompt-pair observations before splitting. If ``heads`` is ``None``, discovers top ``k_heads`` strictly on a
+         disjoint TRAIN split and freezes them before running any EVAL forwards (zero eval leakage). If ``heads`` is
+         explicit, evaluates directly on all unique prompt pairs.
       2. Measures individual marginal effects ``Delta_u``, joint effect ``Delta_joint(C)``, interaction surplus
          ``S = Delta_joint(C) - sum(Delta_u)``, additivity ratio ``Delta_joint(C) / sum(Delta_u)``, and classifies
          ``interaction_regime`` (``"conjunctive_AND"`` | ``"redundant_OR"`` | ``"additive"``).
       3. Evaluates every ordered pair ``(A, B)`` (``k*(k-1)`` pairs) to measure conditional effects
          ``Delta(B | not A)`` vs ``Delta(B | A clean)``, exact backup amplification, and per-pair prompt dispersion.
-      4. Ranks ``|interaction_surplus|`` against ``n_controls`` matched per-layer-cardinality random head sets.
+      4. Ranks ``|interaction_surplus|`` against ``n_controls`` without-replacement matched per-layer-cardinality random
+         head sets.
     """
     if mode not in ("denoise", "noise"):
         raise ValueError(f"mode must be 'denoise' or 'noise', got {mode!r}")
@@ -3241,6 +3795,8 @@ def mediator_interaction_audit(
         raise ValueError(f"n_controls must be an integer >= 0, got {n_controls!r}")
     if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
         raise ValueError(f"seed must be an integer, got {seed!r}")
+    if not isinstance(allow_overlap, bool):
+        raise TypeError(f"allow_overlap must be a bool, got {type(allow_overlap).__name__}")
     if positions not in ("auto", "all", "last"):
         raise ValueError(f"positions must be 'auto', 'all', or 'last', got {positions!r}")
     if h.adapter.loop_steps > 1:
@@ -3248,45 +3804,78 @@ def mediator_interaction_audit(
     if isinstance(clean_prompts, (str, bytes)) or isinstance(corrupt_prompts, (str, bytes)):
         raise TypeError("clean_prompts and corrupt_prompts must be sequences of strings, not bare strings")
 
-    clean_all = list(clean_prompts)
-    corrupt_all = list(corrupt_prompts)
-    if not clean_all or len(clean_all) != len(corrupt_all):
+    clean_raw = list(clean_prompts)
+    corrupt_raw = list(corrupt_prompts)
+    if not clean_raw or len(clean_raw) != len(corrupt_raw):
         raise ValueError(
-            f"clean_prompts ({len(clean_all)}) and corrupt_prompts ({len(corrupt_all)}) must be non-empty and equal length"
+            f"clean_prompts ({len(clean_raw)}) and corrupt_prompts ({len(corrupt_raw)}) must be non-empty and equal length"
         )
-    if any(not isinstance(p, str) or not p.strip() for p in clean_all + corrupt_all):
+    if any(not isinstance(p, str) or not p.strip() for p in clean_raw + corrupt_raw):
         raise ValueError("all clean_prompts and corrupt_prompts must be non-empty strings")
     t_raw = list(target_tokens)
     f_raw = list(foil_tokens)
-    if len(t_raw) != len(clean_all) or len(f_raw) != len(clean_all):
+    if len(t_raw) != len(clean_raw) or len(f_raw) != len(clean_raw):
         raise ValueError("target_tokens and foil_tokens must match the number of prompt pairs")
+
+    # Resolve tokens and freeze effective_positions ONCE across the full dataset before splitting.
+    clean_val, corrupt_val, full_res, eff_pos, warnings = _validate_pair_prompts(
+        h, clean_raw, corrupt_raw, t_raw, f_raw, positions=positions
+    )
 
     nc_i = int(n_controls)
     seed_i = int(seed)
-    n_total = len(clean_all)
     ss = np.random.SeedSequence(seed_i)
     s_split, s_null, s_boot_joint, s_boot_surplus, s_boot_pairs = ss.spawn(5)
 
-    warnings: list[str] = []
     prespecified = heads is not None
+    uniq_idx, n_dups = _dedup_observation_pairs(clean_val, corrupt_val, full_res)
+    n_uniq = len(uniq_idx)
+    is_exploratory = False
 
     if prespecified:
         assert heads is not None
         chosen_coords = _parse_mediator_heads(h, heads)
         k_eff = len(chosen_coords)
+        if n_uniq < 2:
+            if not allow_overlap:
+                raise ValueError(
+                    f"mediator_interaction_audit requires at least 2 unique prompt-pair observations "
+                    f"(got {n_uniq} unique out of {len(clean_val)} pair(s)); "
+                    "remove duplicate pairs or pass allow_overlap=True for exploratory mode"
+                )
+            is_exploratory = True
+            warnings.append(
+                f"allow_overlap=True with only {n_uniq} unique prompt-pair observation(s): "
+                "marking exploratory=True and omitting empirical p-values."
+            )
+            clean_all, corrupt_all, work_res = clean_val, corrupt_val, full_res
+        elif n_dups > 0:
+            if allow_overlap:
+                is_exploratory = True
+                warnings.append(
+                    f"allow_overlap=True with {n_dups} duplicate prompt-pair observation(s): "
+                    "marking exploratory=True and omitting empirical p-values."
+                )
+                clean_all, corrupt_all, work_res = clean_val, corrupt_val, full_res
+            else:
+                clean_all = [clean_val[i] for i in uniq_idx]
+                corrupt_all = [corrupt_val[i] for i in uniq_idx]
+                work_res = _subset_resolved(full_res, uniq_idx)
+                warnings.append(
+                    f"Deduplicated {n_dups} duplicate prompt pair(s) to {n_uniq} unique observation pair(s)."
+                )
+        else:
+            clean_all, corrupt_all, work_res = clean_val, corrupt_val, full_res
+
+        n_total = len(clean_all)
         candidate_entries = [
             CircuitHeadEntry(layer=L, head=hd, ref=f"L{L} H{hd}", train_score=0.0) for L, hd in chosen_coords
         ]
-        ev_clean, ev_corrupt, ev_res, ev_pos, ev_warn = _validate_pair_prompts(
-            h, clean_all, corrupt_all, t_raw, f_raw, positions=positions
-        )
-        warnings.extend(ev_warn)
+        ev_clean, ev_corrupt, ev_res, ev_pos = clean_all, corrupt_all, work_res, eff_pos
         train_sha: str | None = None
         eval_sha = _pair_split_sha(ev_clean, ev_corrupt, ev_res.target_ids, ev_res.foil_ids)
         n_train = 0
         eval_idx = list(range(n_total))
-        train_idx: list[int] = []
-        tr_res: ResolvedTokenPairs | None = None
         eff_train_frac: float | None = None
         eff_discovery = "prespecified"
         eval_head_layers = sorted({L for L, _ in chosen_coords})
@@ -3295,9 +3884,9 @@ def mediator_interaction_audit(
             raise ValueError(f"k_heads must be an integer >= 2 for mediator_interaction_audit, got {k_heads!r}")
         if isinstance(train_frac, bool) or not (isinstance(train_frac, (int, float)) and 0.0 < float(train_frac) < 1.0):
             raise ValueError(f"train_frac must lie strictly in (0, 1), got {train_frac!r}")
-        if n_total < 2:
+        if len(clean_val) < 2:
             raise ValueError(
-                f"mediator_interaction_audit requires at least 2 prompt pairs when heads=None (got {n_total})"
+                f"mediator_interaction_audit requires at least 2 prompt pairs when heads=None (got {len(clean_val)})"
             )
         attn_layers = _resolve_patch_layers(h, "head", layers)
         if not attn_layers:
@@ -3307,21 +3896,57 @@ def mediator_interaction_audit(
         if k_eff > len(all_heads):
             raise ValueError(f"k_heads={k_eff} exceeds available attention heads ({len(all_heads)})")
 
+        n_tr_u = max(1, min(n_uniq - 1, int(round(n_uniq * float(train_frac))))) if n_uniq >= 2 else 0
+        n_ev_u = n_uniq - n_tr_u
+        if n_uniq < 4 or n_tr_u < 2 or n_ev_u < 2:
+            if not allow_overlap:
+                raise ValueError(
+                    f"mediator_interaction_audit requires at least 2 unique prompt-pair observations on both TRAIN and "
+                    f"EVAL when heads=None (got {n_uniq} unique out of {len(clean_val)} pair(s), split {n_tr_u}/{n_ev_u}); "
+                    "provide at least 4 unique prompt pairs or pass allow_overlap=True for exploratory mode"
+                )
+            is_exploratory = True
+            warnings.append(
+                f"allow_overlap=True with insufficient unique prompt-pair observations ({n_uniq} unique across "
+                f"{len(clean_val)} pair(s)): marking exploratory=True and omitting empirical p-values."
+            )
+            clean_all, corrupt_all, work_res = clean_val, corrupt_val, full_res
+        elif n_dups > 0:
+            if allow_overlap:
+                is_exploratory = True
+                warnings.append(
+                    f"allow_overlap=True with {n_dups} duplicate prompt-pair observation(s): "
+                    "marking exploratory=True and omitting empirical p-values."
+                )
+                clean_all, corrupt_all, work_res = clean_val, corrupt_val, full_res
+            else:
+                clean_all = [clean_val[i] for i in uniq_idx]
+                corrupt_all = [corrupt_val[i] for i in uniq_idx]
+                work_res = _subset_resolved(full_res, uniq_idx)
+                warnings.append(
+                    f"Deduplicated {n_dups} duplicate prompt pair(s) to {n_uniq} unique observation pair(s) "
+                    "before TRAIN/EVAL splitting."
+                )
+        else:
+            clean_all, corrupt_all, work_res = clean_val, corrupt_val, full_res
+
+        n_total = len(clean_all)
         rng_split = np.random.default_rng(s_split)
         perm = rng_split.permutation(n_total).tolist()
         n_train = max(1, min(n_total - 1, int(round(n_total * float(train_frac)))))
         train_idx = perm[:n_train]
         eval_idx = perm[n_train:]
 
-        # Stage 1: TRAIN discovery (strictly isolated from EVAL)
-        tr_clean, tr_corrupt, tr_res, tr_pos, tr_warn = _validate_pair_prompts(
-            h,
-            [clean_all[i] for i in train_idx],
-            [corrupt_all[i] for i in train_idx],
-            [t_raw[i] for i in train_idx],
-            [f_raw[i] for i in train_idx],
-            positions=positions,
-        )
+        # Stage 1: TRAIN discovery (strictly isolated from EVAL forwards)
+        tr_pos = eff_pos
+        ev_pos = eff_pos
+        tr_clean = [clean_all[i] for i in train_idx]
+        tr_corrupt = [corrupt_all[i] for i in train_idx]
+        tr_res = _subset_resolved(work_res, train_idx)
+        ev_clean = [clean_all[i] for i in eval_idx]
+        ev_corrupt = [corrupt_all[i] for i in eval_idx]
+        ev_res = _subset_resolved(work_res, eval_idx)
+
         train_sha = _pair_split_sha(tr_clean, tr_corrupt, tr_res.target_ids, tr_res.foil_ids)
         tr_single = _needs_unpadded_single_batches(h, tr_clean) or _needs_unpadded_single_batches(h, tr_corrupt)
         tr_clean_run = _capture_cached_run(
@@ -3374,23 +3999,6 @@ def mediator_interaction_audit(
             for L, hd in chosen_coords
         ]
 
-        ev_positions = "last" if tr_pos == "last" else positions
-        ev_clean, ev_corrupt, ev_res, ev_pos, ev_warn = _validate_pair_prompts(
-            h,
-            [clean_all[i] for i in eval_idx],
-            [corrupt_all[i] for i in eval_idx],
-            [t_raw[i] for i in eval_idx],
-            [f_raw[i] for i in eval_idx],
-            positions=ev_positions,
-        )
-        for w in tr_warn + ev_warn:
-            if w not in warnings:
-                warnings.append(w)
-        if tr_pos != ev_pos:
-            warnings.append(
-                f"TRAIN resolved effective_positions={tr_pos!r} while EVAL fell back to {ev_pos!r} due to unequal EVAL "
-                "prompt token lengths; pass positions='last' explicitly to enforce identical positions across mixed-length splits."
-            )
         eval_sha = _pair_split_sha(ev_clean, ev_corrupt, ev_res.target_ids, ev_res.foil_ids)
         eff_train_frac = float(train_frac)
         eff_discovery = discovery
@@ -3550,86 +4158,33 @@ def mediator_interaction_audit(
     n_backup_pairs = sum(1 for p in pair_entries if p.backup_detected)
     backup_heads = list(dict.fromkeys(p.ref_b for p in pair_entries if p.backup_detected))
 
-    # Stage 3: Matched per-layer-cardinality random head-set null for |interaction_surplus|
+    # Stage 3: Without-replacement matched per-layer-cardinality random head-set null for |interaction_surplus|
     layer_counts = Counter(L for L, _ in chosen_coords)
-    chosen_by_layer = {L: {hd for L2, hd in chosen_coords if L2 == L} for L in layer_counts}
-    rng_null = np.random.default_rng(s_null)
-    overlap_warned: set[int] = set()
-
-    null_circuit_capacity = 1
-    for L in sorted(layer_counts):
-        cnt = layer_counts[L]
-        nh = h.adapter.n_heads(L)
-        outside_n = nh - len(chosen_by_layer[L])
-        if outside_n >= cnt:
-            null_circuit_capacity *= math.comb(outside_n, cnt)
-        else:
-            need_more = cnt - outside_n
-            null_circuit_capacity *= math.comb(len(chosen_by_layer[L]), need_more)
-
-    sampled_null_circuits: set[tuple[tuple[int, int], ...]] = set()
     ctrl_surpluses: list[float] = []
-
-    for _ in range(nc_i):
-        null_coords: list[tuple[int, int]] = []
-        for L in sorted(layer_counts):
-            cnt = layer_counts[L]
-            nh = h.adapter.n_heads(L)
-            outside = [hd for hd in range(nh) if hd not in chosen_by_layer[L]]
-            if len(outside) >= cnt:
-                picked = [int(x) for x in rng_null.choice(outside, size=cnt, replace=False)]
-            else:
-                if L not in overlap_warned:
-                    overlap_warned.add(L)
-                    warnings.append(
-                        f"Layer {L} has only {len(outside)} head(s) outside the candidate set (need {cnt}); "
-                        "matched-cardinality null head sets partially overlap on that layer."
-                    )
-                need_more = cnt - len(outside)
-                inside = sorted(chosen_by_layer[L])
-                extra = [int(x) for x in rng_null.choice(inside, size=need_more, replace=False)]
-                picked = outside + extra
-            null_coords.extend((L, hd) for hd in sorted(picked))
-
-        sampled_null_circuits.add(tuple(sorted(null_coords)))
-        c_marg_sum = sum(float(_per_prompt_delta([c]).mean()) for c in null_coords)
-        c_joint = float(_per_prompt_delta(null_coords).mean())
-        c_surp = float(c_joint - c_marg_sum)
-        _check_finite(c_surp)
-        ctrl_surpluses.append(c_surp)
-
-    n_unique_null_circuits = len(sampled_null_circuits)
-    if nc_i > 0 and n_unique_null_circuits < nc_i:
-        warnings.append(
-            f"Matched-cardinality null head-set pool collapsed to {n_unique_null_circuits} unique set(s) across "
-            f"{nc_i} requested draws (combinatorial pool capacity={null_circuit_capacity}); "
-            "duplicate null draws reduce effective null resolution."
-        )
-
-    rank_int, p_int = empirical_p_upper(abs(interaction_surplus), [abs(s) for s in ctrl_surpluses])
-
-    # Reconstruct full resolved token info in original prompt order
-    if prespecified:
-        full_t_ids = ev_res.target_ids
-        full_f_ids = ev_res.foil_ids
-        full_t_toks = ev_res.target_tokens
-        full_f_toks = ev_res.foil_tokens
+    if is_exploratory:
+        n_unique_null_circuits = 0
+        null_circuit_capacity = 0
+        rank_int: int | None = None
+        p_int: float | None = None
     else:
-        assert tr_res is not None
-        full_t_ids = [0] * n_total
-        full_f_ids = [0] * n_total
-        full_t_toks = [""] * n_total
-        full_f_toks = [""] * n_total
-        for pos_i, orig_i in enumerate(train_idx):
-            full_t_ids[orig_i] = tr_res.target_ids[pos_i]
-            full_f_ids[orig_i] = tr_res.foil_ids[pos_i]
-            full_t_toks[orig_i] = tr_res.target_tokens[pos_i]
-            full_f_toks[orig_i] = tr_res.foil_tokens[pos_i]
-        for pos_i, orig_i in enumerate(eval_idx):
-            full_t_ids[orig_i] = ev_res.target_ids[pos_i]
-            full_f_ids[orig_i] = ev_res.foil_ids[pos_i]
-            full_t_toks[orig_i] = ev_res.target_tokens[pos_i]
-            full_f_toks[orig_i] = ev_res.foil_tokens[pos_i]
+        rng_null = np.random.default_rng(s_null)
+        sampled_circuits, null_circuit_capacity = _sample_unique_matched_circuits(
+            h,
+            chosen_coords,
+            nc_i,
+            rng_null,
+            warnings,
+            context_label="candidate set",
+        )
+        n_unique_null_circuits = len(sampled_circuits)
+        for null_coords in sampled_circuits:
+            c_marg_sum = sum(float(_per_prompt_delta([c]).mean()) for c in null_coords)
+            c_joint = float(_per_prompt_delta(null_coords).mean())
+            c_surp = float(c_joint - c_marg_sum)
+            _check_finite(c_surp)
+            ctrl_surpluses.append(c_surp)
+
+        rank_int, p_int = empirical_p_upper(abs(interaction_surplus), [abs(s) for s in ctrl_surpluses])
 
     layer_card_str = {f"L{L}": int(layer_counts[L]) for L in sorted(layer_counts)}
     ratio_str = "n/a" if additivity_ratio is None else f"{additivity_ratio:.3f}"
@@ -3638,13 +4193,24 @@ def mediator_interaction_audit(
         if prespecified
         else f"{eff_discovery}-discovered top {k_eff} head(s) ({n_train} TRAIN / {len(eval_idx)} EVAL)"
     )
-    caveat = (
-        f"Multiple-mediator interaction audit ({mode}, {split_note}) on {h.name} ({h.dtype}). "
-        f"Joint effect {joint_effect:+.4g} vs sum of marginals {sum_of_marginals:+.4g} -> interaction surplus "
-        f"{interaction_surplus:+.4g} (additivity ratio {ratio_str}, regime={interaction_regime}; "
-        f"|surplus| rank {rank_int}/{nc_i + 1}, p={p_int:.3g} vs {nc_i} matched random head sets {layer_card_str}). "
-        f"Backup pairs detected: {n_backup_pairs}/{len(pair_entries)}. {EXPLORATORY}"
-    )
+    if is_exploratory:
+        caveat = (
+            f"Exploratory multiple-mediator interaction audit ({mode}, {split_note}) on {h.name} ({h.dtype}). "
+            f"Joint effect {joint_effect:+.4g} vs sum of marginals {sum_of_marginals:+.4g} -> interaction surplus "
+            f"{interaction_surplus:+.4g} (additivity ratio {ratio_str}, regime={interaction_regime}); "
+            f"empirical p-values are omitted due to allow_overlap=True. "
+            f"Backup pairs detected: {n_backup_pairs}/{len(pair_entries)}. {EXPLORATORY}"
+        )
+    else:
+        assert p_int is not None
+        caveat = (
+            f"Multiple-mediator interaction audit ({mode}, {split_note}) on {h.name} ({h.dtype}). "
+            f"Joint effect {joint_effect:+.4g} vs sum of marginals {sum_of_marginals:+.4g} -> interaction surplus "
+            f"{interaction_surplus:+.4g} (additivity ratio {ratio_str}, regime={interaction_regime}; "
+            f"|surplus| rank {rank_int}/{n_unique_null_circuits + 1}, p={p_int:.3g} vs {n_unique_null_circuits} "
+            f"unique matched random head sets {layer_card_str}). "
+            f"Backup pairs detected: {n_backup_pairs}/{len(pair_entries)}. {EXPLORATORY}"
+        )
 
     return MediatorAuditResult(
         model=h.name,
@@ -3664,10 +4230,10 @@ def mediator_interaction_audit(
         eval_split_sha256=eval_sha,
         prompts=clean_all,
         corrupt_prompts=corrupt_all,
-        target_ids=full_t_ids,
-        foil_ids=full_f_ids,
-        target_tokens=full_t_toks,
-        foil_tokens=full_f_toks,
+        target_ids=work_res.target_ids,
+        foil_ids=work_res.foil_ids,
+        target_tokens=work_res.target_tokens,
+        foil_tokens=work_res.foil_tokens,
         candidate_heads=candidate_entries,
         layer_cardinality=layer_card_str,
         clean_logit_diff=ev_clean_ld,
@@ -3698,4 +4264,5 @@ def mediator_interaction_audit(
         preset=preset,
         n_unique_null_circuits=n_unique_null_circuits,
         null_circuit_capacity=null_circuit_capacity,
+        exploratory=is_exploratory,
     )

@@ -409,29 +409,42 @@ rotation from genuine late computation.
 - **Null-calibrated activation patching (`activation_patching`, `--mode denoise | noise`):** runs counterfactual
   denoising (patching clean into corrupt) or noising (corrupt into clean) across attention heads, MLPs, or residual
   streams (`--granularity head | mlp | resid`) with a single frozen patch-position policy (`positions="auto"` resolved
-  once before any split). When `split_inference=True` (default), `len(prompts) >= 4`, and `n_controls > 0`, prompt pairs
-  are split 50/50 deterministically via `SeedSequence(seed)` into disjoint TRAIN (component discovery/ranking) and EVAL
-  (non-circular evaluation of the `top_k` pre-selected components against `n_controls` matched-layer unselected
-  controls, falling back to cross-layer unselected controls with an explicit warning when the same-layer pool is
-  smaller), reporting `train_effect`, `eval_effect`, prompt-level 95% bootstrap CIs, `empirical_p_upper` `p_raw`, and
-  step-down `holm_bonferroni` `p_holm` across the `top_k` pre-selected hypotheses (`inference_mode="split_train_eval"`).
-  When `split_inference=False`, `len(prompts) < 4`, or `n_controls == 0`, runs in `exploratory_no_split` mode and omits
-  empirical p-values (`p_raw=None`, `p_holm=None`, `significant=False`) with an explicit warning rather than emitting
-  circular in-sample p-values.
+  once across the full dataset before any split) and strict unique-observation deduplication (`(clean, corrupt,
+  target_id, foil_id)`). When `split_inference=True` (default), at least 4 unique prompt-pair observations exist (`>= 2`
+  per split; duplicate collapse raises `ValueError` unless `allow_overlap=True`, which marks `exploratory=True` and omits
+  p-values), and `n_controls > 0`, prompt pairs are split 50/50 deterministically via `SeedSequence(seed)` into disjoint
+  TRAIN (component discovery/ranking) and EVAL sets. Each pre-selected `top_k` component is calibrated via conservative
+  intersection-union `p_raw = max(p_localization_raw, p_task_raw)`: `p_localization_raw` ranks the component on EVAL
+  against `n_controls` matched-layer unselected controls (falling back to cross-layer unselected controls with a warning
+  when the same-layer pool is smaller), while `p_task_raw` repeats the full `TRAIN argmax -> EVAL raw signed delta`
+  pipeline across `n_controls` random-vocabulary equivalence-class tuples `U^(b)` (preserving exact target/foil token
+  repetition classes with zero extra forward passes via column slicing), preventing random-weight head heterogeneity from
+  producing false positives. Reports `train_effect`, `eval_effect`, `p_localization_raw`, `p_task_raw`, `p_raw`,
+  step-down `holm_bonferroni` `p_holm` across `top_k`, and 95% bootstrap CIs (`inference_mode="split_train_eval"`). When
+  `split_inference=False`, `< 4` unique pairs are supplied (`allow_overlap=True`), or `n_controls == 0`, runs in
+  `exploratory_no_split` mode (`exploratory=True`, `p_raw=None`, `p_holm=None`, `significant=False`).
 - **Attribution Patching with faithfulness verification (`attribution_patching`, `--mode atp`):** computes first-order
   linearized head and MLP attributions in O(2) forwards + O(1) backward using zero-parameter-grad `torch.autograd.grad`,
   then verifies the top-`k` heads plus matched random controls against exact causal patching and reports empirical
   faithfulness (`faithfulness_spearman_rho`, `faithfulness_pearson_r`, `faithfulness_max_abs_err`, and gate
   `faithfulness_passed = rho >= 0.7`).
-- **Disjoint train/eval circuit discovery (`discover_and_verify_circuit`, `--mode circuit`):** partitions prompt pairs
-  deterministically into disjoint TRAIN and EVAL splits (`train_split_sha256`, `eval_split_sha256`), freezes the top-`k`
-  heads strictly on TRAIN, evaluates sufficiency recovery and necessity drop on EVAL with 95% bootstrap CIs, ranks
-  against `n_controls` random circuits matched to the exact per-layer head cardinality, and optionally verifies
+- **Disjoint train/eval circuit discovery (`discover_and_verify_circuit`, `--mode circuit`):** resolves
+  `positions="auto"` once across the full validated pair list (`train_effective_positions == eval_effective_positions`),
+  deduplicates unique prompt-pair observations (`>= 2` unique pairs required on both TRAIN and EVAL unless
+  `allow_overlap=True`), partitions pairs deterministically (`train_split_sha256`, `eval_split_sha256`), freezes the
+  top-`k` heads strictly on TRAIN, and evaluates sufficiency recovery and necessity drop on disjoint EVAL with 95%
+  bootstrap CIs. Calibrates via intersection-union `p_sufficiency = max(p_sufficiency_vs_random_circuits,
+  p_sufficiency_vs_random_tokens)` and `p_necessity = max(p_necessity_vs_random_circuits, p_necessity_vs_random_tokens)`:
+  random circuits are sampled strictly **without replacement** up to `min(n_controls, null_circuit_capacity)` unique
+  matched-per-layer-cardinality circuits, and random-token nulls repeat the full `TRAIN discovery -> EVAL raw signed
+  sufficiency/necessity delta` pipeline on `n_controls` random-vocabulary equivalence-class tuples. Optionally verifies
   multi-layer compiled `o_proj` parity (`--compile-check`).
-- **Multiple-mediator & backup-head audit (`mediator_interaction_audit`, `--mode mediators`):** compares the joint
-  circuit causal effect against the sum of marginal single-head effects (`interaction_surplus`, `additivity_ratio`,
-  `interaction_regime`), ranks `|interaction_surplus|` against matched random-circuit nulls, and computes the pairwise
-  conditional amplification matrix `Delta(B | !A)` vs. `Delta(B)` (`backup_amplification`, `backup_detected`).
+- **Multiple-mediator & backup-head audit (`mediator_interaction_audit`, `--mode mediators`):** freezes `positions="auto"`
+  across all pairs, deduplicates unique prompt-pair observations before splitting, compares the joint circuit causal
+  effect against the sum of marginal single-head effects (`interaction_surplus`, `additivity_ratio`,
+  `interaction_regime`), ranks `|interaction_surplus|` against without-replacement matched random-circuit nulls
+  (exploratory interaction test), and computes the pairwise conditional amplification matrix `Delta(B | !A)` vs.
+  `Delta(B)` (`backup_amplification`, `backup_detected`).
 
 ## 14. Features: 4-axis LRH, 5-axis SAE audit & 4-way basis showdown (`assay features`; `assay.analysis.features`)
 

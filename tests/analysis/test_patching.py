@@ -307,27 +307,71 @@ def test_attribution_patching_exact_final_layer_and_low_faithfulness_warning():
     json.dumps(res_deg.to_dict(), allow_nan=False)
 
 
-def _make_planted_head_model(target_layer: int = 1, target_head: int = 2):
-    """Construct a tiny qwen3 model where only ``(target_layer, target_head)`` carries the clean/corrupt signal."""
-    h = tiny_model("qwen3", seed=7, n_layers=2, d_model=32, d_mlp=64, dtype="float64")
+def _make_planted_head_model(
+    target_layer: int = 1,
+    target_head: int = 2,
+    *,
+    n_heads: int = 4,
+    target_tok: str = "A",
+    foil_tok: str = "B",
+):
+    """Construct a tiny qwen3 model where only ``(target_layer, target_head)`` carries the task-specific signal."""
+    hd = 8
+    d_model = n_heads * hd
+    n_kv = min(4, n_heads)
+    h = tiny_model(
+        "qwen3",
+        seed=7,
+        n_layers=2,
+        d_model=d_model,
+        d_mlp=2 * d_model,
+        dtype="float64",
+        num_attention_heads=n_heads,
+        num_key_value_heads=n_kv,
+        head_dim=hd,
+    )
+    tid = h.tokenizer.encode(target_tok, add_special_tokens=False)[0]
+    fid = h.tokenizer.encode(foil_tok, add_special_tokens=False)[0]
+    x_id = h.tokenizer.encode("X", add_special_tokens=False)[0]
+    y_id = h.tokenizer.encode("Y", add_special_tokens=False)[0]
+
     with torch.no_grad():
+        emb = h.adapter.embed().weight
+        lm = h.adapter.lm_head()
+        if lm.weight.data_ptr() == emb.data_ptr():
+            lm.weight = torch.nn.Parameter(lm.weight.detach().clone())
+
+        # Embed clean/corrupt cue tokens orthogonally along e_1 so target_head reads them cleanly
+        emb[:, 1] = 0.0
+        emb[x_id, 1] = 3.0
+        emb[y_id, 1] = -3.0
+
         for L in range(h.n_layers):
             h.adapter.down_proj(L).weight.zero_()
             wo = h.w_o(L)
-            if L != target_layer:
-                wo.zero_()
-            else:
-                hd = h.head_dim
-                saved_head = wo[:, target_head * hd : (target_head + 1) * hd].clone()
-                wo.zero_()
-                # Plant strong, clean signal exclusively in target_head
-                wo[:, target_head * hd : (target_head + 1) * hd].copy_(saved_head * 2.0)
+            wo.zero_()
+            if L == target_layer:
+                attn_l = h.adapter.attn(L)
+                v_w = attn_l.v_proj.weight
+                v_w.zero_()
+                for kv in range(n_kv):
+                    v_w[kv * hd, 1] = 1.0
+                # Plant strong write exclusively in target_head along e_0
+                wo[0, target_head * hd] = 6.0
+
+        # Align target/foil unembedding contrast with target_head's write channel e_0
+        lm.weight.mul_(0.02)
+        lm.weight[tid].zero_()
+        lm.weight[fid].zero_()
+        lm.weight[tid, 0] = 6.0
+        lm.weight[fid, 0] = -6.0
     return h
 
 
 @pytest.mark.parametrize("discovery", ("atp", "exact"))
 def test_discover_and_verify_circuit_planted_head_recovery_and_zero_eval_leakage(discovery: str):
-    h = _make_planted_head_model(target_layer=1, target_head=2)
+    # 20 heads on layer 1 -> 19 outside heads so without-replacement null capacity == 19
+    h = _make_planted_head_model(target_layer=1, target_head=2, n_heads=20)
     clean = [f"item {i} X ->" for i in range(8)]
     corrupt = [f"item {i} Y ->" for i in range(8)]
     targets = ["A"] * 8
@@ -352,18 +396,24 @@ def test_discover_and_verify_circuit_planted_head_recovery_and_zero_eval_leakage
     assert count_hooks(h) == hooks_before
     assert full_weights_sha256(h) == sha_before
     assert res.patch_mode == "circuit" and res.discovery == discovery
+    assert res.exploratory is False
     assert res.n_train == 4 and res.n_eval == 4
     assert len(res.circuit_heads) == 1
     assert (res.circuit_heads[0].layer, res.circuit_heads[0].head) == (1, 2)
     assert res.circuit_heads[0].ref == "L1 H2"
     assert res.layer_cardinality == {"L1": 1}
+    assert res.n_unique_null_circuits == 19 and res.null_circuit_capacity == 19
 
-    # Exact planted-circuit sufficiency, necessity, and matched-null significance
+    # Exact planted-circuit sufficiency, necessity, and dual circuit + token null significance
     assert res.eval_sufficiency_recovery is not None and res.eval_sufficiency_recovery > 0.9
     assert res.eval_necessity_drop is not None and res.eval_necessity_drop > 0.9
     assert res.rank_sufficiency == 1
+    assert res.p_sufficiency_vs_random_circuits == pytest.approx(1.0 / 20.0, abs=1e-12)
+    assert res.p_sufficiency_vs_random_tokens == pytest.approx(1.0 / 20.0, abs=1e-12)
     assert res.p_sufficiency == pytest.approx(1.0 / 20.0, abs=1e-12)
     assert res.rank_necessity == 1
+    assert res.p_necessity_vs_random_circuits == pytest.approx(1.0 / 20.0, abs=1e-12)
+    assert res.p_necessity_vs_random_tokens == pytest.approx(1.0 / 20.0, abs=1e-12)
     assert res.p_necessity == pytest.approx(1.0 / 20.0, abs=1e-12)
     assert res.eval_sufficiency_ci_95[0] <= res.eval_sufficiency_ci_95[1]
     assert res.eval_necessity_ci_95[0] <= res.eval_necessity_ci_95[1]
@@ -375,11 +425,11 @@ def test_discover_and_verify_circuit_planted_head_recovery_and_zero_eval_leakage
     assert res.compile_check.max_abs_diff < 1e-11
     json.dumps(res.to_dict(), allow_nan=False)
 
-    # Zero eval leakage proof: mutating ONLY EVAL prompts leaves discovered circuit & TRAIN split bit-identical
-    perm = np.random.default_rng(np.random.SeedSequence(0).spawn(4)[0]).permutation(8).tolist()
+    # Zero eval leakage proof: mutating ONLY EVAL prompts (same alignment policy) leaves discovered circuit & TRAIN split bit-identical
+    perm = np.random.default_rng(np.random.SeedSequence(0).spawn(5)[0]).permutation(8).tolist()
     eval_idx = set(perm[4:])
-    clean_mut = [f"completely different eval text {i} ZZZ ->" if i in eval_idx else clean[i] for i in range(8)]
-    corrupt_mut = [f"short {i} Q" if i in eval_idx else corrupt[i] for i in range(8)]
+    clean_mut = [f"completely new eval {i} X ->" if i in eval_idx else clean[i] for i in range(8)]
+    corrupt_mut = [f"completely new eval {i} Y ->" if i in eval_idx else corrupt[i] for i in range(8)]
     targets_mut = ["C" if i in eval_idx else targets[i] for i in range(8)]
     foils_mut = ["D" if i in eval_idx else foils[i] for i in range(8)]
 
@@ -421,8 +471,10 @@ def test_discover_and_verify_circuit_multilayer_compile_check_on_preset():
     )
     assert count_hooks(h) == hooks_before
     assert sum(res.layer_cardinality.values()) == 3
-    assert len(res.control_sufficiency_scores) == 5
-    assert len(res.control_necessity_scores) == 5
+    assert len(res.control_sufficiency_scores) == res.n_unique_null_circuits == min(5, res.null_circuit_capacity)
+    assert len(res.control_necessity_scores) == res.n_unique_null_circuits == min(5, res.null_circuit_capacity)
+    assert len(res.token_null_sufficiency_deltas) == 5
+    assert len(res.token_null_necessity_deltas) == 5
     assert res.compile_check is not None
     assert res.compile_check.equal is True and res.compile_check.restored is True
     assert res.compile_check.max_abs_diff < 1e-11
@@ -584,7 +636,17 @@ def _make_planted_redundant_or_model(target_tok: str = "A", foil_tok: str = "B")
     on corrupt prompts (containing 'Y'), neither writes along e_0. Final RMSNorm saturates e_0 / sqrt(e_0^2 + eps^2)
     so knocking out either head alone barely changes the logit diff, while knocking out both collapses it.
     """
-    h = tiny_model("qwen3", seed=11, n_layers=2, d_model=32, d_mlp=64, dtype="float64")
+    h = tiny_model(
+        "qwen3",
+        seed=11,
+        n_layers=2,
+        d_model=64,
+        d_mlp=128,
+        dtype="float64",
+        num_attention_heads=8,
+        num_key_value_heads=4,
+        head_dim=8,
+    )
     tid = h.tokenizer.encode(target_tok, add_special_tokens=False)[0]
     fid = h.tokenizer.encode(foil_tok, add_special_tokens=False)[0]
     x_id = h.tokenizer.encode("X", add_special_tokens=False)[0]
@@ -779,18 +841,18 @@ def test_mediator_interaction_audit_train_eval_split_and_zero_eval_leakage():
     assert res.train_split_sha256 is not None and res.train_split_sha256 != res.eval_split_sha256
     assert len(res.candidate_heads) == 3
     assert len(res.pair_matrix) == 6  # 3 * 2 ordered pairs
-    assert len(res.control_surpluses) == 5
-    assert 0.0 < res.p_interaction <= 1.0
+    assert len(res.control_surpluses) == res.n_unique_null_circuits == min(5, res.null_circuit_capacity)
+    assert res.p_interaction is not None and 0.0 < res.p_interaction <= 1.0
     assert res.joint_effect_ci_95[0] <= res.joint_effect_ci_95[1]
     assert res.surplus_ci_95[0] <= res.surplus_ci_95[1]
     assert 0.0 <= res.joint_sign_consistency <= 1.0
     json.dumps(res.to_dict(), allow_nan=False)
 
-    # Zero eval leakage: mutating ONLY eval prompts leaves TRAIN split & candidate_heads bit-identical
+    # Zero eval leakage: mutating ONLY eval prompt contents (same alignment policy) leaves TRAIN split & candidate_heads bit-identical
     perm = np.random.default_rng(np.random.SeedSequence(4).spawn(5)[0]).permutation(8).tolist()
     eval_idx = set(perm[4:])
-    clean_mut = [f"completely mutated eval prompt {i}" if i in eval_idx else clean[i] for i in range(8)]
-    corrupt_mut = [f"short mut {i}" if i in eval_idx else corrupt[i] for i in range(8)]
+    clean_mut = [f"mutated eval clean text {i}" if i in eval_idx else clean[i] for i in range(8)]
+    corrupt_mut = [f"mutated eval dirty text {i}" if i in eval_idx else corrupt[i] for i in range(8)]
     res_mut = mediator_interaction_audit(
         h,
         clean_mut,
@@ -903,33 +965,47 @@ def test_activation_patching_exploratory_no_split_omits_p_values():
 
 
 def test_frozen_patch_position_policy_across_train_eval():
-    """positions='auto' must never apply 'last' on TRAIN and 'all' on EVAL."""
+    """positions='auto' must resolve ONCE across the full pair list so train_effective_positions == eval_effective_positions."""
     h = tiny_model("qwen3", seed=1, n_layers=2, d_model=32, d_mlp=64, dtype="float32")
-    # Build 6 prompt pairs where ONLY the TRAIN pairs have unequal length for seed=0 split
-    perm = np.random.default_rng(np.random.SeedSequence(0).spawn(4)[0]).permutation(6).tolist()
+    perm = np.random.default_rng(np.random.SeedSequence(0).spawn(5)[0]).permutation(6).tolist()
     train_set = set(perm[:3])
-    clean = [f"short {i} X" if i in train_set else f"same len {i} X" for i in range(6)]
-    corrupt = [f"much longer corrupt {i} Y" if i in train_set else f"same len {i} Y" for i in range(6)]
+
+    # Case 1: ONLY TRAIN pairs have unequal length -> both TRAIN and EVAL use 'last'
+    clean_tr_uneq = [f"short {i} X" if i in train_set else f"same len {i} X" for i in range(6)]
+    corrupt_tr_uneq = [f"much longer corrupt {i} Y" if i in train_set else f"same len {i} Y" for i in range(6)]
     targets = ["A"] * 6
     foils = ["B"] * 6
 
     cir = discover_and_verify_circuit(
-        h, clean, corrupt, targets, foils, k_heads=2, train_frac=0.5, n_controls=3, seed=0, positions="auto"
+        h, clean_tr_uneq, corrupt_tr_uneq, targets, foils, k_heads=2, train_frac=0.5, n_controls=3, seed=0, positions="auto"
     )
     assert cir.train_effective_positions == "last"
     assert cir.eval_effective_positions == "last"
 
+    # Case 2: ALL TRAIN pairs have equal length, ONLY EVAL has unequal length -> BOTH TRAIN and EVAL still use 'last'!
+    clean_ev_uneq = [f"same len {i} X" if i in train_set else f"short {i} X" for i in range(6)]
+    corrupt_ev_uneq = [f"same len {i} Y" if i in train_set else f"much longer eval corrupt {i} Y" for i in range(6)]
+    cir_ev = discover_and_verify_circuit(
+        h, clean_ev_uneq, corrupt_ev_uneq, targets, foils, k_heads=2, train_frac=0.5, n_controls=3, seed=0, positions="auto"
+    )
+    assert cir_ev.train_effective_positions == cir_ev.eval_effective_positions == "last"
+
+    med_ev = mediator_interaction_audit(
+        h, clean_ev_uneq, corrupt_ev_uneq, targets, foils, heads=None, k_heads=2, train_frac=0.5, n_controls=3, seed=0, positions="auto"
+    )
+    assert med_ev.effective_positions == "last"
+
     ap = activation_patching(
-        h, clean, corrupt, targets, foils, top_k=2, n_controls=3, seed=0, positions="auto"
+        h, clean_ev_uneq, corrupt_ev_uneq, targets, foils, top_k=2, n_controls=3, seed=0, positions="auto"
     )
     assert ap.inference_mode == "split_train_eval"
     assert ap.effective_positions == "last"
 
 
 def test_circuit_collapsed_null_pool_warning_and_unique_count():
-    """When combinatorial null capacity < n_controls, emit an explicit warning and record n_unique_null_circuits."""
-    h = _make_planted_head_model(target_layer=1, target_head=2)
-    # 2 layers x 4 heads; k_heads=1 on L1 leaves only 3 outside heads -> capacity C(3, 1) = 3 < n_controls=19!
+    """When combinatorial null capacity < n_controls, sample strictly without replacement (never fake p=1/40 on 3 circuits)."""
+    h = _make_planted_head_model(target_layer=1, target_head=2, n_heads=4)
+    # 2 layers x 4 heads; k_heads=1 on L1 leaves only 3 outside heads -> capacity C(3, 1) = 3 < n_controls=39!
     clean = [f"item {i} X ->" for i in range(8)]
     corrupt = [f"item {i} Y ->" for i in range(8)]
     res = discover_and_verify_circuit(
@@ -941,17 +1017,145 @@ def test_circuit_collapsed_null_pool_warning_and_unique_count():
         k_heads=1,
         train_frac=0.5,
         discovery="atp",
-        n_controls=19,
+        n_controls=39,
         seed=0,
     )
     assert res.null_circuit_capacity == 3
-    assert 1 <= res.n_unique_null_circuits <= 3
-    assert res.n_unique_null_circuits < res.n_controls
-    assert any("collapsed" in w and "unique circuit" in w for w in res.warnings)
+    assert res.n_unique_null_circuits == 3
+    assert len(res.control_sufficiency_scores) == 3
+    assert len(res.control_necessity_scores) == 3
+    assert res.p_sufficiency_vs_random_circuits is not None and res.p_sufficiency_vs_random_circuits >= 0.25
+    assert res.p_necessity_vs_random_circuits is not None and res.p_necessity_vs_random_circuits >= 0.25
+    assert res.p_sufficiency is not None and res.p_sufficiency >= 0.25
+    assert res.p_necessity is not None and res.p_necessity >= 0.25
+    assert any("collapsed" in w and "without replacement" in w for w in res.warnings)
     d = res.to_dict()
-    assert d["n_unique_null_circuits"] == res.n_unique_null_circuits
+    assert d["n_unique_null_circuits"] == 3
     assert d["null_circuit_capacity"] == 3
     json.dumps(d, allow_nan=False)
+
+
+def test_duplicate_prompt_pairs_rejected_unless_allow_overlap():
+    """Repeated identical observations [pair0]*8 must raise ValueError unless allow_overlap=True (which forces exploratory=True and None p-values)."""
+    h = tiny_model("qwen3", seed=2, n_layers=2, d_model=32, d_mlp=64, dtype="float32")
+    s = get_patching_preset("syntax")
+    dup_clean = [s["clean_prompts"][0]] * 8
+    dup_corrupt = [s["corrupt_prompts"][0]] * 8
+    dup_targets = [s["targets"][0]] * 8
+    dup_foils = [s["foils"][0]] * 8
+
+    with pytest.raises(ValueError, match="unique"):
+        activation_patching(h, dup_clean, dup_corrupt, dup_targets, dup_foils, top_k=1, n_controls=5, seed=0)
+    with pytest.raises(ValueError, match="unique"):
+        discover_and_verify_circuit(h, dup_clean, dup_corrupt, dup_targets, dup_foils, k_heads=2, n_controls=5, seed=0)
+    with pytest.raises(ValueError, match="unique"):
+        mediator_interaction_audit(h, dup_clean, dup_corrupt, dup_targets, dup_foils, heads=None, k_heads=2, n_controls=5, seed=0)
+    with pytest.raises(ValueError, match="unique"):
+        mediator_interaction_audit(h, dup_clean, dup_corrupt, dup_targets, dup_foils, heads=[(0, 0), (0, 1)], n_controls=5, seed=0)
+
+    ap_ov = activation_patching(
+        h, dup_clean, dup_corrupt, dup_targets, dup_foils, top_k=1, n_controls=5, seed=0, allow_overlap=True
+    )
+    assert ap_ov.exploratory is True
+    assert ap_ov.max_stat_p is None and ap_ov.max_stat_p_holm is None and ap_ov.significant is False
+    assert all(
+        c.p_raw is None and c.p_holm is None and c.p_localization_raw is None and c.p_task_raw is None
+        for c in ap_ov.top_components
+    )
+    assert any("allow_overlap=True" in w for w in ap_ov.warnings)
+
+    cir_ov = discover_and_verify_circuit(
+        h, dup_clean, dup_corrupt, dup_targets, dup_foils, k_heads=2, n_controls=5, seed=0, allow_overlap=True
+    )
+    assert cir_ov.exploratory is True
+    assert cir_ov.p_sufficiency is None and cir_ov.p_necessity is None
+    assert cir_ov.p_sufficiency_vs_random_circuits is None and cir_ov.p_sufficiency_vs_random_tokens is None
+    assert cir_ov.p_necessity_vs_random_circuits is None and cir_ov.p_necessity_vs_random_tokens is None
+    assert any("allow_overlap=True" in w for w in cir_ov.warnings)
+
+    med_ov = mediator_interaction_audit(
+        h, dup_clean, dup_corrupt, dup_targets, dup_foils, heads=None, k_heads=2, n_controls=5, seed=0, allow_overlap=True
+    )
+    assert med_ov.exploratory is True
+    assert med_ov.p_interaction is None and med_ov.rank_interaction is None
+    assert any("allow_overlap=True" in w for w in med_ov.warnings)
+
+
+@pytest.mark.parametrize("preset_name", ("ioi", "syntax"))
+def test_activation_patching_60seed_ioi_and_syntax_random_weight_calibration(preset_name: str):
+    """60-seed random-weight Monte Carlo (seeds 60..119) on full IOI & Syntax presets stays <= 0.10 FPR."""
+    preset = get_patching_preset(preset_name)
+    p_vals: list[float] = []
+    for seed in range(60, 120):
+        h = tiny_model("qwen3", seed=seed, n_layers=5, d_model=16, d_mlp=32, dtype="float32")
+        res = activation_patching(
+            h,
+            preset["clean_prompts"],
+            preset["corrupt_prompts"],
+            preset["targets"],
+            preset["foils"],
+            mode="denoise",
+            granularity="head",
+            top_k=1,
+            n_controls=19,
+            seed=seed,
+            preset=preset_name,
+        )
+        assert res.inference_mode == "split_train_eval" and res.exploratory is False
+        best = res.top_components[0]
+        assert best.p_localization_raw is not None and best.p_task_raw is not None
+        assert best.p_raw == pytest.approx(max(best.p_localization_raw, best.p_task_raw), abs=1e-15)
+        assert res.max_stat_p == best.p_raw
+        p_vals.append(float(res.max_stat_p))
+
+    fpr = sum(1 for p in p_vals if p <= 0.05 + 1e-12) / len(p_vals)
+    assert fpr <= 0.10, f"activation_patching ({preset_name}, seeds 60..119) empirical FPR={fpr:.3f} > 0.10"
+
+
+def test_discover_and_verify_circuit_40seed_syntax_random_weight_calibration():
+    """40-seed random-weight Monte Carlo (seeds 60..99, 2L x 16H Qwen3) on Syntax stays <= 0.10 joint pass rate."""
+    syntax = get_patching_preset("syntax")
+    joint_passes = 0
+    for seed in range(60, 100):
+        h = tiny_model(
+            "qwen3",
+            seed=seed,
+            n_layers=2,
+            d_model=64,
+            d_mlp=128,
+            dtype="float32",
+            num_attention_heads=16,
+            num_key_value_heads=4,
+            head_dim=4,
+        )
+        res = discover_and_verify_circuit(
+            h,
+            syntax["clean_prompts"],
+            syntax["corrupt_prompts"],
+            syntax["targets"],
+            syntax["foils"],
+            k_heads=4,
+            train_frac=0.5,
+            discovery="atp",
+            n_controls=19,
+            seed=seed,
+            preset="syntax",
+        )
+        assert res.exploratory is False
+        assert res.n_unique_null_circuits == 19
+        assert res.p_sufficiency_vs_random_circuits is not None and res.p_sufficiency_vs_random_tokens is not None
+        assert res.p_necessity_vs_random_circuits is not None and res.p_necessity_vs_random_tokens is not None
+        assert res.p_sufficiency == pytest.approx(
+            max(res.p_sufficiency_vs_random_circuits, res.p_sufficiency_vs_random_tokens), abs=1e-15
+        )
+        assert res.p_necessity == pytest.approx(
+            max(res.p_necessity_vs_random_circuits, res.p_necessity_vs_random_tokens), abs=1e-15
+        )
+        if res.p_sufficiency <= 0.05 + 1e-12 and res.p_necessity <= 0.05 + 1e-12:
+            joint_passes += 1
+
+    joint_rate = joint_passes / 40.0
+    assert joint_rate <= 0.10, f"discover_and_verify_circuit (syntax, seeds 60..99) joint FPR={joint_rate:.3f} > 0.10"
 
 
 @pytest.mark.parametrize(
