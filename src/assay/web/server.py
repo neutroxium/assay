@@ -36,7 +36,7 @@ from typing import Any
 
 from assay import __version__, cli
 from assay.core.stats import json_safe
-from assay.web.runner import JobFinished, JobRunner, QueueFull, sanitize_message
+from assay.web.runner import VERBS, JobFinished, JobRunner, QueueFull, sanitize_message
 
 __all__ = ["LOOPBACK_HOSTS", "DEFAULT_PORT", "MAX_RUN_BODY", "MAX_INSPECT_BODY", "SECURITY_HEADERS",
            "WorkbenchServer", "create_server", "load_preload", "serve"]
@@ -483,7 +483,8 @@ class WorkbenchServer(ThreadingHTTPServer):
         from assay.core.registry import FAMILIES
 
         return {"ok": True, "token": self.token, "version": __version__, "families": sorted(FAMILIES),
-                "default_model": cli.DEFAULT_MODEL, "default_transplant_base": cli.DEFAULT_TRANSPLANT_BASE,
+                "verbs": sorted(VERBS), "default_model": cli.DEFAULT_MODEL,
+                "default_transplant_base": cli.DEFAULT_TRANSPLANT_BASE,
                 "preloaded_runs": list(self.preloaded), "allow_remote_code": self.allow_remote_code,
                 "allow_pickle": self.allow_pickle}
 

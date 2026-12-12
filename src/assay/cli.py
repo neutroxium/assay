@@ -1416,14 +1416,19 @@ def _cmd_features(args: argparse.Namespace) -> int:
 
     if not (0.0 < args.train_frac < 1.0):
         raise CLIError(f"--train-frac must lie strictly in (0, 1), got {args.train_frac!r}")
-    if args.preset and (args.pos_file or args.neg_file):
+    inline = getattr(args, "inline_contrast", None)  # (pos, neg): workbench sends prompts, never file paths
+    if args.preset and (args.pos_file or args.neg_file or inline is not None):
         raise CLIError("give either --preset or --pos-file/--neg-file, not both")
+    if inline is not None and (args.pos_file or args.neg_file):
+        raise CLIError("inline prompts cannot be combined with --pos-file/--neg-file")
     if bool(args.pos_file) != bool(args.neg_file):
         raise CLIError("--pos-file and --neg-file go together")
 
     h = _load(args)
 
     if args.mode == "sae":
+        if inline is not None or args.preset or args.pos_file or args.neg_file:
+            raise CLIError("--preset / --pos-file / --neg-file are only valid in lrh or compare mode")
         if not args.sae:
             raise CLIError("--mode sae requires --sae PATH or --sae tiny")
         if args.sae.strip().lower() == "tiny":
@@ -1462,9 +1467,12 @@ def _cmd_features(args: argparse.Namespace) -> int:
     lrh_pos = "mean" if args.position == "mean" else "last"
 
     if args.mode == "lrh":
-        if args.pos_file:
-            pos_t = _read_lines(args.pos_file, "--pos-file")
-            neg_t = _read_lines(args.neg_file, "--neg-file")
+        if inline is not None or args.pos_file:
+            pos_t, neg_t = (
+                inline
+                if inline is not None
+                else (_read_lines(args.pos_file, "--pos-file"), _read_lines(args.neg_file, "--neg-file"))
+            )
             r = FT.audit_linear_representation(
                 h,
                 layer_i,
@@ -1514,9 +1522,12 @@ def _cmd_features(args: argparse.Namespace) -> int:
             sae_obj = FT.tiny_sae(h, layer=layer_i, seed=args.seed)
         else:
             sae_obj = FT.load_sae(args.sae, layer=layer_i)
-    if args.pos_file:
-        pos_t = _read_lines(args.pos_file, "--pos-file")
-        neg_t = _read_lines(args.neg_file, "--neg-file")
+    if inline is not None or args.pos_file:
+        pos_t, neg_t = (
+            inline
+            if inline is not None
+            else (_read_lines(args.pos_file, "--pos-file"), _read_lines(args.neg_file, "--neg-file"))
+        )
         r = FT.compare_concept_bases(
             h,
             layer_i,
@@ -2549,7 +2560,7 @@ def build_parser() -> argparse.ArgumentParser:
         "geometry",
         help="layerwise spectral anisotropy, debiased linear CKA Base x Target alignment, and closed-form Tuned Lens",
     )
-    gm.add_argument("--mode", choices=["spectrum", "align", "tuned-lens"], default="spectrum",
+    gm.add_argument("--mode", choices=["spectrum", "align", "tuned-lens", "tuned_lens"], default="spectrum",
                     help="spectrum (default), align, or tuned-lens")
     gm.add_argument("--target", metavar="HF_ID_URL_OR_PATH", default=None,
                     help="target checkpoint for --mode align (omitted with --tiny to build a synthetic pair)")

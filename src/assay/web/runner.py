@@ -93,11 +93,27 @@ VERBS: dict[str, tuple[tuple[str, ...], tuple[str, ...], dict[str, str], tuple[s
         **_COMMON, **_SEED, "layer": "layer", "preset": "preset", "position": "position", "train_frac": "train_frac",
         "strength": "strength", "n_controls": "n_controls", "compile_check": "compile_check"}, ("layer",)),
     "trajectory": (("trajectory",), (), {
-        **_COMMON, "recipe": "recipe", "texts": "text", "token_grid": "token_grid", "max_tokens": "max_tokens"}, ()),
+        **_COMMON, **_SEED, "recipe": "recipe", "texts": "text", "token_grid": "token_grid",
+        "tuned_lens": "tuned_lens", "ridge_alpha": "ridge_alpha", "n_perm": "n_perm", "max_tokens": "max_tokens"}, ()),
+    "patch": (("patch",), (), {
+        **_COMMON, **_SEED, "family": "family", "mode": "mode", "preset": "preset", "direction": "direction",
+        "heads": "heads", "granularity": "granularity", "layers": "layer", "positions": "positions",
+        "discovery": "discovery", "k_heads": "k_heads", "verify_top_k": "verify_top_k",
+        "n_controls": "n_controls", "train_frac": "train_frac", "compile_check": "compile_check"}, ()),
+    "features": (("features",), (), {
+        **_COMMON, **_SEED, "family": "family", "mode": "mode", "layer": "layer", "preset": "preset",
+        "feature_idx": "feature_idx", "position": "position", "dose": "dose", "n_controls": "n_controls",
+        "n_mixtures": "n_mixtures", "n_perm": "n_perm", "n_ica": "n_ica", "train_frac": "train_frac",
+        "texts": "text"}, ()),
+    "geometry": (("geometry",), (), {
+        **_COMMON, **_SEED, "family": "family", "mode": "mode", "target_model": "target",
+        "ridge_alpha": "ridge_alpha", "n_perm": "n_perm", "texts": "text",
+        "include_bos": "include_bos", "run_procrustes": "!no_procrustes"}, ()),
     "info": (("info",), (), {**_COMMON, "family": "family", "list_families": "list_families"}, ()),
 }
 _DECOMPOSE_TEXT_FIELDS = ("pos_texts", "neg_texts", "roles")  # inline replacements for --pos-file / --roles-json
 _CONTRAST_TEXT_FIELDS = ("pos_texts", "neg_texts")  # inline replacements for --pos-file / --neg-file
+_FEATURES_INLINE_FIELDS = ("pos_texts", "neg_texts", "use_tiny_sae")  # never expose --pos-file / --neg-file / --sae path
 _CONTRAST_VERBS = frozenset({"scan", "erase"})
 _NUMBER_LIST_FIELDS = ("k_fracs", "scales", "doses_a", "doses_b")
 
@@ -229,7 +245,7 @@ def _check_sources(ns: argparse.Namespace, verb: str) -> None:
     try:
         if ns.model is not None:
             cli._check_source(ns.model, "model", None, weights=True, allow_pickle=ns.allow_pickle)
-        if verb == "transplant" and ns.target is not None:
+        if verb in ("transplant", "geometry") and ns.target is not None:
             cli._check_source(ns.target, "target_model", None, weights=True, allow_pickle=ns.allow_pickle)
         if verb == "transplant" and ns.adapter is not None:
             try:
@@ -293,8 +309,32 @@ def _validate(ns: argparse.Namespace, verb: str) -> None:
     elif verb == "erase":
         if not (0.0 < ns.train_frac < 1.0):
             raise cli.CLIError(f"train_frac must lie strictly in (0, 1), got {ns.train_frac!r}")
-    elif verb == "trajectory" and ns.recipe:
-        ns.recipe = _parse_recipe_text(ns.recipe)
+    elif verb == "trajectory":
+        if ns.recipe:
+            ns.recipe = _parse_recipe_text(ns.recipe)
+        if ns.tuned_lens and (ns.recipe or ns.token_grid):
+            raise cli.CLIError("tuned_lens cannot be combined with recipe or token_grid")
+    elif verb == "patch":
+        if ns.mode in ("circuit", "mediators") and not (0.0 < ns.train_frac < 1.0):
+            raise cli.CLIError(f"train_frac must lie strictly in (0, 1), got {ns.train_frac!r}")
+        if ns.compile_check and ns.mode != "circuit":
+            raise cli.CLIError("compile_check is supported with mode circuit")
+    elif verb == "features":
+        if not (0.0 < ns.train_frac < 1.0):
+            raise cli.CLIError(f"train_frac must lie strictly in (0, 1), got {ns.train_frac!r}")
+        if ns.mode == "lrh" and ns.preset is not None:
+            from assay.analysis.features import LRH_PRESETS
+
+            if ns.preset not in LRH_PRESETS:
+                raise cli.CLIError(f"mode lrh supports presets {tuple(LRH_PRESETS)}, got {ns.preset!r}")
+    elif verb == "geometry":
+        if ns.mode == "align":
+            if ns.tiny and ns.target:
+                raise cli.CLIError("tiny builds its own synthetic target; drop target_model")
+            if not ns.tiny and not ns.target:
+                raise cli.CLIError("geometry align requires target_model (or set tiny=true)")
+        elif ns.target:
+            raise cli.CLIError("target_model is only valid with mode align")
     elif verb == "info" and ns.family is not None:
         from assay.core.registry import FAMILIES, FAMILY_ALIASES
         from assay.core.testing import TINY_FAMILIES
@@ -306,6 +346,12 @@ def _validate(ns: argparse.Namespace, verb: str) -> None:
                     f"unknown tiny family {ns.family!r}; available tiny families: {list(TINY_FAMILIES)}"
                 )
         elif fam not in FAMILIES:
+            raise cli.CLIError(f"unknown family {ns.family!r}; known: {sorted(FAMILIES)}")
+    if verb in ("patch", "features", "geometry") and getattr(ns, "family", None) is not None:
+        from assay.core.registry import FAMILIES, FAMILY_ALIASES
+
+        fam = FAMILY_ALIASES.get(ns.family.lower(), ns.family.lower())
+        if fam not in FAMILIES:
             raise cli.CLIError(f"unknown family {ns.family!r}; known: {sorted(FAMILIES)}")
     if verb.startswith("phase"):
         if ns.fluency_wall <= 1.0:
@@ -358,6 +404,40 @@ def _inline_contrast(params: Mapping[str, Any], ns: argparse.Namespace, *, requi
         ns.inline_contrast = (pos, neg)
 
 
+def _inline_features(params: Mapping[str, Any], ns: argparse.Namespace) -> None:
+    use_tiny_sae = params.get("use_tiny_sae")
+    if use_tiny_sae is not None and not isinstance(use_tiny_sae, bool):
+        raise cli.CLIError("use_tiny_sae must be true or false")
+    preset = params.get("preset") is not None
+    pair = params.get("pos_texts") is not None or params.get("neg_texts") is not None
+
+    if ns.mode == "sae":
+        if preset or pair:
+            raise cli.CLIError("preset, pos_texts and neg_texts are only valid in lrh or compare mode")
+        want_tiny_sae = use_tiny_sae if use_tiny_sae is not None else bool(ns.tiny)
+        if not want_tiny_sae:
+            raise cli.CLIError(
+                "sae mode over HTTP does not accept disk paths; set tiny=true or use_tiny_sae=true for a synthetic SAE"
+            )
+        ns.sae = "tiny"
+        return
+
+    if ns.mode == "lrh" and use_tiny_sae is True:
+        raise cli.CLIError("use_tiny_sae is only valid in sae or compare mode")
+    if ns.mode == "compare":
+        want_tiny_sae = use_tiny_sae if use_tiny_sae is not None else bool(ns.tiny)
+        ns.sae = "tiny" if want_tiny_sae else None
+
+    if preset and pair:
+        raise cli.CLIError("give either preset or pos_texts + neg_texts, not both")
+    if pair:
+        pos = _text_list(params.get("pos_texts"), "pos_texts")
+        neg = _text_list(params.get("neg_texts"), "neg_texts")
+        if len(pos) < 2 or len(neg) < 2:
+            raise cli.CLIError("pos_texts and neg_texts both need at least 2 non-empty prompts")
+        ns.inline_contrast = (pos, neg)
+
+
 def build_namespace(verb: str, params: Mapping[str, Any], *, trust_remote_code: bool = False,
                     allow_pickle: bool = False) -> argparse.Namespace:
     """A validated CLI namespace for ``verb``; raises :class:`assay.cli.CLIError` on anything unexpected."""
@@ -368,7 +448,10 @@ def build_namespace(verb: str, params: Mapping[str, Any], *, trust_remote_code: 
     path, dummy, fields, required = VERBS[verb]
     inline_fields = (
         set(_DECOMPOSE_TEXT_FIELDS) if verb == "decompose"
-        else (set(_CONTRAST_TEXT_FIELDS) if verb in _CONTRAST_VERBS else set())
+        else (
+            set(_FEATURES_INLINE_FIELDS) if verb == "features"
+            else (set(_CONTRAST_TEXT_FIELDS) if verb in _CONTRAST_VERBS else set())
+        )
     )
     allowed = set(fields) | inline_fields
     unknown = sorted(set(params) - allowed)
@@ -398,6 +481,8 @@ def build_namespace(verb: str, params: Mapping[str, Any], *, trust_remote_code: 
         _inline_contrast(params, ns, required=(ns.mode == "contrastive"))
     elif verb == "erase":
         _inline_contrast(params, ns, required=True)
+    elif verb == "features":
+        _inline_features(params, ns)
     _validate(ns, verb)
     return ns
 
@@ -457,6 +542,8 @@ class ModelCache:
 def _job_name(verb: str, params: Mapping[str, Any]) -> str:
     """A short label for the job list: the verb, what it looks at, and the model."""
     subject = [params.get(key) for key in ("ref", "recipe", "neuron_a", "neuron_b")]
+    if verb in ("patch", "features", "geometry") and isinstance(params.get("mode"), str):
+        subject.insert(0, params["mode"])
     subject += [f"{label} {params[key]}" for key, label in (("src_layer", "from layer"), ("layer", "layer"))
                 if params.get(key) is not None]
     source = "tiny" if params.get("tiny") else (params.get("target_model") or params.get("adapter")
