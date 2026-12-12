@@ -16,7 +16,7 @@
 
   <!-- Header -->
   <text x="36" y="34" fill="#7fadde" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" letter-spacing="1.8">SYSTEM PIPELINE  ·  ONE-WAY ARCHITECTURE</text>
-  <text x="1164" y="34" text-anchor="end" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">web -&gt; cli -&gt; analysis -&gt; core</text>
+  <text x="1164" y="34" text-anchor="end" fill="#64748b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">web -&gt; cli -&gt; analysis -&gt; core · 36 modules · 22 CLI · 18 UI</text>
   <line x1="36" y1="46" x2="1164" y2="46" stroke="#1e293b" stroke-width="1"/>
 
   <!-- 5 Pipeline Stages (width 196 each, gap 36; 36 + 5*196 + 4*36 = 1160) -->
@@ -27,7 +27,7 @@
     <text x="14" y="25" fill="#7fadde" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="1">01 · INPUT</text>
     <text x="14" y="48" fill="#f1f5f9" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="14.5" font-weight="600">Checkpoint / LoRA</text>
     <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#94a3b8">
-      <text x="14" y="76">• Safetensors default</text>
+      <text x="14" y="76">• Safetensors &amp; SAE</text>
       <text x="14" y="96">• Header preflight</text>
       <text x="14" y="116">• Pure LoRA merge</text>
       <text x="14" y="136">• HF / local / wrap</text>
@@ -59,8 +59,8 @@
     <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#94a3b8">
       <text x="14" y="76">• Prefix layer cache</text>
       <text x="14" y="96">• Chunked unembed</text>
-      <text x="14" y="116">• Reversible hooks</text>
-      <text x="14" y="136">• Compiled weights</text>
+      <text x="14" y="116">• MLP &amp; head hooks</text>
+      <text x="14" y="136">• Compiled o/down</text>
     </g>
   </g>
   <line x1="698" y1="144" x2="730" y2="144" stroke="#4f8fd0" stroke-width="1.8" marker-end="url(#arrow)"/>
@@ -72,9 +72,9 @@
     <text x="14" y="25" fill="#6fbb94" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" letter-spacing="1">04 · FALSIFICATION</text>
     <text x="14" y="48" fill="#f1f5f9" font-family="system-ui, -apple-system, 'Segoe UI', sans-serif" font-size="14.5" font-weight="600">Matched Nulls</text>
     <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#94a3b8">
-      <text x="14" y="76">• Random neurons</text>
-      <text x="14" y="96">• Haar rotations</text>
-      <text x="14" y="116">• Ortho / Permuted</text>
+      <text x="14" y="76">• Random &amp; circuits</text>
+      <text x="14" y="96">• Haar &amp; LRH 4-axis</text>
+      <text x="14" y="116">• CKA &amp; Tuned Lens</text>
       <text x="14" y="136">• Holm &amp; 95% CIs</text>
     </g>
   </g>
@@ -101,7 +101,7 @@
     <g font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#cbd5e1">
       <text x="18" y="41">Batch/chunk parity &lt; 1e-11 (float64)</text>
       <text x="292" y="41" fill="#475569">|</text>
-      <text x="310" y="41">Hook == compiled down_proj</text>
+      <text x="310" y="41">Hook == compiled down/o_proj</text>
       <text x="514" y="41" fill="#475569">|</text>
       <text x="532" y="41">SHA-256 bit-for-bit restore</text>
       <text x="744" y="41" fill="#475569">|</text>

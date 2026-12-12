@@ -379,9 +379,12 @@ streaming `h.adapter.unembed` `chunk_rows` rows at a time:
   must exhibit zero KL and zero residual difference (`causality_barrier_ok`; CLI exits `1` if violated).
 - **Per-token grid (`token_logit_lens_grid`):** per-`(layer, token)` top-1 token, probability, and entropy for one
   prompt (`max_tokens <= 256`, optional recipe).
+- **Tuned Lens trajectory (`trace_tuned_lens_trajectory`, `--tuned-lens`):** delegates directly to Section 15's
+  closed-form train/eval ridge Tuned Lens (`evaluate_tuned_lens`).
 
 *Caveat:* applying the final norm and unembedding to intermediate residuals assumes a shared basis; treat early-layer
-logit-lens curves as descriptive probes, not causal mediation.
+logit-lens curves as descriptive probes, not causal mediation. Compare against `--tuned-lens` to separate linear basis
+rotation from genuine late computation.
 
 ## 12. Run comparison and reporting (`assay compare`, `assay report`)
 
@@ -393,6 +396,76 @@ logit-lens curves as descriptive probes, not causal mediation.
 - **Technical reports (`assay.analysis.report`):** `render_markdown_report` and `render_html_report` render any saved
   `assay --json` payload into GitHub-flavoured Markdown or standalone zero-external-asset HTML5 (every data string
   strictly escaped via `html.escape(..., quote=True)`, zero `<script>` tags, zero external URLs).
+
+## 13. Attention-head patching, AtP, circuits & mediators (`assay patch`; `assay.analysis.patching`)
+
+- **Reversible `o_proj` weight compilation (`compile_head_edit`, `head_equality_check`):** scales or zeroes the column
+  block `W_o[:, head * d_head : (head + 1) * d_head]` (handling `nn.Linear` and GPT-2 `Conv1D` views transparently)
+  and proves `HeadIntervention` hook parity within `verify.tolerance` with bit-for-bit `full_weights_sha256`
+  restoration.
+- **Direct Logit Attribution (`direct_logit_attribution`, `--mode dla`):** decomposes `logit[target] - logit[foil]` at
+  the final token into embedding, per-head `o_proj` writes, per-layer MLP writes, and bias contributions projected
+  through the exact final-norm linear operator (checking `reconstruction_max_abs_err` against the full forward pass).
+- **Null-calibrated activation patching (`activation_patching`, `--mode denoise | noise`):** runs counterfactual
+  denoising (patching clean into corrupt) or noising (corrupt into clean) across attention heads, MLPs, or residual
+  streams (`--granularity head | mlp | resid`), scoring logit-diff recovery and KL recovery with prompt-level 95%
+  bootstrap CIs, matched random-unit nulls via `empirical_p_upper`, and step-down `holm_bonferroni` FWER adjustment.
+- **Attribution Patching with faithfulness verification (`attribution_patching`, `--mode atp`):** computes first-order
+  linearized head and MLP attributions in O(2) forwards + O(1) backward using zero-parameter-grad `torch.autograd.grad`,
+  then verifies the top-`k` heads plus matched random controls against exact causal patching and reports empirical
+  faithfulness (`faithfulness_spearman_rho`, `faithfulness_pearson_r`, `faithfulness_max_abs_err`, and gate
+  `faithfulness_passed = rho >= 0.7`).
+- **Disjoint train/eval circuit discovery (`discover_and_verify_circuit`, `--mode circuit`):** partitions prompt pairs
+  deterministically into disjoint TRAIN and EVAL splits (`train_split_sha256`, `eval_split_sha256`), freezes the top-`k`
+  heads strictly on TRAIN, evaluates sufficiency recovery and necessity drop on EVAL with 95% bootstrap CIs, ranks
+  against `n_controls` random circuits matched to the exact per-layer head cardinality, and optionally verifies
+  multi-layer compiled `o_proj` parity (`--compile-check`).
+- **Multiple-mediator & backup-head audit (`mediator_interaction_audit`, `--mode mediators`):** compares the joint
+  circuit causal effect against the sum of marginal single-head effects (`interaction_surplus`, `additivity_ratio`,
+  `interaction_regime`), ranks `|interaction_surplus|` against matched random-circuit nulls, and computes the pairwise
+  conditional amplification matrix `Delta(B | !A)` vs. `Delta(B)` (`backup_amplification`, `backup_detected`).
+
+## 14. Features: 4-axis LRH, 5-axis SAE audit & 4-way basis showdown (`assay features`; `assay.analysis.features`)
+
+- **4-Axis LRH decomposition (`audit_linear_representation`, `--mode lrh`):** tests four operational axes of a
+  train-fit linear concept direction at layer `L` with disjoint TRAIN/EVAL splits and Holm-adjusted p-values across
+  axes:
+  1. **READ:** held-out linear AUROC and Cohen's d vs. label-permutation null (`n_perm`).
+  2. **ERASE:** residual projection RMS drop, target KL, and selectivity ratio vs. `n_controls` Haar-orthogonal nulls.
+  3. **STEER:** bidirectional `±dose` steering KL, Jensen-Shannon divergence, and monotonic projection shift vs.
+     norm-matched Haar directions.
+  4. **CROSS-TEMPLATE:** cosine similarity and cross-template transfer AUROC (`A -> B` and `B -> A`) on paired template
+     suites (`factual_vs_math`, `formal_vs_casual`, `sentiment`).
+  Flags `lrh_dissociation = True` whenever linear readability passes without matching causal erasure or steering.
+- **5-Axis SAE feature falsification (`audit_sae_feature`, `--mode sae`):** loads pure-safetensors `SAEWeights`
+  (`relu`, `topk`, `jumprelu`) and audits feature `j` across five axes: (1) reconstruction L0, explained variance `R^2`,
+  and reconstruction KL; (2) decoder sibling cosine absorption warning (`max_sibling_cosine`); (3) **error-term-preserving
+  ablation** (`sae_ablate_residual`, keeping `e = x - x_hat(z)` intact and verifying `error_term_identity_max_diff`)
+  against `n_controls` active same-SAE features (Holm-adjusted); (4) steering target KL against both random SAE
+  features and Haar-random directions; and (5) alignment with native MLP neurons and `eta_U`.
+- **Pure-NumPy FastICA & 4-way basis showdown (`fit_fastica`, `compare_concept_bases`, `--mode compare`):** fits
+  `linear_probe`, `native_mlp_neuron`, `fastica` (symmetric decorrelation with log-cosh contrast), and optional
+  `sae_feature` strictly on TRAIN and evaluates all four bases on the identical disjoint EVAL split across AUROC,
+  erasure selectivity, and steering KL (all Holm-adjusted), alongside their pairwise direction cosine matrix.
+
+## 15. Representation geometry & closed-form Tuned Lens (`assay geometry`; `assay.analysis.geometry`)
+
+- **Debiased linear CKA (`debiased_linear_cka`):** implements the exact Song et al. (2012) unbiased HSIC estimator on
+  column-centered Gram matrices in float64 alongside biased linear CKA (Kornblith et al. 2019). Eliminates the severe
+  upward finite-sample bias of biased CKA when `N < d` while preserving orthogonal-rotation, isotropic-scaling, and
+  translation invariance.
+- **Layerwise spectral & anisotropy profile (`layer_spectral_profile`, `--mode spectrum`):** captures all decoder-layer
+  residuals (skipping BOS by default) and computes centered `effective_rank`, `stable_rank`, `participation_ratio`,
+  `top1_variance_share`, exact O(Nd) off-diagonal `mean_pairwise_cosine` (anisotropy), and `median_resid_norm`.
+- **Base x Target alignment matrix (`representation_alignment_matrix`, `--mode align`):** computes the full
+  `n_layers_base x n_layers_target` debiased (and biased) CKA matrix, identifies each base layer's peak target layer
+  and `depth_shifts`, tests diagonal alignment via `n_perm` row permutations (`empirical_p_upper` + `holm_bonferroni`),
+  and optionally computes held-out diagonal orthogonal Procrustes `R_rot`.
+- **Closed-form ridge Tuned Lens (`fit_tuned_lens`, `evaluate_tuned_lens`, `--mode tuned-lens`):** fits per-layer
+  affine residual-to-final translators `h_hat = h + (h - mu) W + b` strictly on disjoint calibration texts via closed-form
+  ridge regression (automatically choosing the primal `d x d` or dual `N x N` solver, verified to agree to `< 1e-11` in
+  float64), then evaluates held-out KL reduction `KL(P_final || P_raw) - KL(P_final || P_tuned)` on disjoint eval texts
+  with chunked unembedding, 95% bootstrap CIs, and `n_perm` row-shuffled target permutations (Holm-adjusted).
 
 ## Controls on the whole model
 

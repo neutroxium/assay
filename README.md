@@ -4,15 +4,15 @@
 
 <br><br>
 
-**Null-calibrated neuron auditing, reversible weight transplants, concept erasure, and logit-lens verification for open-weight language models.**
+**Null-calibrated neuron auditing, attention-head patching & circuit verification, 4-axis LRH & SAE falsification, reversible weight transplants, and representation geometry for open-weight language models.**
 
 <br>
 
 [![CI](https://img.shields.io/github/actions/workflow/status/neutroxium/assay/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/neutroxium/assay/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square)
 ![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2d6a4f?style=flat-square)
-![Version v0.5.0](https://img.shields.io/badge/version-v0.5.0-1f4e79?style=flat-square)
-![Offline Tests](https://img.shields.io/badge/offline%20tests-847%20passing-2d6a4f?style=flat-square)
+![Version v0.6.0](https://img.shields.io/badge/version-v0.6.0-1f4e79?style=flat-square)
+![Offline Tests](https://img.shields.io/badge/offline%20tests-947%20passing-2d6a4f?style=flat-square)
 ![CPU-First · Zero Telemetry](https://img.shields.io/badge/runtime-CPU--first%20%C2%B7%20zero%20telemetry-334155?style=flat-square)
 
 <br>
@@ -38,22 +38,21 @@ Assay turns claims about individual MLP neurons, residual directions, and fine-t
 ### Falsification-First Guarantees
 
 - **Matched null calibration** — every causal test ranks against exchangeable controls using `p = (1 + #{c >= T - 1e-12}) / (n + 1)` with Holm-Bonferroni / Benjamini-Hochberg adjustments and prompt-level 95% percentile bootstrap CIs.
-- **Exact weight & batch parity** — single-layer edits, multi-layer recipes, and directional erasures compile into `down_proj` weights, match hooked logits within dtype tolerance, and verify bit-for-bit SHA-256 restoration. The chunked engine matches naive hooks to `< 1e-11` in float64.
+- **Exact weight & batch parity** — single-layer edits, multi-layer recipes, directional erasures, and attention-head zeroing/scaling compile into `down_proj` / `o_proj` weights, match hooked logits within dtype tolerance, and verify bit-for-bit SHA-256 restoration. The chunked engine matches naive hooks to `< 1e-11` in float64.
 - **Pre-registration digests** — `assay prereg` freezes verb, model, canonical recipe SHA-256, prompts, seed, control budget, and thresholds into a canonical SHA-256 integrity JSON (tamper-evident when `spec_sha256` is committed externally) and issues deterministic provenance receipts.
-- **Strict leakage hygiene** — disjoint calibration/evaluation passage slots, separate train/eval forwards with SHA-256 split digests in `scan`, `erasure`, and `procrustes`, and exact pre-edit causality-barrier checks in `trajectory`.
-- **Safe by default** — `trust_remote_code=False`, safetensors-only weights, header preflight before loading, pure-safetensors LoRA merging, loopback-only stdlib workbench with strict CSP, and zero telemetry.
+- **Strict leakage hygiene** — disjoint calibration/evaluation passage slots, separate train/eval forwards with SHA-256 split digests in `scan`, `erasure`, `procrustes`, `patch`, `features`, and `geometry` (`tuned_lens`), and exact pre-edit causality-barrier checks in `trajectory`.
+- **Safe by default** — `trust_remote_code=False`, safetensors-only weights and SAEs, header preflight before loading, pure-safetensors LoRA merging, loopback-only stdlib workbench with strict CSP, and zero telemetry.
 
 </td>
 <td width="50%" valign="top">
 
 ### Complete Mechanistic Toolkit
 
-- **4-axis recipe audit (`audit`)** — natural activation range, random same-layer neurons, Haar-rotated write-norm-matched mixtures, and prompt-vs-generation `PositionGate` split.
-- **Base -> Target transplants (`transplant`)** — component, norm-matched SwiGLU channel (with bf16 rounding guard), depth-quartile, per-layer, joint `attn+mlp` synergy, top-k% neuron nulls, recruitment, multi-stage chains, and minimum-norm orthogonal Procrustes geometry.
-- **Neuron discovery (`scan`)** — zero-forward weight-space (`eta_U`, vocab kurtosis), strict train/eval contrastive scans with Holm permutation p-values, and one-pass activation outlier / pos-0 sink scans; emits canonical `RecipeSpec`s.
-- **Directional concept erasure (`erase`)** — train/eval concept extraction, `ResidProjectOut` against Haar-orthogonal nulls, selectivity ratio, and compiled `down_proj` weight parity.
-- **Logit-lens trajectory (`trajectory`)** — chunked clean trajectories, recipe-steered layerwise divergence with causality-barrier verification, and per-token logit-lens grids.
-- **Phase, synergy, oscilloscope & reports** — 1D dose curves (`p_sweep`), 2D pair landscapes (`p_grid`), SwiGLU gate/up oscilloscope, side-by-side `compare`, and zero-external-asset Markdown/HTML reports.
+- **Attention-head patching, circuits & mediators (`patch`)** — exact DLA, null-calibrated activation patching (`head`/`mlp`/`resid`), AtP with empirical faithfulness Spearman `rho`, disjoint train/eval circuit discovery with `o_proj` weight parity, and multiple-mediator / backup-head audits.
+- **4-axis LRH, SAE falsification & 4-way basis showdown (`features`)** — `READ | ERASE | STEER | CROSS-TEMPLATE` LRH decomposition with dissociation detection, 5-axis pure-safetensors SAE audit (error-term-preserving ablation & sibling absorption), and 4-way Probe / MLP / FastICA / SAE showdown on one shared split.
+- **Representation geometry & Tuned Lens (`geometry`, `trajectory`)** — exact debiased linear CKA (`N < d` safe), `L x L` Base x Target alignment with depth shifts, spectral anisotropy, and closed-form ridge Tuned Lens vs. Raw Logit Lens.
+- **4-axis neuron audit & Base -> Target transplants (`audit`, `transplant`)** — natural range, random neurons, Haar mixtures, position splits, component/layer/neuron transplants, multi-stage chains, and minimum-norm orthogonal Procrustes geometry.
+- **Discovery, erasure, phase & reports (`scan`, `erase`, `phase`, `verify`, `compare`, `report`)** — weight/contrastive/outlier scans, Haar-orthogonal erasure, 1D/2D dose landscapes, SwiGLU oscilloscope, and zero-external-asset Markdown/HTML reports.
 
 </td>
 </tr>
@@ -67,7 +66,7 @@ Assay turns claims about individual MLP neurons, residual directions, and fine-t
 <img src="assets/architecture.svg" alt="Assay system pipeline diagram" width="100%">
 </div>
 
-All dependencies point strictly one way (`web -> cli -> analysis -> core`, 33 Python modules). See [ARCHITECTURE.md](ARCHITECTURE.md) for the full module tree and invariants, and [docs/METHODS.md](docs/METHODS.md) for exact equations, nulls, and thresholds.
+All dependencies point strictly one way (`web -> cli -> analysis -> core`, 36 Python modules). See [ARCHITECTURE.md](ARCHITECTURE.md) for the full module tree and invariants, and [docs/METHODS.md](docs/METHODS.md) for exact equations, nulls, and thresholds.
 
 ## Instruments & Nulls
 
@@ -82,7 +81,10 @@ All dependencies point strictly one way (`web -> cli -> analysis -> core`, 33 Py
 | **`transplant`** | Where did fine-tuning put the behavior change across components, layers, neurons, training stages, and residual geometry? | Norm-matched SwiGLU channels; random-subset & permuted-index neuron nulls (Holm); Procrustes drift-permutation null (Holm); SHA-256 restore |
 | **`scan`** | Which neurons stand out in weights (zero forwards), separate contrastive prompts out-of-sample, or act as pos-0 sinks / outliers? | Within-layer robust z-scores; disjoint train/eval split + shared-permutation Holm p-values (leads only; emits `RecipeSpec`) |
 | **`erase`** | Does projecting out a train-fit residual direction causally shift target prompts more selectively than orthogonal directions? | Haar-uniform unit directions orthogonal to `u`; compiled `down_proj` orthogonalization parity + SHA-256 restore |
-| **`trajectory`** | How do logit-lens NLL, entropy, KL/JS, and residual norms evolve layer-by-layer cleanly or under a steering recipe? | Exact pre-edit causality barrier (`KL == 0` and `||dr|| == 0` for all `L < min(recipe.layers)`) |
+| **`trajectory`** | How do logit-lens NLL, entropy, KL/JS, and residual norms evolve layer-by-layer cleanly, under a steering recipe, or via `--tuned-lens`? | Exact pre-edit causality barrier (`KL == 0` and `||dr|| == 0` for all `L < min(recipe.layers)`); closed-form Tuned Lens permutation null |
+| **`patch`** | Which attention heads, MLPs, or circuits causally carry a counterfactual task, how faithful is AtP, and do heads act as backup mediators? | Matched random units & per-layer-cardinality random circuits (Holm + 95% CIs); empirical AtP faithfulness `rho`; compiled `o_proj` parity + SHA-256 restore |
+| **`features`** | Does a concept satisfy all 4 LRH axes (`READ`, `ERASE`, `STEER`, `CROSS-TEMPLATE`), does an SAE feature beat nulls, and which basis wins? | Shared-split permutation + Haar-orthogonal + active-SAE-feature nulls (Holm); error-term-preserving SAE ablation; 4-way Probe/MLP/FastICA/SAE showdown |
+| **`geometry`** | How do layerwise effective rank & anisotropy behave, how do Base x Target layers align without `N < d` bias, and does Tuned Lens beat Raw Logit Lens? | Exact Song et al. debiased linear CKA + row-permutation diagonal nulls (Holm) + Procrustes `R_rot`; closed-form train/eval Tuned Lens vs. shuffled-target null |
 | **`prereg`** | Do a saved result file's verb, model, recipe, prompts, seed, control budget, and thresholds match a frozen pre-registration? | Canonical SHA-256 `spec_sha256` tamper check + deterministic `receipt_sha256` provenance receipt |
 | **`compare` / `report`** | Do two saved runs reproduce within `(rtol, atol)` without verdict or sign flips? Render any JSON run as Markdown or standalone HTML. | Strict scalar tolerance diffing, verdict/setting diffs, zero-script HTML-escaped report rendering |
 
@@ -101,8 +103,10 @@ Verify the installation completely offline in a few seconds with `--tiny` (rando
 ```bash
 assay doctor
 assay audit "L1 N5 +1.0 L2 N9 -0.5" --tiny
+assay patch --mode circuit --preset ioi --compile-check --tiny
+assay features --mode lrh --layer 1 --preset factual_vs_math --tiny
+assay geometry --mode tuned-lens --tiny
 assay transplant --tiny --layer-profile --procrustes --synergy
-assay trajectory --recipe "L2 N5 +1.0" --tiny
 ```
 
 Run on an open-weight checkpoint (downloads `Qwen/Qwen3-0.6B`, ~1.5 GB, cached locally with dose units):
@@ -137,9 +141,16 @@ recipe = scan.to_recipe(k=3, dose=1.0)
 eq = assay.recipe_equality_check(h, recipe, ["The quick brown fox jumps over the lazy dog."])
 assert eq.equal and eq.restored
 
-# 5. Diff Base -> Target with per-layer profile, synergy, and orthogonal Procrustes geometry
+# 5. Attention-head circuit discovery with o_proj parity, 4-axis LRH, and closed-form Tuned Lens
+suite = assay.get_patching_preset("ioi")
+cir = assay.discover_and_verify_circuit(h, suite["clean_prompts"], suite["corrupt_prompts"], suite["targets"], suite["foils"], k_heads=4, compile_check=True)
+lrh = assay.audit_linear_representation(h, layer=14, preset="factual_vs_math", n_controls=19, n_perm=49)
+tl = assay.evaluate_tuned_lens(h, ridge_alpha=1.0, n_perm=19)
+
+# 6. Diff Base -> Target with per-layer profile, synergy, Procrustes geometry, and debiased CKA alignment
 base, tuned = assay.load_model("Qwen/Qwen3-0.6B-Base"), assay.load_model("Qwen/Qwen3-0.6B")
 tr = assay.audit_transplant(base, tuned, run_layer_profile=True, run_component_synergy=True, run_procrustes=True)
+aln = assay.representation_alignment_matrix(base, tuned, n_perm=19)
 markdown = assay.render_markdown_report(tr)
 ```
 
@@ -154,8 +165,8 @@ assay serve --port 0 --no-browser --preload transplant.json    # preload any sav
 
 The workbench runs on the Python standard library with zero build step and zero external assets:
 
-- Covers all 15 model/inspection verbs (`transplant`, `audit`, `phase_curve`, `phase_landscape`, `ablate`, `scan`, `erase`, `oscilloscope`, `trajectory`, `steer`, `verify`, `decompose`, `interactions_coupled`, `interactions_synergy`, `info`) through the exact same CLI parsers and execution functions.
-- Pure DOM/SVG charts for every JSON payload (including `scan`, `erase`, `trajectory`, `transplant` layer profile / Procrustes / synergy, `compare`, `info`, and `prereg`).
+- Covers all 18 model/inspection verbs (`transplant`, `audit`, `phase_curve`, `phase_landscape`, `ablate`, `scan`, `erase`, `patch`, `features`, `geometry`, `oscilloscope`, `trajectory`, `steer`, `verify`, `decompose`, `interactions_coupled`, `interactions_synergy`, `info`) through the exact same CLI parsers and execution functions.
+- Pure DOM/SVG charts for every JSON payload (including `patch` heatmaps / AtP scatter / circuit null strips / mediator tables, `features` 4-axis LRH verdict badges / 4-way basis showdown bars / SAE audits, `geometry` `L x L` debiased CKA heatmaps / spectral curves / Tuned Lens curves, `scan`, `erase`, `trajectory`, extended `transplant`, `compare`, `info`, and `prereg`).
 - One-click **Export JSON**, **Export Markdown**, **Export HTML**, and **Export SVG**, plus a built-in **Side-by-Side Run Comparison** panel in **Runs & JSON Inspector**.
 - One job runs at a time, up to 4 queued, cooperative layer-level cancellation, and one cached model (or Base + Target pair) in memory.
 
@@ -176,7 +187,7 @@ Assay focuses narrowly on falsification-first hypothesis testing: matched null c
 ## Command Line Reference
 
 <details>
-<summary><strong>Full CLI reference (all 19 commands)</strong></summary>
+<summary><strong>Full CLI reference (all 22 commands)</strong></summary>
 
 <br>
 
@@ -195,7 +206,10 @@ Assay focuses narrowly on falsification-first hypothesis testing: matched null c
 | `assay transplant --model BASE --target TUNED` | Base -> Target weight diff & causal transplants (`--adapter`, `--layer-profile`, `--procrustes`, `--synergy`, `--ut-step`) |
 | `assay scan --mode weight\|contrastive\|outliers` | Neuron discovery scanner (zero-forward weights, train/eval contrastive + Holm, or activation outliers; `--emit-recipe`) |
 | `assay erase --layer 10 --preset factual_vs_math` | Train/eval concept direction extraction, orthogonal-null erasure test, and `--compile-check` |
-| `assay trajectory [--recipe "..."] [--token-grid]` | Chunked layerwise logit-lens trajectory (clean, steered causality barrier, or per-token grid) |
+| `assay trajectory [--recipe "..."] [--token-grid] [--tuned-lens]` | Chunked layerwise logit-lens trajectory (clean, steered causality barrier, per-token grid, or closed-form Tuned Lens) |
+| `assay patch --mode circuit\|atp\|denoise\|noise\|dla\|mediators` | Exact DLA, activation patching, AtP faithfulness, disjoint train/eval circuits (`--compile-check`), and backup-head mediators |
+| `assay features --mode lrh\|sae\|compare` | 4-axis LRH decomposition (`READ\|ERASE\|STEER\|X-TPL`), 5-axis safetensors SAE audit, and 4-way Probe/MLP/FastICA/SAE showdown |
+| `assay geometry --mode spectrum\|align\|tuned-lens` | Layerwise spectral anisotropy, Base x Target `L x L` debiased linear CKA alignment, and closed-form ridge Tuned Lens |
 | `assay prereg create \| check` | Freeze a pre-registration JSON with a canonical SHA-256 integrity digest and verify saved results with provenance receipts |
 | `assay report RUN.json --format md\|html` | Render any saved `assay --json` output into Markdown or standalone zero-script HTML5 |
 | `assay compare A.json B.json` | Side-by-side reproducibility check and metric/verdict/setting diff between two runs |
@@ -242,6 +256,9 @@ Every script under `examples/` runs completely offline on `tiny_model` in second
 - [`examples/02_transplant_procrustes_chain.py`](examples/02_transplant_procrustes_chain.py) — build a 3-stage `Base -> Stage 1 -> Stage 2` chain, run `audit_transplant_chain` with layer profile, Procrustes geometry, and component synergy, and render a Markdown report.
 - [`examples/03_scan_and_erase.py`](examples/03_scan_and_erase.py) — discover contrastive neurons with `scan_contrastive_neurons`, emit a `RecipeSpec`, run `causal_erasure_test` against Haar-orthogonal nulls, and verify compiled `down_proj` weight parity.
 - [`examples/04_trajectory_and_multilayer_verify.py`](examples/04_trajectory_and_multilayer_verify.py) — verify the exact pre-edit causality barrier on `compare_steered_trajectory`, inspect `token_logit_lens_grid`, and prove multi-layer compiled weight parity via `recipe_equality_check`.
+- [`examples/05_head_patching_and_circuit.py`](examples/05_head_patching_and_circuit.py) — run exact DLA, AtP faithfulness, disjoint train/eval circuit discovery with compiled `o_proj` parity, and multiple-mediator backup-head audit.
+- [`examples/06_lrh_and_sae_ica_showdown.py`](examples/06_lrh_and_sae_ica_showdown.py) — run 4-axis LRH decomposition, 5-axis SAE feature audit on `tiny_sae`, and 4-way Probe / MLP / FastICA / SAE basis showdown on one shared split.
+- [`examples/07_tuned_lens_and_cka_geometry.py`](examples/07_tuned_lens_and_cka_geometry.py) — compare debiased vs. biased CKA on `N < d`, compute a Base x Target alignment matrix, spectral anisotropy profile, and closed-form Tuned Lens vs. Raw Logit Lens.
 
 </details>
 
@@ -285,7 +302,10 @@ Every script under `examples/` runs completely offline on `tiny_model` in second
 - **Transplants are not additive.** Component transplants score `Base + dW_part` and `Target - dW_part` inside a nonlinear network; parts need not sum to 1 (use `--synergy` to test joint interaction), and `kl_recovery` is uninformative when `KL(P_T || P_B)` is near 0.
 - **Linear erasure is single-layer.** `assay erase` projects out one linear direction at layer `L`; downstream attention and MLP blocks can partially re-create correlated features.
 - **Weight scans and logit-lens curves are descriptive leads.** Weight coupling, `scan` rankings, and uncalibrated intermediate-layer logit-lens projections identify candidates; they do not establish causal circuits.
-- **Offline tests use random weights.** The test suite validates mathematical invariants, parity, and security boundaries on tiny random-weight models (`HF_HUB_OFFLINE=1`). Run `python scripts/benchmark_qwen3.py` to time all 13 instruments on real checkpoints.
+- **AtP is a first-order linear approximation.** `attribution_patching` always verifies its top heads and random controls against exact causal patching and flags low faithfulness whenever Spearman `rho < 0.7`; never treat unverified AtP scores as causal findings.
+- **Single-layer LRH, SAE absorption, and synthetic `tiny_sae`.** Linear probing (`READ`) does not imply causal erasure (`ERASE`) or steering (`STEER`) — `assay features --mode lrh` tests all four axes separately and flags dissociations. `tiny_sae` is a synthetic offline fixture for pipeline testing only, not a trained feature dictionary.
+- **CKA measures geometric similarity, not causal equivalence.** Debiased linear CKA removes finite-sample `N < d` inflation, but high CKA between Base and Target layers does not imply identical causal circuits; combine with `transplant` or `patch`.
+- **Offline tests use random weights.** The test suite validates mathematical invariants, parity, and security boundaries on tiny random-weight models (`HF_HUB_OFFLINE=1`). Run `python scripts/benchmark_qwen3.py` to time all 16 instruments on real checkpoints, or inspect [`docs/PREREG_V06_EMPIRICAL_BENCHMARK.md`](docs/PREREG_V06_EMPIRICAL_BENCHMARK.md) and [`notebooks/assay_v06_real_models_colab.ipynb`](notebooks/assay_v06_real_models_colab.ipynb) for the pre-registered GPU benchmark protocol.
 
 ## Development
 

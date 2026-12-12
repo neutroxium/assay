@@ -18,11 +18,12 @@ accounts. The library and the analysis commands open no network listener. The on
 `assay ui`), which listens on the loopback interface only: see
 [The local workbench](#the-local-workbench-assay-serve).
 
-**What is untrusted.** Model sources (`--model`, `--tokenizer` and `--adapter` strings), model repositories, LoRA
-adapters and local checkpoint folders: weights, configs, tokenizers, chat templates and any Python code they ship.
-Text files passed with `--text`, `--prompt`, `--prompts-file`, `--pos-file`, `--neg-file` and `--roles-json`. Recipe,
-pre-registration, and saved result JSON files. For the workbench, also every HTTP request, inline prompt list, and
-saved result file opened, compared, or exported through the page.
+**What is untrusted.** Model sources (`--model`, `--target`, `--tokenizer`, `--adapter`, and `--sae` strings), model
+repositories, LoRA adapters, Sparse Autoencoder weights/configs, and local checkpoint folders: weights, configs,
+tokenizers, chat templates and any Python code they ship. Text and JSON files passed with `--text`, `--prompt`,
+`--prompts-file`, `--prompts-json`, `--pos-file`, `--neg-file` and `--roles-json`. Recipe, pre-registration, and saved
+result JSON files. For the workbench, also every HTTP request, inline prompt list, and saved result file opened,
+compared, or exported through the page.
 
 **Defaults that protect you:**
 
@@ -58,8 +59,14 @@ saved result file opened, compared, or exported through the page.
   `subprocess`, `eval(`, ...), are refused. This blocklist is defense-in-depth on top of Transformers'
   `ImmutableSandboxedEnvironment`; it is not exhaustive against obfuscated Jinja2 syntax and does not bound render
   time on hostile loops, so only pass `--chat-template` for tokenizers you trust.
-- **Input files and cache deletion are bounded.** `--pos-file`, `--neg-file`, `--roles-json`, and `--prompts-file` must
-  be regular files of at most 2 MiB, checked before reading (directories and FIFOs are refused, exit code 2).
+- **Sparse Autoencoders (`load_sae`, `assay features --sae`) are pure safetensors.** SAE weights are read only from
+  `.safetensors` files (pickled `.bin`, `.pt`, `.pth`, `.ckpt`, and `.pkl` files are unconditionally refused). Local
+  and remote SAE sources pass the exact same source allowlist (`normalize_model_source`), 2 MiB JSON limit on
+  `cfg.json` / `config.json`, 100 MiB safetensors header preflight, strict finite-value tensor checks, and SHA-256
+  integrity hashing.
+- **Input files and cache deletion are bounded.** `--pos-file`, `--neg-file`, `--roles-json`, `--prompts-file`, and
+  `--prompts-json` must be regular files of at most 2 MiB, checked before reading (directories and FIFOs are refused,
+  exit code 2).
   Pre-registration files require a valid lowercase 64-hex `spec_sha256` on load and reject unknown or mismatched
   derived fields (`PreregSpec`; tamper-evident when `spec_sha256` is recorded externally). `assay cache clear` requires
   explicit `--yes`, preflights every known cache subdirectory (`resid_norms`, `corpus`) atomically before deletion,
@@ -91,11 +98,13 @@ What it does defend against is web pages and other hosts:
   resource and opener policies. API responses are `Cache-Control: no-store`.
 - **Requests cannot loosen the defaults or read arbitrary files.** Unknown parameters are refused. `trust_remote_code`
   and `allow_pickle` come only from the flags the server was started with, and requests cannot set the device, an
-  output path or any input file path (`--pos-file`, `--neg-file`, `--roles-json`, `--out`). Recipes on `audit`,
-  `phase_curve`, and `trajectory` are parsed from request text and never read from disk; contrastive prompts for
-  `decompose`, `scan`, and `erase` are passed inline (`pos_texts`, `neg_texts`). Model, target and adapter sources pass
-  the same allowlist and folder preflight as on the command line. As on the command line, a source may name any
-  checkpoint folder the account can read, or a Hub repository to download.
+  output path or any input file path (`--pos-file`, `--neg-file`, `--roles-json`, `--prompts-json`, `--sae`, `--out`).
+  Recipes on `audit`, `phase_curve`, and `trajectory` are parsed from request text and never read from disk;
+  contrastive prompts for `decompose`, `scan`, `erase`, and `features` are passed inline (`pos_texts`, `neg_texts`),
+  and `features` over HTTP accepts only the boolean `use_tiny_sae` (never a local SAE disk path). Model, target
+  (`transplant` and `geometry --mode align`), and adapter sources pass the same allowlist and folder preflight as on
+  the command line. As on the command line, a source may name any checkpoint folder the account can read, or a Hub
+  repository to download.
 - **Health, comparison, and report endpoints.**
   - `GET /api/health` returns loopback status (`ok`, `version`, `uptime_seconds`, `queued`, `running`) under `Host`,
     `Origin`/`Sec-Fetch-Site`, `Cache-Control: no-store`, and all `SECURITY_HEADERS`. It never exposes `X-Assay-Token`.

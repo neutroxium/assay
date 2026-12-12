@@ -547,10 +547,10 @@ def test_pair_landscape_flags_require_p_grid_gate():
     assert cli.main(["verify", "L9 N5", "--tiny"]) == 2
 
 
-def test_v050_public_api_surface_and_lazy_exports():
+def test_v060_public_api_surface_and_lazy_exports():
     import assay
 
-    assert assay.__version__ == "0.5.0"
+    assert assay.__version__ == "0.6.0"
     required = {
         "PreregSpec", "PreregVerification", "verify_result_against_prereg", "provenance_receipt",
         "empirical_p_upper", "empirical_p_lower", "empirical_p_two_sided",
@@ -563,7 +563,16 @@ def test_v050_public_api_surface_and_lazy_exports():
         "ResidProjectOut", "extract_concept_direction", "causal_erasure_test", "compile_erasure",
         "erasure_equality_check",
         "trace_logit_trajectory", "compare_steered_trajectory", "token_logit_lens_grid",
+        "trace_tuned_lens_trajectory",
         "compile_recipe", "recipe_equality_check",
+        "HeadRef", "HeadIntervention", "record_heads", "intervene_heads",
+        "PATCHING_PRESETS", "get_patching_preset", "compile_head_edit", "head_equality_check",
+        "direct_logit_attribution", "activation_patching", "attribution_patching",
+        "discover_and_verify_circuit", "mediator_interaction_audit",
+        "SAEWeights", "load_sae", "save_sae", "tiny_sae", "sae_ablate_residual", "audit_sae_feature",
+        "LRH_PRESETS", "get_lrh_preset", "audit_linear_representation", "fit_fastica", "compare_concept_bases",
+        "debiased_linear_cka", "layer_spectral_profile", "representation_alignment_matrix",
+        "fit_tuned_lens", "evaluate_tuned_lens",
         "render_markdown_report", "render_html_report", "compare_runs", "RunComparison",
     }
     assert required <= set(assay.__all__)

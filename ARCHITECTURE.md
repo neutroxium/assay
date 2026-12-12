@@ -1,24 +1,26 @@
 # Assay architecture
 
-The package is `assay` (Python >= 3.11, `src/` layout). It has 33 Python modules plus 4 static workbench assets.
-`core/` loads checkpoints and LoRA adapters, resolves model families, hooks MLP neurons and residual streams, runs the
-chunked forward engine, checks pre-registration integrity digests, and holds all statistical estimators. `analysis/` has
-one module per instrument, each coded against `core.model.ModelHandle`. `cli.py` is the command line, and `web/` is a
-local loopback workbench that runs the same commands. Method definitions live in [docs/METHODS.md](docs/METHODS.md).
+The package is `assay` (Python >= 3.11, `src/` layout). It has 36 Python modules plus 4 static workbench assets.
+`core/` loads checkpoints and LoRA adapters, resolves model families, hooks MLP neurons, attention heads, and residual
+streams, runs the chunked forward engine, checks pre-registration integrity digests, and holds all statistical
+estimators. `analysis/` has one module per instrument, each coded against `core.model.ModelHandle`. `cli.py` is the
+command line, and `web/` is a local loopback workbench that runs the same commands. Method definitions live in
+[docs/METHODS.md](docs/METHODS.md).
 
 ## Layout
 
 ```text
 src/assay/
   __init__.py          public API (lazy re-exports via __getattr__; __version__)
-  cli.py               the `assay` CLI: 19 commands, strict RFC 8259 JSON, exit codes 0 / 1 / 2
+  cli.py               the `assay` CLI: 22 commands, strict RFC 8259 JSON, exit codes 0 / 1 / 2
   core/
     __init__.py        lazy re-exports of the core names
     _passages.py       120 built-in passages; calibration slots 0-4, evaluation slots 5-9 per category
     controls.py        make_control: reinit / permute copies of a model ("legible by chance" baseline)
     corpus.py          Corpus.builtin / from_jsonl / fineweb, token windows
     engine.py          prefix cache, ConditionRunner, chunked unembedding, KL / JS / TV / top-k / flip rows
-    hooks.py           record, record_residual, intervene, Intervention, ResidAdd, ResidProjectOut, PositionGate, NeuronRef
+    hooks.py           record, record_heads, record_residual, intervene, intervene_heads, Intervention,
+                       HeadIntervention, ResidAdd, ResidProjectOut, PositionGate, NeuronRef, HeadRef
     model.py           load_model, wrap_model, apply_lora_adapter, ModelHandle, preflight & source allowlist
     norms.py           residual_unit: median residual norm per layer (the dose unit), atomic disk cache
     prereg.py          PreregSpec, verify_result_against_prereg, provenance_receipt (canonical SHA-256 integrity digest)
@@ -36,15 +38,25 @@ src/assay/
     compare.py         compare_runs, RunComparison (exact reproducibility, setting/verdict/metric diffs)
     erasure.py         extract_concept_direction, causal_erasure_test (Haar orthogonal null), compile_erasure,
                        erasure_equality_check
+    features.py        SAEWeights / load_sae / save_sae / tiny_sae (safetensors only), audit_sae_feature (5-axis,
+                       error-term-preserving ablation), audit_linear_representation (4-axis LRH), fit_fastica,
+                       compare_concept_bases (4-way Probe / MLP / FastICA / SAE showdown)
+    geometry.py        debiased_linear_cka (Song et al. unbiased HSIC), layer_spectral_profile (effective/stable rank,
+                       participation ratio, O(Nd) anisotropy), representation_alignment_matrix, fit_tuned_lens,
+                       evaluate_tuned_lens (closed-form primal/dual ridge)
     interactions.py    find_coupled_pairs, measure_pair_synergy, decompose_persona_vector, privilege_gate
     oscilloscope.py    inspect_neuron_oscilloscope, gate/up selectivity, unembedding meter, logit_lens
+    patching.py        compile_head_edit, head_equality_check (o_proj parity), direct_logit_attribution (DLA),
+                       activation_patching, attribution_patching (AtP + faithfulness), discover_and_verify_circuit,
+                       mediator_interaction_audit (joint vs marginals & backup-head amplification)
     phase.py           sweep_dose_phase (p_sweep, Holm, JS), sweep_pair_landscape (p_grid, Holm)
     procrustes.py      fit_orthogonal_procrustes (minimum-norm polar completion), evaluate_procrustes,
                        layerwise_procrustes_profile (drift-permutation null + Holm)
     report.py          render_markdown_report (HTML-escaped), render_html_report (zero-external-asset HTML5, CSP meta)
     scan.py            scan_weight_neurons (zero forwards), scan_contrastive_neurons (train/eval + Holm),
                        scan_activation_outliers (pos-0 sinks, heavy-tail, dead neurons)
-    trajectory.py      trace_logit_trajectory, compare_steered_trajectory (causality barrier), token_logit_lens_grid
+    trajectory.py      trace_logit_trajectory, compare_steered_trajectory (causality barrier), token_logit_lens_grid,
+                       trace_tuned_lens_trajectory
     transplant.py      summarize_weight_diff, patch_weights, full_weights_sha256, TransplantScorer,
                        audit_transplant (components, norm-matched SwiGLU, quartiles, layer profile, synergy,
                        Procrustes, neuron nulls, recruitment), audit_transplant_chain, CSV/Markdown exports
@@ -52,25 +64,25 @@ src/assay/
                        run_procedure, run_recipe_procedure, weights_fingerprint
   web/
     __init__.py        package marker
-    runner.py          15 verb specs -> CLI namespace, one worker thread, one-model cache, cooperative cancel
+    runner.py          18 verb specs -> CLI namespace, one worker thread, one-model cache, cooperative cancel
     server.py          loopback ThreadingHTTPServer: Host/Origin/token checks, strict CSP, JSON APIs, static files
     static/            index.html, app.css, charts.js, app.js (zero build step, zero external assets)
 ```
 
 Dependencies point strictly one way: `web -> cli -> analysis -> core` (`cli` imports `web` only inside `assay serve`).
 Inside `analysis/`, `audit` is the shared base (`interactions`, `phase`, `oscilloscope`, `transplant`, `scan`,
-`erasure`, `trajectory` build on `audit`; `report` and `compare` inspect serialized payloads via `core.prereg` and
-`core.stats`). `core/` never imports `analysis/`.
+`erasure`, `trajectory`, `patching`, `features`, `geometry` build on `audit` and `core`; `report` and `compare` inspect
+serialized payloads via `core.prereg` and `core.stats`). `core/` never imports `analysis/`.
 
 ```text
   web (runner, server, static/)
    │
    ▼
-  cli (19 subcommands, strict JSON, exit 0/1/2)
+  cli (22 subcommands, strict JSON, exit 0/1/2)
    │
    ▼
-  analysis (audit, causal, phase, interactions, oscilloscope, verify,
-            transplant, procrustes, scan, erasure, trajectory, report, compare)
+  analysis (audit, causal, phase, interactions, oscilloscope, verify, transplant, procrustes,
+            scan, erasure, trajectory, patching, features, geometry, report, compare)
    │
    ▼
   core (model, registry, hooks, engine, norms, stats, prereg, controls, corpus, store, ram, testing)
@@ -83,12 +95,13 @@ The workbench runs entirely on the Python standard library and listens on loopba
 
 ### Job execution & security hooks
 
-A job request is `POST /api/run` with `{"verb": "...", "params": {...}}` across 15 supported verbs (`transplant`,
+A job request is `POST /api/run` with `{"verb": "...", "params": {...}}` across 18 supported verbs (`transplant`,
 `audit`, `ablate`, `steer`, `phase_curve`, `phase_landscape`, `interactions_coupled`, `interactions_synergy`,
-`decompose`, `oscilloscope`, `verify`, `scan`, `erase`, `trajectory`, `info`). `web.runner.build_namespace` parses a
-placeholder command with the CLI's own parser, then converts each parameter using the matching `argparse` action so
-types, ranges, choices and defaults have one single source of truth. No argument string is ever assembled from request
-data, and file path flags (`--pos-file`, `--neg-file`, `--roles-json`, `--out`) are never accepted over HTTP.
+`decompose`, `oscilloscope`, `verify`, `scan`, `erase`, `trajectory`, `patch`, `features`, `geometry`, `info`).
+`web.runner.build_namespace` parses a placeholder command with the CLI's own parser, then converts each parameter using
+the matching `argparse` action so types, ranges, choices and defaults have one single source of truth. No argument
+string is ever assembled from request data, and file path flags (`--pos-file`, `--neg-file`, `--roles-json`,
+`--prompts-json`, `--sae`, `--out`) are never accepted over HTTP.
 
 The worker thread invokes the CLI command function with five optional namespace hooks (never set by the CLI):
 
@@ -96,7 +109,8 @@ The worker thread invokes the CLI command function with five optional namespace 
 - `result_sink`: captures the strict JSON payload instead of printing;
 - `warn_sink`: routes warnings to the job log;
 - `inline_roles`: inline role/prompt dicts for `decompose` instead of disk files;
-- `inline_contrast`: inline `(pos_texts, neg_texts)` pairs for `scan` and `erase` instead of disk files.
+- `inline_contrast`: inline `(pos_texts, neg_texts)` pairs for `scan`, `erase`, and `features` instead of disk files
+  (plus boolean `use_tiny_sae` for synthetic SAE runs on `features`).
 
 Cancellation and the forward-pass counter run as forward pre-hooks, removed in `finally`. After a cancelled, failed, or
 non-zero-exit job, the cached model is evicted and never reused.
@@ -175,9 +189,16 @@ are cached only in memory.
 
 All invariants below are enforced by automated offline tests in `tests/`:
 
-- **Hooks equal weight edits.** Single-layer (`equality_check`), multi-layer recipe (`recipe_equality_check`), and
-  directional erasure (`erasure_equality_check`) compiled edits match hooked forwards within `verify.tolerance`, and
-  raw weight SHA-256 fingerprints match bit-for-bit before and after.
+- **Hooks equal weight edits.** Single-layer (`equality_check`), multi-layer recipe (`recipe_equality_check`),
+  directional erasure (`erasure_equality_check`), and attention-head zeroing/scaling (`head_equality_check` and
+  `discover_and_verify_circuit(..., compile_check=True)`) compiled edits match hooked forwards within
+  `verify.tolerance` across both `nn.Linear` and GPT-2 `Conv1D` layouts, and raw weight SHA-256 fingerprints match
+  bit-for-bit before and after.
+- **Exact DLA, error-term-preserving SAE ablation, debiased CKA & closed-form Tuned Lens.** `direct_logit_attribution`
+  reconstructs exact `logit[target] - logit[foil]` to float precision; `sae_ablate_residual` satisfies exact error-term
+  identity `x_hat(z) + e == x` with zero drift when no feature is ablated; `debiased_linear_cka` eliminates finite-sample
+  `N < d` inflation and is invariant to orthogonal rotations and isotropic scaling; `fit_tuned_lens` primal and dual
+  ridge solvers agree to `< 1e-11` in float64 with strict disjoint TRAIN/EVAL separation.
 - **Batching and chunking are exact.** The batched, chunked engine matches naive `intervene()` to `< 1e-11` in
   `float64` across `qwen3`, `llama`, `gpt2`, and `gemma2`, and matches itself across `chunk_rows` and
   `condition_batch_size` to `< 1e-12`.

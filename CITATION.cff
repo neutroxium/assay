@@ -5,7 +5,7 @@ type: software
 authors:
   - name: "neutroxium"
 repository-code: "https://github.com/neutroxium/assay"
-version: 0.5.0
+version: 0.6.0
 date-released: "2026-12-11"
 license: Apache-2.0
 abstract: >-
@@ -19,8 +19,15 @@ abstract: >-
   weight transplants with orthogonal Procrustes residual geometry, weight/
   contrastive/outlier neuron discovery scanning, directional concept erasure
   against Haar-orthogonal nulls, chunked logit-lens trajectories with causality
-  barrier checks, SHA-256 pre-registration integrity digests, side-by-side run
-  comparison, and Markdown/HTML technical report generation.
+  barrier checks, Direct Logit Attribution, null-calibrated activation patching,
+  Attribution Patching with empirical faithfulness verification, disjoint
+  train/eval circuit discovery with compiled o_proj parity and backup-head
+  mediator audits, 4-axis Linear Representation Hypothesis decomposition,
+  5-axis pure-safetensors SAE feature falsification, pure-NumPy FastICA 4-way
+  concept-basis showdowns, exact debiased linear CKA alignment matrices,
+  spectral anisotropy profiles, closed-form ridge Tuned Lens evaluation,
+  SHA-256 pre-registration integrity digests, side-by-side run comparison,
+  and Markdown/HTML technical report generation.
 keywords:
   - mechanistic interpretability
   - neurons
