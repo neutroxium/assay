@@ -57,10 +57,21 @@ def test_debiased_linear_cka_invariances_and_finite_sample_bias_elimination():
     assert r_ind.debiased_cka is not None and abs(r_ind.debiased_cka) < 0.1
     json.dumps(r_ind.to_dict(), allow_nan=False)
 
-    # Constant / zero matrix -> denominator <= 1e-18 -> returns None cleanly (never NaN/Inf)
+    # Constant / zero matrix -> returns None cleanly (never NaN/Inf)
     r_zero = debiased_linear_cka(X, np.zeros_like(X))
     assert r_zero.debiased_cka is None and r_zero.biased_cka is None
     json.dumps(r_zero.to_dict(), allow_nan=False)
+
+    r_const = debiased_linear_cka(X, np.full_like(X, 0.1))
+    assert r_const.debiased_cka is None and r_const.biased_cka is None
+    json.dumps(r_const.to_dict(), allow_nan=False)
+
+    # Extreme scale invariance: 1e-6 (no premature None) and 1e70 (no float64 Gram overflow)
+    for sx, sy in ((1e-6, 1e-6), (1e70, 1e70), (1e-6, 1e70), (1e70, 1e-6)):
+        r_ext = debiased_linear_cka(sx * X, sy * (X @ Q))
+        assert r_ext.debiased_cka is not None and abs(r_ext.debiased_cka - 1.0) < 1e-12, (sx, sy, r_ext)
+        assert r_ext.biased_cka is not None and abs(r_ext.biased_cka - 1.0) < 1e-12, (sx, sy, r_ext)
+        json.dumps(r_ext.to_dict(), allow_nan=False)
 
     # Rejects N < 4, mismatched row counts, and non-finite inputs
     with pytest.raises(ValueError, match="N >= 4"):
@@ -391,3 +402,97 @@ def test_geometry_cli_all_modes_trajectory_hook_prereg_report_compare_and_export
         assert rc == 2 and "Traceback" not in err, (bad_argv, rc, err)
 
 
+def test_geometry_real_bos_detection_preserves_token0_on_bos_free_tokenizers():
+    from assay.core.testing import ByteTokenizer
+
+    texts = ["Alpha beta", "Gamma delta"]
+    # Default tiny_model has ByteTokenizer(add_bos=True, bos_token_id=1): skip_bos=True skips BOS
+    h_bos = tiny_model("qwen3", seed=5, n_layers=2, d_model=16, d_mlp=32, dtype="float64")
+    r_bos_skip = layer_spectral_profile(h_bos, texts=texts, skip_bos=True)
+    r_bos_keep = layer_spectral_profile(h_bos, texts=texts, skip_bos=False)
+    expected_bytes = sum(len(t.encode("utf-8")) for t in texts)
+    assert r_bos_skip.bos_tokens_skipped == len(texts)
+    assert r_bos_skip.n_tokens == expected_bytes
+    assert r_bos_keep.bos_tokens_skipped == 0
+    assert r_bos_keep.n_tokens == expected_bytes + len(texts)
+
+    # BOS-free tokenizer (like Qwen3: bos_token_id=None, add_bos=False): skip_bos=True MUST preserve token 0!
+    h_nobos = tiny_model("qwen3", seed=5, n_layers=2, d_model=16, d_mlp=32, dtype="float64")
+    tok_nobos = ByteTokenizer(add_bos=False)
+    tok_nobos.bos_token_id = None  # type: ignore[assignment]
+    h_nobos.tokenizer = tok_nobos
+
+    r_nb_skip = layer_spectral_profile(h_nobos, texts=texts, skip_bos=True)
+    r_nb_keep = layer_spectral_profile(h_nobos, texts=texts, skip_bos=False)
+    assert r_nb_skip.bos_tokens_skipped == 0
+    assert r_nb_skip.n_tokens == expected_bytes == r_nb_keep.n_tokens
+
+    r_al = representation_alignment_matrix(h_nobos, h_nobos, texts=texts, n_perm=3, seed=0, skip_bos=True)
+    assert r_al.bos_tokens_skipped == 0
+    assert r_al.n_tokens == expected_bytes
+
+    tr = ["First training passage.", "Second training passage."]
+    ev = ["First eval passage.", "Second eval passage."]
+    w_nb = fit_tuned_lens(h_nobos, tr, skip_bos=True)
+    assert w_nb.bos_tokens_skipped == 0
+    assert w_nb.n_train_tokens == sum(len(t.encode("utf-8")) - 1 for t in tr)
+
+    tl_nb = evaluate_tuned_lens(h_nobos, train_texts=tr, eval_texts=ev, n_perm=3, seed=0, skip_bos=True)
+    assert tl_nb.bos_tokens_skipped == 0
+    assert tl_nb.n_eval_tokens == sum(len(t.encode("utf-8")) - 1 for t in ev)
+
+    tl_bos = evaluate_tuned_lens(h_bos, train_texts=tr, eval_texts=ev, n_perm=3, seed=0, skip_bos=True)
+    assert tl_bos.bos_tokens_skipped == len(tr) + len(ev)
+
+
+def test_representation_alignment_rejects_per_passage_count_and_token_id_mismatches():
+    from assay.core.testing import ByteTokenizer
+
+    class _MappedTokenizer(ByteTokenizer):
+        def __init__(self, mapping: dict[str, list[int]]) -> None:
+            super().__init__(add_bos=False)
+            self.bos_token_id = None  # type: ignore[assignment]
+            self._mapping = mapping
+
+        def encode(self, text: str, add_special_tokens: bool = True, **kw):
+            return list(self._mapping[text])
+
+    # Equal total tokens (8 == 8) but per-passage counts [4, 4] vs [3, 5] -> MUST raise ValueError naming passage 0
+    h_a = tiny_model("qwen3", seed=6, n_layers=2, d_model=16, d_mlp=32, dtype="float64")
+    h_b = tiny_model("qwen3", seed=7, n_layers=2, d_model=16, d_mlp=32, dtype="float64")
+    h_a.tokenizer = _MappedTokenizer({"p0": [10, 11, 12, 13], "p1": [20, 21, 22, 23]})
+    h_b.tokenizer = _MappedTokenizer({"p0": [10, 11, 12], "p1": [20, 21, 22, 23, 24]})
+    with pytest.raises(ValueError, match="passage 0"):
+        representation_alignment_matrix(h_a, h_b, texts=["p0", "p1"], n_perm=0)
+
+    # Identical per-passage counts [4, 4] vs [4, 4] but diverging token IDs on passage 1 -> MUST name passage 1
+    h_b.tokenizer = _MappedTokenizer({"p0": [10, 11, 12, 13], "p1": [20, 21, 99, 23]})
+    with pytest.raises(ValueError, match="passage 1"):
+        representation_alignment_matrix(h_a, h_b, texts=["p0", "p1"], n_perm=0)
+
+
+def test_tuned_lens_strict_input_validation_and_overlap_guard():
+    h = tiny_model("qwen3", seed=8, n_layers=2, d_model=16, d_mlp=32, dtype="float64")
+    tr = ["Alpha train passage one.", "Beta train passage two."]
+    ev = ["Gamma eval passage one.", "Delta eval passage two."]
+
+    # Bare str / bytes rejected with TypeError
+    for bad in ("not a sequence of passages", b"bytes input"):
+        with pytest.raises(TypeError):
+            evaluate_tuned_lens(h, train_texts=bad, eval_texts=ev, n_perm=2)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            evaluate_tuned_lens(h, train_texts=tr, eval_texts=bad, n_perm=2)  # type: ignore[arg-type]
+        with pytest.raises(TypeError):
+            fit_tuned_lens(h, bad)  # type: ignore[arg-type]
+
+    # Overlapping train/eval rejected by default (even with surrounding whitespace)
+    ev_overlap = ["  Alpha train passage one. ", "Delta eval passage two."]
+    with pytest.raises(ValueError, match="overlapping"):
+        evaluate_tuned_lens(h, train_texts=tr, eval_texts=ev_overlap, n_perm=3)
+
+    # allow_overlap=True succeeds as exploratory with passes forced False
+    res_ov = evaluate_tuned_lens(h, train_texts=tr, eval_texts=ev_overlap, n_perm=3, allow_overlap=True)
+    assert res_ov.exploratory is True
+    assert res_ov.passes is False
+    assert any("EXPLORATORY" in w or "allow_overlap" in w for w in res_ov.warnings)
+    json.dumps(res_ov.to_dict(), allow_nan=False)

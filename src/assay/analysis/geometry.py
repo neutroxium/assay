@@ -124,15 +124,41 @@ class CKAResult:
         return json_safe(asdict(self))
 
 
+def _normalize_centered_for_cka(A: np.ndarray, name: str) -> tuple[np.ndarray | None, float]:
+    """Center rows of ``A`` and scale to unit Frobenius norm without overflow or underflow.
+
+    Returns ``(A_unit, norm)`` with ``||A_unit||_F == 1`` when ``A`` has non-zero variance, or ``(None, 0.0)`` when
+    ``A`` is constant / zero-variance (within floating-point mean-subtraction rounding).
+    """
+    ac = A - A.mean(axis=0, keepdims=True)
+    if not bool(np.isfinite(ac).all()):
+        raise FloatingPointError(f"centered {name} contains NaN or Inf values")
+    max_abs = float(np.max(np.abs(ac)))
+    if not math.isfinite(max_abs):
+        raise FloatingPointError(f"centered {name} has non-finite magnitude")
+    ref_scale = float(np.max(np.abs(A)))
+    if max_abs == 0.0 or (ref_scale > 0.0 and max_abs <= 16.0 * np.finfo(np.float64).eps * ref_scale):
+        return None, 0.0
+    scaled = ac / max_abs
+    norm_scaled = float(np.linalg.norm(scaled, ord="fro"))
+    if not math.isfinite(norm_scaled) or norm_scaled == 0.0:
+        return None, 0.0
+    unit = scaled / norm_scaled
+    if not bool(np.isfinite(unit).all()):
+        raise FloatingPointError(f"normalized {name} contains NaN or Inf values")
+    return unit, max_abs * norm_scaled
+
+
 def debiased_linear_cka(
     X: np.ndarray | torch.Tensor,
     Y: np.ndarray | torch.Tensor,
 ) -> CKAResult:
-    """Compute exact debiased linear CKA (Song et al. 2012 / Kornblith et al. 2019) and biased linear CKA in float64.
+    """Compute exact scale-invariant debiased (Song et al. 2012) and biased (Kornblith et al. 2019) linear CKA in float64.
 
     Requires ``N >= 4`` matching rows (``d_x`` and ``d_y`` may differ). Invariant to orthogonal transformations,
-    isotropic scaling, and translations; eliminates finite-sample upward bias when ``d >> N``. Returns ``None`` for
-    ``debiased_cka`` / ``biased_cka`` when either self-HSIC denominator is ``<= 1e-18``.
+    isotropic scaling (across extreme magnitudes such as ``1e-6`` to ``1e70``), and translations; eliminates
+    finite-sample upward bias when ``d >> N``. Returns ``None`` for ``debiased_cka`` / ``biased_cka`` when either
+    input is constant / zero-variance or its self-HSIC denominator is ``<= 1e-18``.
     """
     ax = _as_2d_finite_f64(X, "X")
     ay = _as_2d_finite_f64(Y, "Y")
@@ -142,11 +168,23 @@ def debiased_linear_cka(
     if n < 4:
         raise ValueError(f"debiased_linear_cka requires N >= 4 samples, got {n}")
 
-    # Centering leaves unbiased HSIC algebraically identical while preventing catastrophic cancellation on large means.
-    xc = ax - ax.mean(axis=0, keepdims=True)
-    yc = ay - ay.mean(axis=0, keepdims=True)
-    K = xc @ xc.T
-    L = yc @ yc.T
+    # Center and unit-Frobenius-normalize BEFORE forming Gram matrices so CKA is invariant across arbitrary scales
+    # without overflow (e.g. 1e70) or premature denominator underflow (e.g. 1e-6).
+    xu, _ = _normalize_centered_for_cka(ax, "X")
+    yu, _ = _normalize_centered_for_cka(ay, "Y")
+    if xu is None or yu is None:
+        return CKAResult(
+            debiased_cka=None,
+            biased_cka=None,
+            hsic_xy_unbiased=0.0,
+            hsic_xx_unbiased=0.0,
+            hsic_yy_unbiased=0.0,
+            n_samples=n,
+            d_x=int(ax.shape[1]),
+            d_y=int(ay.shape[1]),
+        )
+    K = xu @ xu.T
+    L = yu @ yu.T
     deb, bia, h_xy, h_xx, h_yy = _cka_from_centered_grams(K, L)
     return CKAResult(
         debiased_cka=deb,
@@ -161,26 +199,43 @@ def debiased_linear_cka(
 
 
 # ============================================================================ shared residual capture
+def _resolve_bos_token_id(h: ModelHandle) -> int | None:
+    bos_id = getattr(h.tokenizer, "bos_token_id", None)
+    if bos_id is None or isinstance(bos_id, bool):
+        return None
+    if isinstance(bos_id, (int, np.integer)):
+        return int(bos_id)
+    return None
+
+
 def _capture_all_layer_residuals_np(
     h: ModelHandle,
     texts: Sequence[str],
     *,
     skip_bos: bool = True,
-) -> tuple[list[np.ndarray], list[int]]:
-    """Capture float64 ``[N_tok, d_model]`` residuals for every layer ``0..h.n_layers-1`` and per-text token counts."""
+) -> tuple[list[np.ndarray], list[int], list[list[int]], int]:
+    """Capture float64 ``[N_tok, d_model]`` residuals for every layer ``0..h.n_layers-1``, per-text token counts,
+    per-text captured token IDs, and the exact count of BOS tokens skipped."""
     if h.adapter.loop_steps > 1:
         raise ValueError(f"geometry analysis does not support looped models (loop_steps={h.adapter.loop_steps})")
     per_layer: list[list[np.ndarray]] = [[] for _ in range(h.n_layers)]
     text_counts: list[int] = []
+    text_token_ids: list[list[int]] = []
+    bos_id = _resolve_bos_token_id(h)
+    bos_skipped = 0
 
     for txt in texts:
         batch = h.model_inputs([txt])
         mask = batch["attention_mask"].bool().cpu()[0]  # [T]
+        ids = batch["input_ids"].cpu()[0]
         real_idx = torch.nonzero(mask, as_tuple=False).reshape(-1)
-        if skip_bos and real_idx.numel() > 1:
+        if skip_bos and real_idx.numel() > 1 and bos_id is not None and int(ids[int(real_idx[0])]) == bos_id:
             real_idx = real_idx[1:]
+            bos_skipped += 1
         sel_idx = real_idx.tolist()
         if not sel_idx:
+            text_counts.append(0)
+            text_token_ids.append([])
             continue
 
         cap: dict[int, np.ndarray] = {}
@@ -205,11 +260,12 @@ def _capture_all_layer_residuals_np(
         for L in range(h.n_layers):
             per_layer[L].append(cap[L])
         text_counts.append(len(sel_idx))
+        text_token_ids.append([int(ids[i]) for i in sel_idx])
 
-    if not text_counts:
+    if sum(text_counts) == 0:
         raise ValueError("no tokens captured from provided texts")
     stacked = [np.concatenate(parts, axis=0) for parts in per_layer]
-    return stacked, text_counts
+    return stacked, text_counts, text_token_ids, bos_skipped
 
 
 # ============================================================================ Layer Spectral & Anisotropy Profile
@@ -243,6 +299,7 @@ class SpectralProfileResult:
     layers: list[LayerSpectralStats]
     warnings: list[str]
     caveat: str
+    bos_tokens_skipped: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
@@ -280,7 +337,7 @@ def layer_spectral_profile(
     if not txts:
         raise ValueError("layer_spectral_profile requires at least one non-empty text")
 
-    resids, counts = _capture_all_layer_residuals_np(h, txts, skip_bos=bool(skip_bos))
+    resids, counts, _, bos_skipped = _capture_all_layer_residuals_np(h, txts, skip_bos=bool(skip_bos))
     n_tok = int(sum(counts))
     warnings: list[str] = []
     if n_tok < 4:
@@ -337,6 +394,7 @@ def layer_spectral_profile(
         layers=layer_rows,
         warnings=warnings,
         caveat=caveat,
+        bos_tokens_skipped=bos_skipped,
     )
 
 
@@ -372,6 +430,7 @@ class AlignmentMatrixResult:
     seed: int
     warnings: list[str]
     caveat: str
+    bos_tokens_skipped: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
@@ -408,15 +467,26 @@ def representation_alignment_matrix(
     if not txts:
         raise ValueError("representation_alignment_matrix requires at least one non-empty text")
 
-    res_b, counts_b = _capture_all_layer_residuals_np(h_base, txts, skip_bos=bool(skip_bos))
-    res_t, counts_t = _capture_all_layer_residuals_np(h_target, txts, skip_bos=bool(skip_bos))
-    n_tok_b = int(sum(counts_b))
-    n_tok_t = int(sum(counts_t))
-    if n_tok_b != n_tok_t:
+    res_b, counts_b, tok_ids_b, bos_skipped_b = _capture_all_layer_residuals_np(h_base, txts, skip_bos=bool(skip_bos))
+    res_t, counts_t, tok_ids_t, bos_skipped_t = _capture_all_layer_residuals_np(h_target, txts, skip_bos=bool(skip_bos))
+    if len(counts_b) != len(counts_t):
         raise ValueError(
-            f"Base ({n_tok_b} tokens) and Target ({n_tok_t} tokens) produced different token counts; "
-            "pass models with matching tokenizers or aligned texts"
+            f"Base ({len(counts_b)} passages) and Target ({len(counts_t)} passages) captured different passage counts"
         )
+    for p_idx, (cb, ct, ids_b, ids_t) in enumerate(zip(counts_b, counts_t, tok_ids_b, tok_ids_t)):
+        if cb != ct:
+            raise ValueError(
+                f"Base and Target token counts differ at passage {p_idx}: Base produced {cb} token(s) vs "
+                f"Target {ct} token(s) (per-passage counts {counts_b} vs {counts_t}); "
+                "pass models with matching tokenizers or aligned texts"
+            )
+        if ids_b != ids_t:
+            pos = next(i for i, (a, b) in enumerate(zip(ids_b, ids_t)) if a != b)
+            raise ValueError(
+                f"Base and Target token IDs diverge at passage {p_idx} (position {pos}: {ids_b[pos]} vs {ids_t[pos]}); "
+                "pass models with matching tokenizers"
+            )
+    n_tok_b = int(sum(counts_b))
     if n_tok_b < 4:
         raise ValueError(f"representation_alignment_matrix requires at least 4 tokens, got {n_tok_b}")
 
@@ -424,27 +494,44 @@ def representation_alignment_matrix(
     np_i = int(n_perm)
     seed_i = int(seed)
     warnings: list[str] = []
+    if bos_skipped_b != bos_skipped_t:
+        warnings.append(
+            f"Base skipped {bos_skipped_b} BOS token(s) while Target skipped {bos_skipped_t} BOS token(s); "
+            "remaining per-passage token IDs aligned."
+        )
 
-    # Precompute centered Gram matrices and self-HSIC terms once per layer
+    # Precompute scale-normalized centered Gram matrices and self-HSIC terms once per layer
     grams_b: list[np.ndarray] = []
     self_u_b: list[float] = []
     self_b_b: list[float] = []
-    for R in res_b:
-        rc = R - R.mean(axis=0, keepdims=True)
-        K = rc @ rc.T
-        grams_b.append(K)
-        self_u_b.append(_unbiased_hsic_from_grams(K, K))
-        self_b_b.append(float(np.sum(K * K)))
+    for L, R in enumerate(res_b):
+        ru, _ = _normalize_centered_for_cka(R, f"base_layer_{L}")
+        if ru is None:
+            K = np.zeros((n_tok_b, n_tok_b), dtype=np.float64)
+            grams_b.append(K)
+            self_u_b.append(0.0)
+            self_b_b.append(0.0)
+        else:
+            K = ru @ ru.T
+            grams_b.append(K)
+            self_u_b.append(_unbiased_hsic_from_grams(K, K))
+            self_b_b.append(float(np.sum(K * K)))
 
     grams_t: list[np.ndarray] = []
     self_u_t: list[float] = []
     self_b_t: list[float] = []
-    for R in res_t:
-        rc = R - R.mean(axis=0, keepdims=True)
-        L = rc @ rc.T
-        grams_t.append(L)
-        self_u_t.append(_unbiased_hsic_from_grams(L, L))
-        self_b_t.append(float(np.sum(L * L)))
+    for L, R in enumerate(res_t):
+        ru, _ = _normalize_centered_for_cka(R, f"target_layer_{L}")
+        if ru is None:
+            L_mat = np.zeros((n_tok_b, n_tok_b), dtype=np.float64)
+            grams_t.append(L_mat)
+            self_u_t.append(0.0)
+            self_b_t.append(0.0)
+        else:
+            L_mat = ru @ ru.T
+            grams_t.append(L_mat)
+            self_u_t.append(_unbiased_hsic_from_grams(L_mat, L_mat))
+            self_b_t.append(float(np.sum(L_mat * L_mat)))
 
     deb_mat: list[list[float | None]] = []
     bia_mat: list[list[float | None]] = []
@@ -580,6 +667,7 @@ def representation_alignment_matrix(
         seed=seed_i,
         warnings=warnings,
         caveat=caveat,
+        bos_tokens_skipped=bos_skipped_b,
     )
 
 
@@ -632,13 +720,16 @@ def _capture_next_token_residuals_np(
     texts: Sequence[str],
     *,
     skip_bos: bool = True,
-) -> tuple[list[np.ndarray], np.ndarray, list[int]]:
-    """Capture all-layer float64 residuals at next-token prediction positions, exact next token IDs, and per-text counts."""
+) -> tuple[list[np.ndarray], np.ndarray, list[int], int]:
+    """Capture all-layer float64 residuals at next-token prediction positions, exact next token IDs, per-text counts,
+    and exact count of BOS tokens skipped."""
     if h.adapter.loop_steps > 1:
         raise ValueError(f"tuned lens does not support looped models (loop_steps={h.adapter.loop_steps})")
     per_layer: list[list[np.ndarray]] = [[] for _ in range(h.n_layers)]
     nxt_parts: list[np.ndarray] = []
     text_counts: list[int] = []
+    bos_id = _resolve_bos_token_id(h)
+    bos_skipped = 0
 
     for txt in texts:
         batch = h.model_inputs([txt])
@@ -649,9 +740,10 @@ def _capture_next_token_residuals_np(
             continue
         pred_pos = real_idx[:-1]
         next_pos = real_idx[1:]
-        if skip_bos and pred_pos.numel() > 1:
+        if skip_bos and pred_pos.numel() > 1 and bos_id is not None and int(ids[int(pred_pos[0])]) == bos_id:
             pred_pos = pred_pos[1:]
             next_pos = next_pos[1:]
+            bos_skipped += 1
         sel_list = pred_pos.tolist()
         nxt_arr = ids[next_pos].numpy().astype(np.int64)
 
@@ -683,7 +775,7 @@ def _capture_next_token_residuals_np(
         raise ValueError("no next-token positions captured from provided texts (texts too short)")
     stacked = [np.concatenate(parts, axis=0) for parts in per_layer]
     nxt_all = np.concatenate(nxt_parts, axis=0)
-    return stacked, nxt_all, text_counts
+    return stacked, nxt_all, text_counts, bos_skipped
 
 
 @dataclass
@@ -702,6 +794,7 @@ class TunedLensWeights:
     W: list[np.ndarray]  # [n_layers] of [d_model, d_model] float64
     b: list[np.ndarray]  # [n_layers] of [d_model] float64
     mu: list[np.ndarray]  # [n_layers] of [d_model] float64
+    bos_tokens_skipped: int = 0
 
     def translate(self, layer: int, x: np.ndarray | torch.Tensor) -> np.ndarray:
         """Apply ``T_layer(x) = x + (x - mu_L) @ W_L + b_L`` in float64."""
@@ -732,7 +825,7 @@ def fit_tuned_lens(
         raise ValueError("fit_tuned_lens requires at least one non-empty train text")
 
     alpha_f = float(ridge_alpha)
-    res_tr, _, tr_counts = _capture_next_token_residuals_np(h, tr_txts, skip_bos=bool(skip_bos))
+    res_tr, _, tr_counts, bos_skipped_tr = _capture_next_token_residuals_np(h, tr_txts, skip_bos=bool(skip_bos))
     n_tok = int(sum(tr_counts))
     H_final = res_tr[-1]
     mean_final = H_final.mean(axis=0)
@@ -771,6 +864,7 @@ def fit_tuned_lens(
         W=Ws,
         b=bs,
         mu=mus,
+        bos_tokens_skipped=bos_skipped_tr,
     )
 
 
@@ -818,6 +912,9 @@ class TunedLensResult:
     mean_kl_reduction: float
     warnings: list[str]
     caveat: str
+    bos_tokens_skipped: int = 0
+    exploratory: bool = False
+    passes: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
@@ -889,10 +986,13 @@ def evaluate_tuned_lens(
     seed: int = 0,
     skip_bos: bool = True,
     chunk_rows: int = UNEMBED_ROW_CHUNK,
+    allow_overlap: bool = False,
 ) -> TunedLensResult:
     """Fit closed-form ridge Tuned Lens strictly on TRAIN and evaluate against raw logit lens on disjoint EVAL.
 
     Default splits use :func:`calibration_passages` (TRAIN) vs :func:`heldout_passages` (EVAL) with zero overlap.
+    Rejects bare ``str``/``bytes`` inputs with ``TypeError`` and overlapping TRAIN/EVAL passages with ``ValueError``
+    unless ``allow_overlap=True`` (which marks ``exploratory=True`` and forces ``passes=False``).
     Reports per-layer raw vs tuned KL to final, NLL, top-1 agreement, paired prompt-level 95% bootstrap CIs on
     ``raw_kl - tuned_kl``, and row-shuffled target permutation nulls with Holm-Bonferroni FWER adjustment.
     """
@@ -905,6 +1005,12 @@ def evaluate_tuned_lens(
         raise ValueError(f"n_perm must be an integer >= 0, got {n_perm!r}")
     if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
         raise ValueError(f"seed must be an integer, got {seed!r}")
+    if not isinstance(allow_overlap, bool):
+        raise TypeError(f"allow_overlap must be a bool, got {type(allow_overlap).__name__}")
+    if train_texts is not None and isinstance(train_texts, (str, bytes)):
+        raise TypeError("train_texts must be a sequence of strings, not a bare string or bytes")
+    if eval_texts is not None and isinstance(eval_texts, (str, bytes)):
+        raise TypeError("eval_texts must be a sequence of strings, not a bare string or bytes")
 
     tr_txts = (
         calibration_passages(12)
@@ -925,11 +1031,23 @@ def evaluate_tuned_lens(
     np_i = int(n_perm)
     seed_i = int(seed)
     warnings: list[str] = []
-    if set(tr_txts) & set(ev_txts):
-        warnings.append("Train and eval texts overlap; use disjoint splits for unbiased held-out Tuned Lens scoring.")
+    overlap = {t.strip() for t in tr_txts} & {t.strip() for t in ev_txts}
+    exploratory = False
+    if overlap:
+        if not allow_overlap:
+            raise ValueError(
+                f"train_texts and eval_texts share {len(overlap)} overlapping passage(s); "
+                "use strictly disjoint splits for unbiased held-out Tuned Lens evaluation "
+                "(or pass allow_overlap=True for exploratory scoring only)"
+            )
+        exploratory = True
+        warnings.append(
+            f"EXPLORATORY (allow_overlap=True): train_texts and eval_texts share {len(overlap)} overlapping "
+            "passage(s); held-out KL reduction is in-sample biased and passes is forced False."
+        )
 
     # Stage 1: Fit translators strictly on TRAIN (separate forwards, zero eval leakage)
-    res_tr, _, tr_counts = _capture_next_token_residuals_np(h, tr_txts, skip_bos=bool(skip_bos))
+    res_tr, _, tr_counts, bos_skipped_tr = _capture_next_token_residuals_np(h, tr_txts, skip_bos=bool(skip_bos))
     n_tr_tok = int(sum(tr_counts))
     H_fin_tr = res_tr[-1]
     mean_fin_tr = H_fin_tr.mean(axis=0)
@@ -980,7 +1098,9 @@ def evaluate_tuned_lens(
         Ws.append(W_L)
 
     # Stage 2: Disjoint EVAL capture & chunked unembedding
-    res_ev, nxt_ev_np, ev_counts = _capture_next_token_residuals_np(h, ev_txts, skip_bos=bool(skip_bos))
+    res_ev, nxt_ev_np, ev_counts, bos_skipped_ev = _capture_next_token_residuals_np(
+        h, ev_txts, skip_bos=bool(skip_bos)
+    )
     n_ev_tok = int(sum(ev_counts))
     eval_sha = _texts_sha256(ev_txts)
     nxt_ev = torch.from_numpy(nxt_ev_np).long()
@@ -1091,6 +1211,14 @@ def evaluate_tuned_lens(
     ]
     inter_reds = [ls.kl_reduction for ls in layer_stats[:-1]]
     mean_red = float(np.mean(inter_reds)) if inter_reds else 0.0
+    passes = (
+        False
+        if exploratory or np_i == 0
+        else any(
+            ls.p_kl_reduction_holm is not None and ls.p_kl_reduction_holm <= 0.05 and ls.kl_reduction > 0.0
+            for ls in layer_stats[:-1]
+        )
+    )
 
     caveat = (
         f"Closed-form ridge Tuned Lens (alpha={alpha_f:g}) on {h.name} ({h.dtype}): fit strictly on "
@@ -1121,4 +1249,7 @@ def evaluate_tuned_lens(
         mean_kl_reduction=mean_red,
         warnings=warnings,
         caveat=caveat,
+        bos_tokens_skipped=bos_skipped_tr + bos_skipped_ev,
+        exploratory=exploratory,
+        passes=passes,
     )
