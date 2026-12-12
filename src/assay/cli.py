@@ -642,6 +642,8 @@ def _cmd_verify(args: argparse.Namespace) -> int:
     }
     if proc is not None:
         payload["ref"] = args.ref
+        payload["mode"] = proc.mode
+        payload["value"] = proc.value
     if recipe_spec is not None:
         payload["recipe"] = recipe_spec.to_dict()
     _emit(args, payload, "\n".join(lines))

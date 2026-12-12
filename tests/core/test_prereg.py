@@ -394,8 +394,55 @@ def test_prereg_all_14_verbs_pass_end_to_end_via_cli(capsys, tmp_path: Path):
 
     # Full verify procedure normalizes float formatting ('1.0' == '1')
     ver_data = json.loads((tmp_path / "verify_res.json").read_text(encoding="utf-8"))
+    assert ver_data["mode"] == "add" and ver_data["value"] == 1.0
     ver_float_spec = PreregSpec(verb="verify", model=ver_data["model"], recipe="L1 N5 add 1.0", n_controls=1, seed=0)
     assert verify_result_against_prereg(ver_data, ver_float_spec).passed is True
+
+    # Full-precision float64 verify value: ':g' rounding ('1.0000001' -> '1') must NOT hide value mismatches
+    ver_prec_p = tmp_path / "verify_prec.json"
+    assert cli.main(["verify", "L1 N5", "--tiny", "--mode", "add", "--value", "1.0000001", "--n-controls", "0",
+                     "--seed", "0", "--json", "--out", str(ver_prec_p)]) == 0
+    capsys.readouterr()
+    ver_prec = json.loads(ver_prec_p.read_text(encoding="utf-8"))
+    assert ver_prec["mode"] == "add" and ver_prec["value"] == pytest.approx(1.0000001, rel=0.0, abs=1e-15)
+    assert verify_result_against_prereg(
+        ver_prec,
+        PreregSpec(verb="verify", model=ver_prec["model"], recipe="L1 N5 add 1.0000001", n_controls=0, seed=0),
+    ).passed is True
+    assert verify_result_against_prereg(
+        ver_prec,
+        PreregSpec(verb="verify", model=ver_prec["model"], recipe="L1 N5 add 1", n_controls=0, seed=0),
+    ).passed is False
+    assert verify_result_against_prereg(
+        ver_data,
+        PreregSpec(verb="verify", model=ver_data["model"], recipe="L1 N5 add 1.0000001", n_controls=1, seed=0),
+    ).passed is False
+
+    # Mean verify procedure records mode='mean', value=None
+    ver_mean_p = tmp_path / "verify_mean.json"
+    assert cli.main(["verify", "L1 N5", "--tiny", "--mode", "mean", "--n-controls", "0", "--seed", "0",
+                     "--json", "--out", str(ver_mean_p)]) == 0
+    capsys.readouterr()
+    ver_mean = json.loads(ver_mean_p.read_text(encoding="utf-8"))
+    assert ver_mean["mode"] == "mean" and ver_mean["value"] is None
+    assert verify_result_against_prereg(
+        ver_mean,
+        PreregSpec(verb="verify", model=ver_mean["model"], recipe="L1 N5 mean", n_controls=0, seed=0),
+    ).passed is True
+    assert verify_result_against_prereg(
+        ver_mean,
+        PreregSpec(verb="verify", model=ver_mean["model"], recipe="L1 N5 add 1", n_controls=0, seed=0),
+    ).passed is False
+
+    # Oscilloscope always derives ref from (layer, neuron, pole) first, ignoring any hand-injected 'ref'
+    for bad_pole in ("-", "neg", None):
+        spoofed = dict(osc_data)
+        spoofed["ref"] = "L1 N5 +"
+        if bad_pole is None:
+            spoofed.pop("pole", None)
+        else:
+            spoofed["pole"] = bad_pole
+        assert verify_result_against_prereg(spoofed, osc_spec).passed is False, bad_pole
 
     # Audit n_mixtures below frozen n_controls floor is caught as a deviation
     audit_res_dict = json.loads((tmp_path / "audit_res.json").read_text(encoding="utf-8"))

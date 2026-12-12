@@ -354,27 +354,45 @@ def compare_runs(
             return has_num
         return False
 
+    def _compare_numeric_lists(name: str, a_list: list[Any], b_list: list[Any]) -> None:
+        if len(a_list) != len(b_list):
+            setting_diffs.append(FieldDiff(field=name, a=a_list, b=b_list))
+            return
+        for idx, (ea, eb) in enumerate(zip(a_list, b_list)):
+            elem_name = f"{name}[{idx}]"
+            if isinstance(ea, list) and isinstance(eb, list):
+                _compare_numeric_lists(elem_name, ea, eb)
+            elif isinstance(ea, list) or isinstance(eb, list):
+                setting_diffs.append(FieldDiff(field=elem_name, a=ea, b=eb))
+            else:
+                _compare_scalar_pair(elem_name, ea, eb)
+
     for k in all_keys:
         in_a = k in fa
         in_b = k in fb
         va = fa.get(k)
         vb = fb.get(k)
         if k in _SETTING_KEYS or k.startswith("settings."):
-            if va != vb:
+            if va != vb or isinstance(va, bool) != isinstance(vb, bool):
                 setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
             continue
-        if (
-            k in _VERDICT_KEYS
-            or k.startswith(("verdict_flags.", "privilege_gate_checks."))
-            or (in_a and in_b and isinstance(va, bool) and isinstance(vb, bool))
-        ):
-            if va != vb:
+        if k in _VERDICT_KEYS or k.startswith(("verdict_flags.", "privilege_gate_checks.")):
+            if not (in_a and in_b) or va != vb or isinstance(va, bool) != isinstance(vb, bool):
                 verdict_changes.append(FieldDiff(field=k, a=va, b=vb))
             continue
         if any(k == p or k.startswith(p) for p in _SKIP_METRIC_PREFIXES):
             continue
         leaf = k.rsplit(".", 1)[-1]
         if leaf in _SKIP_METRIC_LEAF_NAMES:
+            continue
+
+        if isinstance(va, bool) or isinstance(vb, bool):
+            if in_a and not isinstance(va, bool):
+                _validate_numeric_value(k, va)
+            if in_b and not isinstance(vb, bool):
+                _validate_numeric_value(k, vb)
+            if not (in_a and in_b) or va != vb or isinstance(va, bool) != isinstance(vb, bool):
+                verdict_changes.append(FieldDiff(field=k, a=va, b=vb))
             continue
 
         if not (in_a and in_b):
@@ -388,11 +406,7 @@ def compare_runs(
             has_b = _validate_numeric_value(k, vb)
             if not (has_a or has_b):
                 continue
-            if len(va) != len(vb):
-                setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
-                continue
-            for idx, (ea, eb) in enumerate(zip(va, vb)):
-                _compare_scalar_pair(f"{k}[{idx}]", ea, eb)
+            _compare_numeric_lists(k, va, vb)
             continue
 
         if isinstance(va, list) or isinstance(vb, list):

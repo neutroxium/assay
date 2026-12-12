@@ -241,6 +241,21 @@ def test_compare_runs_reproducibility_diffs_sign_flips_and_rendering(tmp_path: P
     with pytest.raises(ValueError, match="overflows float64"):
         compare_runs(er_a, er_huge)
 
+    # Nested numeric list diffs record MetricDiff entries and flip numeric_match=False
+    mat_a = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "scores": [[0.1, 0.2], [0.3, 0.4]], "n_controls": 2}
+    mat_b = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "scores": [[0.1, 0.9], [0.3, 0.4]], "n_controls": 2}
+    cmp_mat = compare_runs(mat_a, mat_b)
+    assert cmp_mat.numeric_match is False and cmp_mat.exact_match is False
+    assert any(m.name == "scores[0][1]" and not m.within_tol for m in cmp_mat.metric_diffs)
+    assert cmp_mat.max_abs_delta == pytest.approx(0.7, abs=1e-12)
+
+    # Deleting a boolean flag outside skip prefixes records a verdict_change and never returns exact_match=True
+    flag_a = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "passes_custom_gate": True, "n_controls": 2}
+    flag_b = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "n_controls": 2}
+    cmp_flag = compare_runs(flag_a, flag_b)
+    assert cmp_flag.exact_match is False and cmp_flag.n_verdict_changes == 1
+    assert cmp_flag.verdict_changes[0].field == "passes_custom_gate"
+
 
 def test_v05_public_exports_complete_and_importable():
     import assay

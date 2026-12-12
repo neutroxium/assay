@@ -715,8 +715,8 @@ def _extract_verify_selector_from_result(res: Mapping[str, Any]) -> tuple[int, t
     return None
 
 
-def _normalize_verify_procedure(text: str) -> str | None:
-    """Normalize a single-layer verify procedure like ``'L1 N5 add 1.0'`` -> ``'L1 N5 add 1'``."""
+def _parse_verify_procedure(text: str) -> tuple[int, tuple[int, ...], str, float | None] | None:
+    """Parse a single-layer verify procedure like ``'L1 N5 add 1.0000001'`` or ``'L1 N5 mean'``."""
     parts = text.split()
     if len(parts) not in (3, 4):
         return None
@@ -727,18 +727,17 @@ def _normalize_verify_procedure(text: str) -> str | None:
     mode = parts[2]
     if mode not in ("add", "mul", "clamp", "mean"):
         return None
-    ns = ",".join(map(str, neurons))
     if mode == "mean":
-        return f"L{layer} N{ns} mean" if len(parts) == 3 else None
+        return (layer, neurons, mode, None) if len(parts) == 3 else None
     if len(parts) != 4:
         return None
     try:
         val = float(parts[3])
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
     if not math.isfinite(val):
         return None
-    return f"L{layer} N{ns} {mode} {val:g}"
+    return layer, neurons, mode, val
 
 
 def _extract_oscilloscope_ref(res: Mapping[str, Any]) -> str | None:
@@ -838,9 +837,10 @@ def verify_result_against_prereg(
                         f"recipe sha256 mismatch: result has {actual_sha!r}, expected {exp_sha!r}"
                     )
         else:
-            raw_ref = rec_obj if isinstance(rec_obj, str) else (res.get("ref") or res.get("procedure"))
-            if (not isinstance(raw_ref, str) or not raw_ref.strip()) and inferred == "oscilloscope":
+            if inferred == "oscilloscope":
                 raw_ref = _extract_oscilloscope_ref(res)
+            else:
+                raw_ref = rec_obj if isinstance(rec_obj, str) else (res.get("ref") or res.get("procedure"))
             if not isinstance(raw_ref, str) or not raw_ref.strip():
                 checks["recipe_canonical"] = False
                 checks["recipe_sha256"] = False
@@ -853,10 +853,43 @@ def verify_result_against_prereg(
                     ok = act_sel is not None and act_sel == exp_sel
                 else:
                     target_str = proc_str if isinstance(proc_str, str) and proc_str.strip() else raw_ref
-                    norm_act = _normalize_verify_procedure(target_str)
-                    norm_exp = _normalize_verify_procedure(spec.recipe)
-                    if norm_act is not None and norm_exp is not None:
-                        ok = norm_act == norm_exp
+                    exp_proc = _parse_verify_procedure(spec.recipe)
+                    act_proc = _parse_verify_procedure(target_str)
+                    if exp_proc is not None and ("mode" in res or "value" in res):
+                        exp_layer, exp_neurons, exp_mode, exp_val = exp_proc
+                        act_sel = _extract_verify_selector_from_result(res)
+                        act_mode = res.get("mode")
+                        act_val_raw = res.get("value")
+                        sel_ok = act_sel is not None and act_sel == (exp_layer, exp_neurons)
+                        mode_ok = isinstance(act_mode, str) and act_mode == exp_mode and (
+                            act_proc is None or act_proc[2] == exp_mode
+                        )
+                        if exp_mode == "mean":
+                            val_ok = act_val_raw is None
+                        elif isinstance(act_val_raw, bool) or not isinstance(act_val_raw, (int, float)):
+                            val_ok = False
+                        else:
+                            try:
+                                act_val = float(act_val_raw)
+                                val_ok = (
+                                    exp_val is not None
+                                    and math.isfinite(act_val)
+                                    and abs(exp_val - act_val) <= 1e-12
+                                )
+                            except OverflowError:
+                                val_ok = False
+                        ok = sel_ok and mode_ok and val_ok
+                    elif exp_proc is not None and act_proc is not None:
+                        sel_mode_ok = act_proc[:3] == exp_proc[:3]
+                        if exp_proc[2] == "mean":
+                            val_ok = act_proc[3] is None
+                        else:
+                            val_ok = (
+                                act_proc[3] is not None
+                                and exp_proc[3] is not None
+                                and abs(exp_proc[3] - act_proc[3]) <= 1e-12
+                            )
+                        ok = sel_mode_ok and val_ok
                     else:
                         ok = " ".join(target_str.split()) == " ".join(spec.recipe.split())
                 checks["recipe_canonical"] = ok
