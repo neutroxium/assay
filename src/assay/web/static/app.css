@@ -306,6 +306,10 @@ svg text.cell-mark { fill: var(--ink); font-weight: 700; font-size: 12px; }
 .dot-null { fill: var(--neutral); stroke: var(--panel); stroke-width: 1; }
 .cell { stroke: var(--panel); stroke-width: 2; }
 .cell-base { fill: var(--s2); }
+.cell-pos { fill: var(--s1); }
+.cell-neg { fill: var(--s2); }
+.cell-diag { fill: none; stroke: var(--ink); stroke-width: 2; }
+.cell-peak { fill: var(--ink); }
 .cell-frame-syn { fill: none; stroke: var(--s1); stroke-width: 3; }
 .cell-frame-ant { fill: none; stroke: var(--s3); stroke-width: 3; }
 .cell-frame-weak { stroke-dasharray: 4 3; }

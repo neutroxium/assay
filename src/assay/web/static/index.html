@@ -27,6 +27,7 @@
 <nav class="tabs" aria-label="Workbench views">
   <a href="#transplant" data-view="transplant">Transplant Lab</a>
   <a href="#audit" data-view="audit">Neuron Audit &amp; Phase</a>
+  <a href="#mechanisms" data-view="mechanisms">Patch, Features &amp; Geometry</a>
   <a href="#probe" data-view="probe">Oscilloscope, Steer &amp; Verify</a>
   <a href="#runs" data-view="runs">Runs &amp; JSON Inspector</a>
 </nav>
@@ -299,7 +300,189 @@
     <div class="results" data-results="audit" aria-live="polite"></div>
   </section>
 
-  <!-- 3. Oscilloscope, Steer & Verify -->
+  <!-- 3. Patch, Features & Geometry -->
+  <section class="view" id="view-mechanisms" hidden>
+    <div class="intro">
+      <h1>Patch, Features &amp; Geometry</h1>
+      <p>Causal head patching, AtP faithfulness, split circuits and backup mediators; 4-axis LRH, SAE falsification
+        and 4-way basis showdowns; debiased CKA, spectral anisotropy and closed-form Tuned Lens.</p>
+    </div>
+    <div class="subtabs" role="tablist">
+      <button type="button" role="tab" data-sub="patch" aria-selected="true">Patch &amp; Circuits</button>
+      <button type="button" role="tab" data-sub="features">Features &amp; LRH</button>
+      <button type="button" role="tab" data-sub="geometry">Geometry &amp; Lens</button>
+    </div>
+
+    <form class="panel" data-verb="patch" data-panel="patch" autocomplete="off">
+      <div class="fields">
+        <label>Mode
+          <select data-param="mode">
+            <option value="">circuit (split verify)</option>
+            <option>atp</option>
+            <option>denoise</option>
+            <option>noise</option>
+            <option>dla</option>
+            <option>mediators</option>
+          </select>
+        </label>
+        <label>Preset
+          <select data-param="preset">
+            <option value="">ioi (default)</option>
+            <option>factual</option>
+            <option>arithmetic</option>
+            <option>syntax</option>
+          </select>
+        </label>
+        <label>Granularity (denoise/noise)
+          <select data-param="granularity">
+            <option value="">head</option>
+            <option>mlp</option>
+            <option>resid</option>
+          </select>
+        </label>
+        <label>Direction (mediators)
+          <select data-param="direction">
+            <option value="">denoise</option>
+            <option>noise</option>
+          </select>
+        </label>
+        <label>Discovery (circuit/mediators)
+          <select data-param="discovery">
+            <option value="">atp</option>
+            <option>exact</option>
+          </select>
+        </label>
+        <label>Positions
+          <select data-param="positions">
+            <option value="">auto</option>
+            <option>all</option>
+            <option>last</option>
+          </select>
+        </label>
+        <label>k heads <input data-param="k_heads" inputmode="numeric" placeholder="4"></label>
+        <label>Verify top-k (AtP) <input data-param="verify_top_k" inputmode="numeric" placeholder="6"></label>
+        <label>Controls <input data-param="n_controls" inputmode="numeric" placeholder="19"></label>
+        <label>Train fraction <input data-param="train_frac" inputmode="decimal" placeholder="0.5"></label>
+        <label>Layers <input data-param="layers" placeholder="all (e.g. 0,1,2)"></label>
+        <label>Family <input data-param="family" spellcheck="false" placeholder="auto"></label>
+        <label>Seed <input data-param="seed" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" data-param="compile_check" data-kind="flag"> Compile o_proj parity check (circuit mode)</label>
+      </div>
+      <div class="model-row"></div>
+      <div class="actions">
+        <button type="submit">Run patching</button>
+        <button type="button" class="button-quiet" data-preset-fill="patch_circuit_demo">Fill circuit demo</button>
+        <button type="button" class="button-quiet" data-preset-fill="patch_atp_demo">Fill AtP demo</button>
+        <button type="button" class="button-quiet" data-preset-fill="patch_mediators_demo">Fill mediators demo</button>
+      </div>
+    </form>
+
+    <form class="panel" data-verb="features" data-panel="features" autocomplete="off" hidden>
+      <div class="fields">
+        <label>Mode
+          <select data-param="mode">
+            <option value="">lrh (4-axis)</option>
+            <option>compare</option>
+            <option>sae</option>
+          </select>
+        </label>
+        <label>Layer <input data-param="layer" inputmode="numeric" placeholder="1"></label>
+        <label>Preset (lrh / compare)
+          <select data-param="preset">
+            <option value="">default / inline</option>
+            <option>factual_vs_math</option>
+            <option>formal_vs_casual</option>
+            <option>sentiment</option>
+          </select>
+        </label>
+        <label>Feature index (sae) <input data-param="feature_idx" inputmode="numeric" placeholder="0"></label>
+        <label>Position
+          <select data-param="position">
+            <option value="">last</option>
+            <option>mean</option>
+            <option>all</option>
+          </select>
+        </label>
+        <label>Dose <input data-param="dose" inputmode="decimal" placeholder="1.0"></label>
+        <label>Controls <input data-param="n_controls" inputmode="numeric" placeholder="19"></label>
+        <label>Mixtures (sae) <input data-param="n_mixtures" inputmode="numeric" placeholder="19"></label>
+        <label>Permutations (lrh) <input data-param="n_perm" inputmode="numeric" placeholder="49"></label>
+        <label>FastICA components <input data-param="n_ica" inputmode="numeric" placeholder="8"></label>
+        <label>Train fraction <input data-param="train_frac" inputmode="decimal" placeholder="0.5"></label>
+        <label>Family <input data-param="family" spellcheck="false" placeholder="auto"></label>
+        <label>Seed <input data-param="seed" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" data-param="use_tiny_sae" data-kind="flag"> Synthetic tiny SAE (sae / compare on real model)</label>
+      </div>
+      <details><summary>Inline contrastive prompts (lrh / compare without preset)</summary>
+        <div class="fields fields-wide">
+          <label>Positive prompts, one per line (at least 2)
+            <textarea data-param="pos_texts" data-kind="lines" rows="3"></textarea>
+          </label>
+          <label>Negative prompts, one per line (at least 2)
+            <textarea data-param="neg_texts" data-kind="lines" rows="3"></textarea>
+          </label>
+        </div>
+      </details>
+      <details><summary>Target passages (sae mode)</summary>
+        <div class="fields fields-wide">
+          <label>One per line (default: held-out passages)
+            <textarea data-param="texts" data-kind="lines" rows="3"></textarea>
+          </label>
+        </div>
+      </details>
+      <div class="model-row"></div>
+      <div class="actions">
+        <button type="submit">Run feature audit</button>
+        <button type="button" class="button-quiet" data-preset-fill="features_lrh_demo">Fill LRH demo</button>
+        <button type="button" class="button-quiet" data-preset-fill="features_compare_demo">Fill 4-way showdown</button>
+        <button type="button" class="button-quiet" data-preset-fill="features_sae_demo">Fill SAE demo</button>
+      </div>
+    </form>
+
+    <form class="panel" data-verb="geometry" data-panel="geometry" autocomplete="off" hidden>
+      <div class="fields">
+        <label>Mode
+          <select data-param="mode">
+            <option value="">spectrum</option>
+            <option>align</option>
+            <option>tuned_lens</option>
+          </select>
+        </label>
+        <label class="span-2">Target checkpoint (align mode; omit when Tiny is checked)
+          <input data-param="target_model" class="target-input" spellcheck="false" placeholder="Qwen/Qwen3-0.6B">
+        </label>
+        <label>Ridge alpha (tuned lens) <input data-param="ridge_alpha" inputmode="decimal" placeholder="1.0"></label>
+        <label>Permutations <input data-param="n_perm" inputmode="numeric" placeholder="19"></label>
+        <label>Family <input data-param="family" spellcheck="false" placeholder="auto"></label>
+        <label>Seed <input data-param="seed" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" data-param="run_procrustes" data-kind="bool" checked> Diagonal Procrustes (align)</label>
+        <label><input type="checkbox" data-param="include_bos" data-kind="flag"> Include BOS tokens</label>
+      </div>
+      <details><summary>Passages</summary>
+        <div class="fields fields-wide">
+          <label>One per line (default: built-in held-out passages)
+            <textarea data-param="texts" data-kind="lines" rows="3"></textarea>
+          </label>
+        </div>
+      </details>
+      <div class="model-row"></div>
+      <div class="actions">
+        <button type="submit">Run geometry</button>
+        <button type="button" class="button-quiet" data-preset-fill="geometry_align_demo">Fill CKA align demo</button>
+        <button type="button" class="button-quiet" data-preset-fill="geometry_tuned_lens_demo">Fill Tuned Lens demo</button>
+        <button type="button" class="button-quiet" data-preset-fill="geometry_spectrum_demo">Fill spectrum demo</button>
+      </div>
+    </form>
+    <div class="results" data-results="mechanisms" aria-live="polite"></div>
+  </section>
+
+  <!-- 4. Oscilloscope, Steer & Verify -->
   <section class="view" id="view-probe" hidden>
     <div class="intro">
       <h1>Oscilloscope, Steer &amp; Verify</h1>
@@ -480,7 +663,7 @@
     <div class="panel drop" id="drop">
       <p><strong>Drop an <code>assay --json</code> file here</strong>, or choose one.</p>
       <p class="hint">Transplant (single or combined study), audit, ablate, steer, phase, interactions, decompose,
-        oscilloscope, verify, scan, erase, trajectory, compare, info, prereg and benchmark files.</p>
+        oscilloscope, verify, scan, erase, trajectory, patch, features, geometry, compare, info, prereg and benchmark files.</p>
       <input type="file" id="file" accept=".json,application/json" multiple>
     </div>
     <div class="panel">

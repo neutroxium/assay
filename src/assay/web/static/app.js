@@ -3,7 +3,7 @@
   "use strict";
 
   const { h, badge, renderResult, detectKind } = window.AssayViews;
-  const VIEWS = ["transplant", "audit", "probe", "runs"];
+  const VIEWS = ["transplant", "audit", "mechanisms", "probe", "runs"];
   const MAX_FILE_BYTES = 16 * 1024 * 1024;
   const POLL_MS = 600;
   const PENDING = new Set(["queued", "running"]);
@@ -241,6 +241,11 @@
     if (verb === "scan" && params.mode === "contrastive" && !params.preset && !params.pos_texts && !params.neg_texts) {
       params.preset = "injection";
     }
+    if (verb === "features" && params.mode === "sae") {
+      delete params.preset;
+      delete params.pos_texts;
+      delete params.neg_texts;
+    }
     const button = $('button[type="submit"]', form);
     button.disabled = true;
     try {
@@ -283,6 +288,42 @@
       values: { ref: "L1 N5,9", mode: "add", value: "0.5", n_controls: "5", seed: "0" },
       flags: { tiny: true },
     },
+    patch_circuit_demo: {
+      values: { mode: "", preset: "", k_heads: "2", n_controls: "3", train_frac: "0.5", seed: "0" },
+      flags: { tiny: true, compile_check: true },
+    },
+    patch_atp_demo: {
+      values: { mode: "atp", preset: "", verify_top_k: "3", n_controls: "3", seed: "0" },
+      flags: { tiny: true, compile_check: false },
+    },
+    patch_mediators_demo: {
+      values: { mode: "mediators", preset: "", k_heads: "2", n_controls: "3", train_frac: "0.5", seed: "0" },
+      flags: { tiny: true, compile_check: false },
+    },
+    features_lrh_demo: {
+      values: { mode: "", layer: "1", preset: "factual_vs_math", dose: "1.0", n_controls: "3", n_perm: "5", seed: "0" },
+      flags: { tiny: true, use_tiny_sae: false },
+    },
+    features_compare_demo: {
+      values: { mode: "compare", layer: "1", preset: "factual_vs_math", n_controls: "3", n_ica: "4", seed: "0" },
+      flags: { tiny: true, use_tiny_sae: false },
+    },
+    features_sae_demo: {
+      values: { mode: "sae", layer: "1", preset: "", feature_idx: "0", n_controls: "3", n_mixtures: "3", seed: "0" },
+      flags: { tiny: true, use_tiny_sae: false },
+    },
+    geometry_align_demo: {
+      values: { mode: "align", target_model: "", n_perm: "3", seed: "0" },
+      flags: { tiny: true, run_procrustes: true, include_bos: false },
+    },
+    geometry_tuned_lens_demo: {
+      values: { mode: "tuned_lens", target_model: "", ridge_alpha: "1.0", n_perm: "3", seed: "0" },
+      flags: { tiny: true, include_bos: false },
+    },
+    geometry_spectrum_demo: {
+      values: { mode: "", target_model: "", seed: "0" },
+      flags: { tiny: true, include_bos: false },
+    },
   };
 
   function applyDemoPreset(form, key) {
@@ -313,8 +354,10 @@
     for (const slot of $$(".model-row")) {
       slot.appendChild(template.content.cloneNode(true));
       const tiny = $(".tiny-toggle", slot);
+      const form = slot.closest("form[data-verb]");
       const fields = $$(".model-input, .dtype-input", slot);
-      const sync = () => fields.forEach((f) => { f.disabled = tiny.checked; });
+      const targetFields = form ? $$(".target-input", form) : [];
+      const sync = () => fields.concat(targetFields).forEach((f) => { f.disabled = tiny.checked; });
       tiny.addEventListener("change", sync);
       sync();
     }

@@ -396,7 +396,11 @@ def test_hostile_model_urls_are_400(server, source):
     for verb, params in [("oscilloscope", {"model": source, "ref": "L1 N5 +"}),
                          ("transplant", {"base_model": "Qwen/Qwen3-0.6B-Base", "target_model": source}),
                          ("transplant", {"base_model": source, "target_model": "Qwen/Qwen3-0.6B"}),
-                         ("transplant", {"base_model": "Qwen/Qwen3-0.6B-Base", "adapter": source})]:
+                         ("transplant", {"base_model": "Qwen/Qwen3-0.6B-Base", "adapter": source}),
+                         ("patch", {"model": source, "mode": "dla"}),
+                         ("features", {"model": source, "mode": "lrh", "layer": 1}),
+                         ("geometry", {"model": "Qwen/Qwen3-0.6B-Base", "mode": "align", "target_model": source}),
+                         ("geometry", {"model": source, "mode": "spectrum"})]:
         status, payload = run(server, verb, params)
         assert status == 400, (verb, payload)
     assert not server.runner.jobs()
@@ -459,6 +463,13 @@ JOBS = {
               {"kind", "projection_drop_fraction", "target_kl", "compile_check"}),
     "trajectory": ({"tiny": True, "recipe": "L2 N5 +1.0", "texts": ["The river rose over its banks today."]},
                    {"kind", "trajectory_mode", "causality_barrier_ok", "layer_stats"}),
+    "patch": ({"tiny": True, "mode": "circuit", "preset": "ioi", "k_heads": 2, "n_controls": 2, "compile_check": True},
+              {"kind", "patch_mode", "circuit_heads", "eval_sufficiency_recovery", "compile_check"}),
+    "features": ({"tiny": True, "mode": "lrh", "layer": 1, "preset": "factual_vs_math", "n_controls": 2, "n_perm": 3},
+                 {"kind", "features_mode", "verdict_matrix", "read_auroc", "lrh_dissociation"}),
+    "geometry": ({"tiny": True, "mode": "spectrum",
+                  "texts": ["The river rose over its banks today.", "A small creek feeds the lake below."]},
+                 {"kind", "geometry_mode", "layers", "n_tokens"}),
     "info": ({"tiny": True, "family": "gpt2"}, {"kind", "family", "n_layers", "conv1d"}),
 }
 
@@ -812,7 +823,8 @@ def test_every_form_field_is_one_the_api_accepts():
     for verb, block in re.findall(r'<form [^>]*data-verb="(\w+)".*?>(.*?)</form>', page, re.S):
         names = set(re.findall(r'data-param="(\w+)"', block))
         accepted = set(runner_mod.VERBS[verb][2]) | (
-            {"pos_texts", "neg_texts"} if verb in ("decompose", "scan", "erase") else set()
+            {"pos_texts", "neg_texts", "use_tiny_sae"} if verb == "features"
+            else ({"pos_texts", "neg_texts"} if verb in ("decompose", "scan", "erase") else set())
         )
         assert names <= accepted, (verb, names - accepted)
         assert set(runner_mod.VERBS[verb][3]) <= names, verb
@@ -993,6 +1005,147 @@ def test_ui_demo_presets_and_compare_ids_are_wired():
     for elem_id in ("compare-panel", "compare-a", "compare-b", "compare-go", "compare-hint", "compare-output"):
         assert f'id="{elem_id}"' in page
     presets_in_html = set(re.findall(r'data-preset-fill="(\w+)"', page))
-    assert presets_in_html
+    assert {"patch_circuit_demo", "features_lrh_demo", "geometry_align_demo"} <= presets_in_html
     for key in presets_in_html:
         assert f"{key}:" in app_js, key
+
+
+def test_v06_verbs_security_modes_reports_compare_and_charts_js(shared):
+    """Test patch, features, and geometry over HTTP: security rejections, all modes, report/compare, and charts.js."""
+    # File paths and invalid cross-parameter combinations must be refused with HTTP 400
+    for verb, bad_params, match in [
+        ("patch", {"tiny": True, "prompts_json": "C:/secrets/prompts.json"}, "unknown parameter"),
+        ("patch", {"tiny": True, "mode": "dla", "compile_check": True}, "compile_check"),
+        ("patch", {"tiny": True, "mode": "circuit", "train_frac": 1.2}, "train_frac"),
+        ("patch", {"tiny": True, "family": "not_a_real_family"}, "unknown family"),
+        ("features", {"tiny": True, "mode": "sae", "sae": "C:/secrets/sae.safetensors"}, "unknown parameter"),
+        ("features", {"tiny": True, "mode": "lrh", "pos_file": "C:/secrets/p.txt"}, "unknown parameter"),
+        ("features", {"tiny": True, "mode": "lrh", "neg_file": "C:/secrets/n.txt"}, "unknown parameter"),
+        ("features", {"model": "Qwen/Qwen3-0.6B", "mode": "sae"}, "disk paths"),
+        ("features", {"tiny": True, "mode": "sae", "use_tiny_sae": False}, "disk paths"),
+        ("features", {"tiny": True, "mode": "sae", "preset": "factual_vs_math"}, "only valid in lrh or compare"),
+        ("features", {"tiny": True, "mode": "lrh", "preset": "injection"}, "mode lrh supports presets"),
+        ("features", {"tiny": True, "mode": "lrh", "preset": "factual_vs_math",
+                      "pos_texts": ["a", "b"], "neg_texts": ["c", "d"]}, "not both"),
+        ("geometry", {"tiny": True, "mode": "align", "target_model": "Qwen/Qwen3-0.6B"}, "synthetic target"),
+        ("geometry", {"model": "Qwen/Qwen3-0.6B-Base", "mode": "align"}, "requires target_model"),
+        ("geometry", {"tiny": True, "mode": "spectrum", "target_model": "Qwen/Qwen3-0.6B"}, "only valid with mode align"),
+        ("geometry", {"tiny": True, "mode": "tuned_lens", "ridge_alpha": -1.0}, "ridge_alpha"),
+    ]:
+        st, err = run(shared, verb, bad_params)
+        assert st == 400 and re.search(match, err["error"]), (verb, bad_params, st, err)
+
+    txts = ["The river rose over its banks today.", "A small creek feeds the lake below."]
+    cases = [
+        ("patch_dla", "patch", {"tiny": True, "mode": "dla", "preset": "ioi", "k_heads": 3}),
+        ("patch_denoise", "patch", {"tiny": True, "mode": "denoise", "preset": "ioi",
+                                    "granularity": "head", "k_heads": 2, "n_controls": 2}),
+        ("patch_noise", "patch", {"tiny": True, "mode": "noise", "preset": "factual",
+                                  "granularity": "mlp", "k_heads": 2, "n_controls": 2}),
+        ("patch_atp", "patch", {"tiny": True, "mode": "atp", "preset": "ioi", "verify_top_k": 2, "n_controls": 2}),
+        ("patch_circuit", "patch", {"tiny": True, "mode": "circuit", "preset": "ioi",
+                                    "k_heads": 2, "n_controls": 2, "compile_check": True}),
+        ("patch_mediators", "patch", {"tiny": True, "mode": "mediators", "preset": "ioi",
+                                      "k_heads": 2, "n_controls": 2}),
+        ("features_lrh", "features", {"tiny": True, "mode": "lrh", "layer": 1, "preset": "factual_vs_math",
+                                      "n_controls": 2, "n_perm": 3}),
+        ("features_lrh_inline", "features", {"tiny": True, "mode": "lrh", "layer": 1, "n_controls": 2, "n_perm": 3,
+                                             "pos_texts": ["alpha one", "alpha two", "alpha three", "alpha four"],
+                                             "neg_texts": ["beta one", "beta two", "beta three", "beta four"]}),
+        ("features_sae", "features", {"tiny": True, "mode": "sae", "layer": 1, "feature_idx": 0,
+                                      "n_controls": 2, "n_mixtures": 2, "texts": txts}),
+        ("features_compare", "features", {"tiny": True, "mode": "compare", "layer": 1, "preset": "factual_vs_math",
+                                          "n_controls": 2, "n_ica": 3}),
+        ("geometry_spectrum", "geometry", {"tiny": True, "mode": "spectrum", "texts": txts}),
+        ("geometry_align", "geometry", {"tiny": True, "mode": "align", "n_perm": 2, "texts": txts}),
+        ("geometry_tuned_lens", "geometry", {"tiny": True, "mode": "tuned_lens", "ridge_alpha": 1.0, "n_perm": 2}),
+    ]
+    payloads: dict[str, dict] = {}
+    for label, verb, params in cases:
+        job = finished(shared, verb, params)
+        assert job["status"] == "done" and job["exit_code"] == 0, (label, job["error"])
+        json.dumps(job["result"], allow_nan=False)
+        payloads[label] = job["result"]
+        if label == "patch_circuit":
+            assert job["result"]["compile_check"]["equal"] is True
+            assert job["result"]["compile_check"]["restored"] is True
+        if label == "features_lrh_inline":
+            assert job["result"]["preset"] == "custom"
+        if label == "features_compare":
+            assert len(job["result"]["bases"]) == 4
+
+        # Report (MD + HTML) with strict CSP headers
+        for fmt in ("md", "html"):
+            req_bytes = json.dumps({"format": fmt, "job_id": job["id"]}).encode()
+            st, hdrs, raw = request(shared, "POST", "/api/report", req_bytes, token=shared.token)
+            assert st == 200, (label, fmt, raw)
+            _assert_security_headers(hdrs)
+            body = strict(raw)
+            assert body["ok"] is True and body["content"].strip()
+            if fmt == "html":
+                assert body["content"].startswith("<!DOCTYPE html>") and "<script" not in body["content"].lower()
+
+        # Self-compare over HTTP
+        st, cmp_resp = post(shared, "/api/compare", {"a": job["id"], "b": job["id"]})
+        assert st == 200 and cmp_resp["comparison"]["exact_match"] is True, (label, cmp_resp)
+
+    # Verify charts.js detectKind AND DOM/SVG renderResult succeed with zero errors on every v0.6 payload
+    node = shutil.which("node")
+    if node is not None:
+        expected_kinds = {
+            "patch_dla": "patch",
+            "patch_denoise": "patch",
+            "patch_noise": "patch",
+            "patch_atp": "patch",
+            "patch_circuit": "patch",
+            "patch_mediators": "patch",
+            "features_lrh": "features",
+            "features_lrh_inline": "features",
+            "features_sae": "features",
+            "features_compare": "features",
+            "geometry_spectrum": "geometry",
+            "geometry_align": "geometry",
+            "geometry_tuned_lens": "geometry",
+        }
+        script = (
+            "const fs = require('fs');\n"
+            "class FakeNode {\n"
+            "  constructor(tag) { this.tag = tag; this.attrs = {}; this.children = []; this.textContent = ''; }\n"
+            "  setAttribute(k, v) { this.attrs[k] = String(v); }\n"
+            "  appendChild(c) { this.children.push(c); return c; }\n"
+            "  replaceChildren(...cs) { this.children = cs; }\n"
+            "  addEventListener() {}\n"
+            "  hasSvg() {\n"
+            "    if (this.tag === 'svg' && this.attrs.role === 'img') return true;\n"
+            "    return this.children.some((c) => c instanceof FakeNode && c.hasSvg());\n"
+            "  }\n"
+            "  hasNotice() {\n"
+            "    if (this.attrs.class === 'notice') return true;\n"
+            "    return this.children.some((c) => c instanceof FakeNode && c.hasNotice());\n"
+            "  }\n"
+            "}\n"
+            "global.Node = FakeNode;\n"
+            "global.window = {};\n"
+            "global.document = {\n"
+            "  documentElement: { clientWidth: 1000 },\n"
+            "  createElement: (t) => new FakeNode(t),\n"
+            "  createElementNS: (_ns, t) => new FakeNode(t),\n"
+            "  createTextNode: (t) => new FakeNode('#text'),\n"
+            "};\n"
+            f"eval(fs.readFileSync({json.dumps(str(STATIC / 'charts.js'))}, 'utf8'));\n"
+            "const payloads = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+            "const kinds = {}, rendered = {};\n"
+            "for (const [k, v] of Object.entries(payloads)) {\n"
+            "  kinds[k] = window.AssayViews.detectKind(v);\n"
+            "  const root = window.AssayViews.renderResult(v);\n"
+            "  rendered[k] = { ok: !root.hasNotice(), svg: root.hasSvg() };\n"
+            "}\n"
+            "process.stdout.write(JSON.stringify({ kinds, rendered }));\n"
+        )
+        done = subprocess.run([node, "-e", script], input=json.dumps(payloads), capture_output=True, text=True,
+                              timeout=60)
+        assert done.returncode == 0, done.stderr
+        parsed = json.loads(done.stdout)
+        assert parsed["kinds"] == expected_kinds
+        for k, info in parsed["rendered"].items():
+            assert info["ok"] is True and info["svg"] is True, (k, info)

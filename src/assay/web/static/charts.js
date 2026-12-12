@@ -357,6 +357,143 @@
     return fig.done();
   }
 
+  /** Matrix heatmap (layer x head patching, L x L CKA, or pairwise basis cosines). */
+  function matrixHeatmap({ title, subtitle, matrix, rowLabels, colLabels, xLabel = "", yLabel = "",
+    signed = false, diagHighlight = false, peakCols = null, format = fmt, cellNote = null, compact = false }) {
+    const fig = figure(title, subtitle);
+    const rows = arr(matrix).map((r) => arr(r).map(num));
+    const nR = rows.length;
+    const nC = nR ? Math.max(...rows.map((r) => r.length), 0) : 0;
+    if (!nR || !nC) {
+      fig.body.appendChild(h("p", { class: "hint", text: "Empty matrix." }));
+      return fig.done();
+    }
+    const leg = signed
+      ? [{ cls: "cell-pos", label: "positive" }, { cls: "cell-neg", label: "negative" }]
+      : [{ cls: "cell-base", label: "higher similarity" }];
+    if (diagHighlight) leg.push({ cls: "cell-diag", label: "same-layer diagonal" });
+    if (Array.isArray(peakCols)) leg.push({ cls: "cell-peak", label: "row peak target layer" });
+    fig.add(legend(leg));
+
+    const vals = rows.flat().filter(Number.isFinite);
+    const maxAbs = Math.max(...vals.map(Math.abs), 1e-12);
+    const W = chartWidth(compact);
+    const left = Math.min(110, Math.max(46, Math.max(...rowLabels.map((l) => String(l).length), 2) * 7 + 14));
+    const right = 14, top = 8;
+    const cw = Math.max(16, Math.min(48, (W - left - right) / nC));
+    const ch = Math.max(16, Math.min(36, cw));
+    const svgW = Math.max(W, left + nC * cw + right);
+    const H = top + nR * ch + 40;
+    const svg = svgRoot(svgW, H, title);
+    if (svgW > 640) build(svg, { class: "wide", width: svgW, height: H }, []);
+
+    for (let r = 0; r < nR; r += 1) {
+      const y = top + r * ch;
+      const rLab = rowLabels[r] !== undefined ? String(rowLabels[r]) : String(r);
+      svg.appendChild(s("text", { x: left - 8, y: y + ch / 2 + 4, "text-anchor": "end", class: "label",
+        text: clip(rLab, 14) }));
+      for (let c = 0; c < nC; c += 1) {
+        const v = rows[r][c];
+        const x = left + c * cw;
+        const cLab = colLabels[c] !== undefined ? String(colLabels[c]) : String(c);
+        if (!Number.isFinite(v)) {
+          svg.appendChild(s("rect", { x: x + 1, y: y + 1, width: cw - 2, height: ch - 2, class: "grid-line",
+            fill: "none" }));
+        } else {
+          const mag = signed ? Math.min(1, Math.abs(v) / maxAbs) : Math.max(0, Math.min(1, Math.abs(v)));
+          const cls = signed ? (v >= 0 ? "cell cell-pos" : "cell cell-neg") : (v < 0 ? "cell cell-pos" : "cell cell-base");
+          svg.appendChild(s("rect", { x, y, width: cw, height: ch, class: cls,
+            "fill-opacity": (0.06 + 0.80 * mag).toFixed(3) }));
+          if (cw >= 32 && ch >= 22 && nR * nC <= 144) {
+            svg.appendChild(s("text", { x: x + cw / 2, y: y + ch / 2 + 4, "text-anchor": "middle",
+              class: "value", text: fmtN(v, 2) }));
+          }
+        }
+        if (diagHighlight && r === c) {
+          svg.appendChild(s("rect", { x: x + 2, y: y + 2, width: cw - 4, height: ch - 4, rx: 2, class: "cell-diag" }));
+        }
+        if (Array.isArray(peakCols) && num(peakCols[r]) === c) {
+          svg.appendChild(s("circle", { cx: x + cw - 5, cy: y + 5, r: 2.8, class: "cell-peak" }));
+        }
+        const extra = cellNote ? cellNote(r, c, v) : "";
+        const msg = `${rLab}, ${cLab}: ${format(v)}` + (extra ? ` · ${extra}` : "");
+        svg.appendChild(fig.hit({ x, y, width: cw, height: ch }, msg));
+      }
+    }
+    const cStep = nC > 24 ? Math.ceil(nC / 16) : 1;
+    for (let c = 0; c < nC; c += cStep) {
+      const cLab = colLabels[c] !== undefined ? String(colLabels[c]) : String(c);
+      svg.appendChild(s("text", { x: left + c * cw + cw / 2, y: top + nR * ch + 15, "text-anchor": "middle",
+        text: clip(cLab, 8) }));
+    }
+    const axisLabel = [xLabel, yLabel ? `(rows: ${yLabel})` : ""].filter(Boolean).join("  ");
+    if (axisLabel) {
+      svg.appendChild(s("text", { x: left + (nC * cw) / 2, y: H - 6, "text-anchor": "middle", text: axisLabel }));
+    }
+    fig.body.appendChild(svg);
+    const headers = [yLabel || "row", ...colLabels.map((c) => String(c))];
+    const tRows = rows.map((row, r) => [rowLabels[r] !== undefined ? String(rowLabels[r]) : String(r),
+      ...row.map((v) => format(v))]);
+    return fig.done(tableView(headers, tRows, colLabels.map((_, j) => j + 1)));
+  }
+
+  /** Scatter plot (e.g. AtP linearized estimate vs exact causal patching delta) with optional y = x diagonal. */
+  function scatterPlot({ title, subtitle, points, xLabel = "x", yLabel = "y", identity = true,
+    topLabel = "top verified", otherLabel = "control verified", height = 270, compact = false }) {
+    const fig = figure(title, subtitle);
+    const pts = arr(points).filter((p) => Number.isFinite(num(p.x)) && Number.isFinite(num(p.y)));
+    if (!pts.length) {
+      fig.body.appendChild(h("p", { class: "hint", text: "No finite points to plot." }));
+      return fig.done();
+    }
+    const leg = [{ cls: "fill-s1", label: topLabel }];
+    if (pts.some((p) => !p.top)) leg.push({ cls: "dot-null", label: otherLabel });
+    if (identity) leg.push({ cls: "ref-line", label: "y = x (exact)", shape: "line" });
+    fig.add(legend(leg));
+
+    const W = chartWidth(compact), H = height, left = 56, right = 18, top = 14, bottom = 40;
+    const xs = pts.map((p) => num(p.x));
+    const ys = pts.map((p) => num(p.y));
+    const [lo, hi] = identity ? extent(xs.concat(ys), [0]) : [0, 1];
+    const [x0, x1] = identity ? [lo, hi] : extent(xs, [0]);
+    const [y0, y1] = identity ? [lo, hi] : extent(ys, [0]);
+    const px = scale(x0, x1, left + 8, W - right - 8);
+    const py = scale(y0, y1, H - bottom - 6, top + 6);
+    const svg = svgRoot(W, H, title);
+
+    for (const t of ticks(y0, y1, 5)) {
+      build(svg, null, [
+        s("line", { x1: left, x2: W - right, y1: py(t), y2: py(t), class: "grid-line" }),
+        s("text", { x: left - 8, y: py(t) + 4, "text-anchor": "end", text: fmt(t) }),
+      ]);
+    }
+    for (const t of ticks(x0, x1, 5)) {
+      build(svg, null, [
+        s("line", { x1: px(t), x2: px(t), y1: top, y2: H - bottom, class: "grid-line" }),
+        s("text", { x: px(t), y: H - bottom + 15, "text-anchor": "middle", text: fmt(t) }),
+      ]);
+    }
+    svg.appendChild(s("line", { x1: left, x2: W - right, y1: H - bottom, y2: H - bottom, class: "axis-line" }));
+    svg.appendChild(s("line", { x1: left, x2: left, y1: top, y2: H - bottom, class: "axis-line" }));
+    svg.appendChild(s("text", { x: (left + W - right) / 2, y: H - 6, "text-anchor": "middle", text: xLabel }));
+    svg.appendChild(s("text", { x: 14, y: (top + H - bottom) / 2, "text-anchor": "middle",
+      transform: `rotate(-90 14 ${(top + H - bottom) / 2})`, text: yLabel }));
+
+    if (identity) {
+      svg.appendChild(s("line", { x1: px(x0), y1: py(x0), x2: px(x1), y2: py(x1), class: "ref-line" }));
+    }
+    for (const p of pts) {
+      const cx = px(num(p.x)), cy = py(num(p.y));
+      svg.appendChild(s("circle", { cx, cy, r: p.top ? 5 : 4, class: p.top ? "fill-s1 ring" : "dot-null" }));
+      const msg = `${text(p.label)}: ${xLabel} ${fmtN(p.x, 4)} · ${yLabel} ${fmtN(p.y, 4)}`
+        + (p.note ? ` · ${p.note}` : "");
+      svg.appendChild(fig.hit({ x: cx - 10, y: cy - 10, width: 20, height: 20 }, msg));
+    }
+    fig.body.appendChild(svg);
+    return fig.done(tableView(["unit", xLabel, yLabel, "note"],
+      pts.map((p) => [text(p.label), fmtN(p.x, 5), fmtN(p.y, 5), text(p.note || "")]), [1, 2]));
+  }
+
   /** A small group of buttons swapping one of several views in place. */
   function switcher(options) {
     const holder = h("div");
@@ -1516,6 +1653,613 @@
     ];
   }
 
+  // ------------------------------------------------------------------ patch, features, geometry (v0.6)
+  function patchView(d) {
+    const mode = text(d.patch_mode || "circuit");
+    const sub = `${text(d.model)} · ${text(d.family)} · preset ${text(d.preset || "custom")} · ${fmt(d.n_prompts)} prompt(s)`;
+
+    if (mode === "dla") {
+      const mat = arr(d.head_attributions);
+      const attnLayers = arr(d.attn_layers).length ? arr(d.attn_layers) : mat.map((_, i) => i);
+      const nHeads = mat.length ? arr(mat[0]).length : num(d.n_heads) || 0;
+      const posH = arr(d.top_positive_heads);
+      const negH = arr(d.top_negative_heads);
+      const mlps = arr(d.mlp_attributions);
+      return [
+        section(null,
+          h("h2", { text: "Direct Logit Attribution (DLA)" }),
+          h("p", { class: "subtitle", text: sub }),
+          tiles(
+            tile("Exact logit diff", fmt(d.exact_logit_diff), `reconstructed ${fmt(d.reconstructed_logit_diff)}`),
+            tile("Max |logit recon err|", fmt(d.reconstruction_max_abs_err),
+              `resid err ${fmt(d.residual_reconstruction_max_abs_err)}`),
+            tile("Embed attribution", fmt(d.embed_attribution), `bias ${fmt(d.bias_attribution)}`),
+            tile("Top positive head", posH.length ? text(posH[0].ref) : "n/a",
+              posH.length ? fmt(posH[0].attribution) : null)),
+          warnings(d.warnings),
+          mat.length ? matrixHeatmap({
+            title: "Layer × head Direct Logit Attribution",
+            subtitle: "Signed additive contribution of each attention head to logit[target] − logit[foil].",
+            matrix: mat, signed: true,
+            rowLabels: attnLayers.map((L) => `L${L}`),
+            colLabels: Array.from({ length: nHeads }, (_, j) => `H${j}`),
+            xLabel: "head", yLabel: "layer",
+          }) : null,
+          h("div", { class: "chart-grid" },
+            posH.length ? hbars({ compact: true, title: "Top positive heads",
+              series: [{ cls: "fill-s1", label: "attribution" }],
+              rows: posH.slice(0, 12).map((e) => ({ label: text(e.ref), values: [num(e.attribution)],
+                note: `layer z ${fmt(e.layer_z)} · global z ${fmt(e.global_z)}` })) }) : null,
+            negH.length ? hbars({ compact: true, title: "Top negative heads",
+              series: [{ cls: "fill-s2", label: "attribution" }],
+              rows: negH.slice(0, 12).map((e) => ({ label: text(e.ref), values: [num(e.attribution)],
+                note: `layer z ${fmt(e.layer_z)} · global z ${fmt(e.global_z)}` })) }) : null),
+          mlps.length ? hbars({ title: "Per-layer MLP direct attribution",
+            series: [{ cls: "fill-s3", label: "MLP attribution" }],
+            rows: mlps.map((v, i) => ({ label: `L${i}`, values: [num(v)] })) }) : null),
+        caveat(d.caveat),
+      ];
+    }
+
+    if (mode === "denoise" || mode === "noise") {
+      const scores = arr(d.scores);
+      const layers = arr(d.layers).length ? arr(d.layers) : scores.map((_, i) => i);
+      const topC = arr(d.top_components);
+      const is2d = scores.length > 0 && Array.isArray(scores[0]);
+      const nHeads = is2d ? scores[0].length : 0;
+      return [
+        section(null,
+          h("h2", { text: `Activation patching (${mode}, ${text(d.granularity)})` }),
+          h("p", { class: "subtitle", text: `${sub} · positions ${text(d.effective_positions)} · null ${text(d.null_scope)}` }),
+          tiles(
+            tile("Baseline gap", fmt(d.baseline_gap),
+              `clean ${fmt(d.clean_logit_diff)} · corrupt ${fmt(d.corrupt_logit_diff)}`),
+            tile("Baseline KL", fmt(d.baseline_kl)),
+            tile("Top unit", text(d.max_stat_ref), `score ${fmt(d.max_stat_score)}`),
+            tile("Max-stat p (Holm)", `${fmt(d.max_stat_p)} (${fmt(d.max_stat_p_holm)})`,
+              `rank ${fmt(d.max_stat_rank)} / ${fmt(num(d.n_controls) + 1)}`)),
+          warnings(d.warnings),
+          is2d ? matrixHeatmap({
+            title: `Layer × head causal patching (${mode})`,
+            subtitle: "Causal logit-diff effect per (layer, head) under counterfactual patching.",
+            matrix: scores, signed: true,
+            rowLabels: layers.map((L) => `L${L}`),
+            colLabels: Array.from({ length: nHeads }, (_, j) => `H${j}`),
+            xLabel: "head", yLabel: "layer",
+          }) : hbars({
+            title: `Per-layer ${text(d.granularity)} causal patching (${mode})`,
+            series: [{ cls: "fill-s1", label: "effect score" }],
+            rows: scores.map((v, i) => ({ label: `L${text(layers[i])}`, values: [num(v)] })),
+          }),
+          topC.length ? hbars({
+            title: "Top patched components",
+            series: [{ cls: "fill-s1", label: "effect score" }],
+            rows: topC.slice(0, 15).map((c) => ({
+              label: text(c.ref), values: [num(c.effect_score)],
+              note: [`rec ${fmt(c.logit_diff_recovery)}`, `KL rec ${fmt(c.kl_recovery)}`,
+                ciNote(c.ci_95), `p ${fmt(c.p_raw)}`, `Holm ${fmt(c.p_holm)}`].filter(Boolean).join(" · "),
+            })),
+          }) : null),
+        topC.length ? section("Top patched components table", table(
+          ["unit", "effect", "LD recovery", "KL recovery", "95% CI", "p_raw", "p_holm"],
+          topC.map((c) => [text(c.ref), fmt(c.effect_score), fmt(c.logit_diff_recovery), fmt(c.kl_recovery),
+            ciNote(c.ci_95) || "n/a", fmt(c.p_raw), fmt(c.p_holm)]),
+          [1, 2, 3, 5, 6])) : null,
+        caveat(d.caveat),
+      ];
+    }
+
+    if (mode === "atp") {
+      const mat = arr(d.head_scores);
+      const attnLayers = arr(d.attn_layers).length ? arr(d.attn_layers) : mat.map((_, i) => i);
+      const nHeads = mat.length ? arr(mat[0]).length : num(d.n_heads) || 0;
+      const topH = arr(d.top_heads);
+      const ctrlH = arr(d.control_heads);
+      const verified = topH.concat(ctrlH);
+      return [
+        section(null,
+          h("h2", { text: "Attribution Patching (AtP) & Empirical Faithfulness" }),
+          h("p", { class: "subtitle", text: `${sub} · direction ${text(d.direction)} · positions ${text(d.effective_positions)}` }),
+          h("div", { class: "badges" },
+            check(d.faithfulness_passed === true,
+              `AtP faithfulness passes (Spearman ρ = ${fmt(d.faithfulness_spearman_rho)})`,
+              `AtP faithfulness low (Spearman ρ = ${fmt(d.faithfulness_spearman_rho)} < 0.7)`)),
+          tiles(
+            tile("Faithfulness Spearman ρ", fmt(d.faithfulness_spearman_rho), `Pearson r ${fmt(d.faithfulness_pearson_r)}`),
+            tile("Max |AtP − causal|", fmt(d.faithfulness_max_abs_err)),
+            tile("Baseline gap", fmt(d.baseline_gap), `KL ${fmt(d.baseline_kl)}`),
+            tile("Verified heads", `${fmt(topH.length)} top + ${fmt(ctrlH.length)} ctrl`)),
+          warnings(d.warnings),
+          h("div", { class: "chart-grid" },
+            mat.length ? matrixHeatmap({
+              compact: true, title: "Layer × head AtP scores",
+              subtitle: "O(2)-forward / O(1)-backward linearized first-order attribution.",
+              matrix: mat, signed: true,
+              rowLabels: attnLayers.map((L) => `L${L}`),
+              colLabels: Array.from({ length: nHeads }, (_, j) => `H${j}`),
+              xLabel: "head", yLabel: "layer",
+            }) : null,
+            scatterPlot({
+              compact: true,
+              title: `AtP vs exact causal patching (ρ = ${fmt(d.faithfulness_spearman_rho)})`,
+              subtitle: `Pearson r = ${fmt(d.faithfulness_pearson_r)} · max |err| = ${fmt(d.faithfulness_max_abs_err)}`,
+              xLabel: "AtP delta", yLabel: "exact causal delta", identity: true,
+              points: verified.map((e) => ({
+                x: num(e.atp_delta), y: num(e.causal_delta), label: text(e.ref),
+                top: e.is_top === true, note: `|err| ${fmt(e.abs_error)} · KL ${fmt(e.kl_to_clean)}`,
+              })),
+            }))),
+        verified.length ? section("Verified heads: AtP vs exact causal patching", table(
+          ["head", "group", "AtP delta", "causal delta", "|error|", "KL to clean"],
+          verified.map((e) => [text(e.ref), e.is_top ? badge("top", "good") : badge("ctrl", "quiet"),
+            fmt(e.atp_delta), fmt(e.causal_delta), fmt(e.abs_error), fmt(e.kl_to_clean)]),
+          [2, 3, 4, 5])) : null,
+        caveat(d.caveat),
+      ];
+    }
+
+    if (mode === "mediators") {
+      const marginals = obj(d.marginal_effects);
+      const pairs = arr(d.pair_matrix);
+      const rows = [
+        { label: "joint effect", values: [num(d.joint_effect)], note: ciNote(d.joint_effect_ci_95) },
+        { label: "sum of marginals", values: [num(d.sum_of_marginals)] },
+        ...Object.entries(marginals).map(([ref, val]) => ({ label: `marginal ${ref}`, values: [num(val)] })),
+      ];
+      return [
+        section(null,
+          h("h2", { text: "Multiple-Mediator Interaction & Backup-Head Audit" }),
+          h("p", { class: "subtitle", text: `${sub} · ${text(d.direction)} · ${fmt(d.n_train)} TRAIN / ${fmt(d.n_eval)} EVAL` }),
+          h("div", { class: "badges" },
+            badge("regime: " + text(d.interaction_regime).replace(/_/g, " "),
+              d.interaction_regime === "additive" ? "quiet" : "warn"),
+            badge(`backup pairs: ${fmt(d.n_backup_pairs)} / ${fmt(pairs.length)}`,
+              num(d.n_backup_pairs) > 0 ? "warn" : "quiet"),
+            badge(`|surplus| p = ${fmt(d.p_interaction)}`, num(d.p_interaction) <= 0.05 ? "good" : "quiet")),
+          tiles(
+            tile("Joint effect", fmt(d.joint_effect), ciNote(d.joint_effect_ci_95) || null),
+            tile("Sum of marginals", fmt(d.sum_of_marginals)),
+            tile("Interaction surplus", fmt(d.interaction_surplus), ciNote(d.surplus_ci_95) || null),
+            tile("Additivity ratio", fmt(d.additivity_ratio),
+              `rank ${fmt(d.rank_interaction)} / ${fmt(num(d.n_controls) + 1)}`)),
+          warnings(d.warnings),
+          hbars({
+            title: "Joint effect vs sum of marginals & individual heads",
+            subtitle: "Non-additivity (surplus = joint − sum of marginals) flags backup/compensatory or synergistic circuits.",
+            series: [{ cls: "fill-s1", label: "causal delta" }], rows,
+          }),
+          arr(d.control_surpluses).length ? stripPlot({
+            title: "|Interaction surplus| vs matched random-circuit null",
+            targetLabel: "candidate circuit", controlLabel: "random circuits",
+            groups: [{ label: "|surplus|", target: Math.abs(num(d.interaction_surplus)),
+              controls: nums(d.control_surpluses).map(Math.abs), note: P_NOTE(d.p_interaction) }],
+          }) : null),
+        pairs.length ? section("Conditional backup-head amplification matrix", table(
+          ["A → B", "Δ(B)", "Δ(B | !A)", "backup amp", "backup?", "pair surplus", "sign cons.", "joint 95% CI"],
+          pairs.map((p) => [`${text(p.ref_a)} → ${text(p.ref_b)}`, fmt(p.delta_b_marginal),
+            fmt(p.delta_b_given_not_a), fmt(p.backup_amplification),
+            p.backup_detected ? badge("BACKUP", "warn") : badge("no", "quiet"),
+            fmt(p.pair_surplus), pct(p.sign_consistency, 0), ciNote(p.joint_ci_95) || "n/a"]),
+          [1, 2, 3, 5, 6])) : null,
+        caveat(d.caveat),
+      ];
+    }
+
+    // circuit (default)
+    const cheads = arr(d.circuit_heads);
+    const cc = isObj(d.compile_check) ? d.compile_check : null;
+    const out = [
+      section(null,
+        h("h2", { text: `Disjoint Train/Eval Circuit Discovery (${text(d.discovery)}, k=${fmt(d.k_heads)})` }),
+        h("p", { class: "subtitle", text: `${sub} · ${fmt(d.n_train)} TRAIN / ${fmt(d.n_eval)} EVAL` }),
+        cc ? h("div", { class: "badges" },
+          check(cc.equal === true, "o_proj hook == compiled weights", "o_proj hook DIFFERS from compiled weights"),
+          check(cc.restored === true, `weights restored bit for bit · sha256 ${text(cc.fingerprint_after).slice(0, 12)}`,
+            "weights NOT restored")) : null,
+        tiles(
+          tile("EVAL sufficiency recovery", fmt(d.eval_sufficiency_recovery),
+            `${ciNote(d.eval_sufficiency_ci_95)} · p ${fmt(d.p_sufficiency)}`),
+          tile("EVAL necessity drop", fmt(d.eval_necessity_drop),
+            `${ciNote(d.eval_necessity_ci_95)} · p ${fmt(d.p_necessity)}`),
+          tile("EVAL baseline gap", fmt(d.eval_baseline_gap), `KL ${fmt(d.eval_baseline_kl)}`),
+          tile("Circuit heads", cheads.map((e) => text(e.ref)).join(", ") || "none")),
+        h("p", { class: "hint", text: `Split SHA-256: train ${text(d.train_split_sha256).slice(0, 16)} · eval `
+          + text(d.eval_split_sha256).slice(0, 16) }),
+        warnings(d.warnings),
+        stripPlot({
+          title: "Circuit sufficiency & necessity vs matched per-layer-cardinality random circuits",
+          subtitle: `${fmt(d.n_controls)} matched random circuits (min p ${fmt(1 / (1 + num(d.n_controls)))}).`,
+          targetLabel: "discovered circuit", controlLabel: "random circuits",
+          groups: [
+            { label: "sufficiency recovery", target: num(d.eval_sufficiency_recovery),
+              controls: nums(d.control_sufficiency_scores), note: P_NOTE(d.p_sufficiency) },
+            { label: "necessity drop", target: num(d.eval_necessity_drop),
+              controls: nums(d.control_necessity_scores), note: P_NOTE(d.p_necessity) },
+          ],
+        }),
+        cheads.length ? hbars({
+          title: "Discovered circuit heads (frozen on TRAIN)",
+          series: [{ cls: "fill-s1", label: "TRAIN score" }],
+          rows: cheads.map((e) => ({ label: text(e.ref), values: [num(e.train_score)] })),
+        }) : null),
+    ];
+    if (cc) {
+      out.push(section("Compiled o_proj weight parity check",
+        tiles(
+          tile("Max |logit diff|", fmt(cc.max_abs_diff), `tolerance ${fmt(cc.tolerance)} (${text(cc.dtype)})`),
+          tile("Edit effect", fmt(cc.edit_effect)),
+          tile("Restored bit-for-bit", yes(cc.restored))),
+        table(["SHA-256 fingerprint", "value"], [
+          ["before", text(cc.fingerprint_before)], ["after", text(cc.fingerprint_after)],
+        ])));
+    }
+    out.push(caveat(d.caveat));
+    return out;
+  }
+
+  function featuresView(d) {
+    const mode = text(d.features_mode || "lrh");
+    const sub = `${text(d.model)} · ${text(d.family)} · L${text(d.layer)} · seed ${text(d.seed)}`;
+
+    if (mode === "lrh") {
+      const vm = obj(d.verdict_matrix);
+      const axisBadge = (label, ok) => (ok === null || ok === undefined
+        ? badge(label + ": n/a", "quiet")
+        : check(ok === true, label + " PASS", label + " FAIL"));
+      const aurocRows = [{ label: "READ (eval)", values: [num(d.read_auroc)],
+        note: `d ${fmt(d.read_cohens_d)} · p ${fmt(d.p_read)} · Holm ${fmt(d.p_read_holm)}` }];
+      if (d.has_template_b) {
+        aurocRows.push(
+          { label: "Transfer A → B", values: [num(d.transfer_auroc_a_to_b)],
+            note: `p ${fmt(d.p_transfer_a_to_b)} · Holm ${fmt(d.p_transfer_a_to_b_holm)}` },
+          { label: "Transfer B → A", values: [num(d.transfer_auroc_b_to_a)],
+            note: `p ${fmt(d.p_transfer_b_to_a)} · Holm ${fmt(d.p_transfer_b_to_a_holm)}` },
+        );
+      }
+      return [
+        section(null,
+          h("h2", { text: `4-Axis LRH Decomposition Audit (L${text(d.layer)})` }),
+          h("p", { class: "subtitle", text: `${sub} · preset ${text(d.preset || "custom")} · ${text(d.position)} · dose ${fmt(d.dose)}` }),
+          h("div", { class: "badges" },
+            axisBadge("READ", vm.read_passes),
+            axisBadge("ERASE", vm.erase_passes),
+            axisBadge("STEER", vm.steer_passes),
+            axisBadge("CROSS-TEMPLATE", vm.cross_template_passes),
+            d.lrh_dissociation === true
+              ? badge("LRH DISSOCIATION (READ ≠ ERASE/STEER)", "warn")
+              : badge("no LRH dissociation flagged", "quiet")),
+          tiles(
+            tile("READ eval AUROC", fmt(d.read_auroc), `p ${fmt(d.p_read)} · Holm ${fmt(d.p_read_holm)}`),
+            tile("ERASE proj drop / sel", `${pct(d.erase_proj_drop)} / ${fmt(d.erase_selectivity)}`,
+              `p_sel ${fmt(d.p_erase_selectivity_holm)} (Holm)`),
+            tile("STEER mean KL / JS", `${fmt(d.steer_mean_kl)} / ${fmt(d.steer_bidirectional_js)}`,
+              `monotonic: ${yes(d.steer_monotonic)} · p_kl ${fmt(d.p_steer_kl_holm)}`),
+            tile("CROSS-TEMPLATE cos", fmt(d.cross_template_cosine),
+              d.has_template_b ? `A→B ${fmt(d.transfer_auroc_a_to_b)} · B→A ${fmt(d.transfer_auroc_b_to_a)}` : "single template")),
+          warnings(d.warnings),
+          h("div", { class: "chart-grid" },
+            hbars({ compact: true, title: "Linear separability & cross-template transfer",
+              subtitle: "Disjoint TRAIN→EVAL AUROC (0.5 = chance).",
+              series: [{ cls: "fill-s1", label: "AUROC" }], refs: [{ v: 0.5, label: "0.5" }], include: [0, 1],
+              rows: aurocRows }),
+            hbars({ compact: true, title: "Causal erasure & bidirectional steering KL",
+              series: [{ cls: "fill-s2", label: "KL / JS" }],
+              rows: [
+                { label: "erase target KL", values: [num(d.erase_target_kl)], note: `p ${fmt(d.p_erase_target)}` },
+                { label: "erase collateral KL", values: [num(d.erase_collateral_kl)] },
+                { label: "steer mean KL", values: [num(d.steer_mean_kl)], note: `p ${fmt(d.p_steer_kl)}` },
+                { label: "steer bidir JS", values: [num(d.steer_bidirectional_js)] },
+              ] })),
+          table(["axis", "key metric", "raw p", "Holm p", "verdict"], [
+            ["READ", `AUROC ${fmt(d.read_auroc)}, d ${fmt(d.read_cohens_d)}`, fmt(d.p_read), fmt(d.p_read_holm),
+              axisBadge("READ", vm.read_passes)],
+            ["ERASE (target)", `drop ${pct(d.erase_proj_drop)}, KL ${fmt(d.erase_target_kl)}`,
+              fmt(d.p_erase_target), fmt(d.p_erase_target_holm), axisBadge("ERASE", vm.erase_passes)],
+            ["ERASE (selectivity)", `sel ${fmt(d.erase_selectivity)}`, fmt(d.p_erase_selectivity),
+              fmt(d.p_erase_selectivity_holm), axisBadge("ERASE", vm.erase_passes)],
+            ["STEER (KL)", `mean KL ${fmt(d.steer_mean_kl)}, mono ${yes(d.steer_monotonic)}`,
+              fmt(d.p_steer_kl), fmt(d.p_steer_kl_holm), axisBadge("STEER", vm.steer_passes)],
+            ["STEER (shift)", `JS ${fmt(d.steer_bidirectional_js)}`, fmt(d.p_steer_shift),
+              fmt(d.p_steer_shift_holm), axisBadge("STEER", vm.steer_passes)],
+            ["CROSS-TEMPLATE A→B", `cos ${fmt(d.cross_template_cosine)}, AUROC ${fmt(d.transfer_auroc_a_to_b)}`,
+              fmt(d.p_transfer_a_to_b), fmt(d.p_transfer_a_to_b_holm), axisBadge("X-TPL", vm.cross_template_passes)],
+            ["CROSS-TEMPLATE B→A", `AUROC ${fmt(d.transfer_auroc_b_to_a)}`,
+              fmt(d.p_transfer_b_to_a), fmt(d.p_transfer_b_to_a_holm), axisBadge("X-TPL", vm.cross_template_passes)],
+          ], [2, 3])),
+        caveat(d.caveat),
+      ];
+    }
+
+    if (mode === "compare") {
+      const BASIS_NAMES = {
+        linear_probe: "Linear Probe",
+        native_mlp_neuron: "Native MLP Neuron",
+        fastica: "FastICA",
+        sae_feature: "SAE Feature",
+      };
+      const labelOf = (b) => BASIS_NAMES[b] || text(b).replace(/_/g, " ");
+      const bases = arr(d.bases);
+      const pcos = obj(d.pairwise_cosines);
+      const bnames = Object.keys(pcos);
+      const cosMat = bnames.map((r) => bnames.map((c) => num(obj(pcos[r])[c])));
+      return [
+        section(null,
+          h("h2", { text: `Concept-Basis Showdown at L${text(d.layer)} (${fmt(bases.length)}-Way)` }),
+          h("p", { class: "subtitle", text: `${sub} · preset ${text(d.preset || "custom")} · `
+            + `${fmt(d.n_pos_train)}+${fmt(d.n_neg_train)} TRAIN / ${fmt(d.n_pos_eval)}+${fmt(d.n_neg_eval)} EVAL` }),
+          tiles(
+            tile("Best held-out AUROC", labelOf(d.best_by_heldout_auroc)),
+            tile("Best erasure selectivity", labelOf(d.best_by_erasure_selectivity)),
+            tile("Best steering KL", labelOf(d.best_by_steering_kl)),
+            tile("FastICA components", fmt(d.n_ica_components), `converged: ${yes(d.ica_converged)}`)),
+          warnings(d.warnings),
+          hbars({
+            title: "Basis showdown: held-out AUROC, erasure selectivity, and steering KL",
+            subtitle: "All bases fit strictly on TRAIN and evaluated on the identical disjoint EVAL split.",
+            series: [
+              { cls: "fill-s1", label: "held-out AUROC" },
+              { cls: "fill-s2", label: "erasure selectivity" },
+              { cls: "fill-s3", label: "steering KL" },
+            ],
+            rows: bases.map((b) => ({
+              label: labelOf(b.basis),
+              values: [num(b.heldout_auroc), num(b.erasure_selectivity), num(b.steering_kl)],
+              note: `${text(b.selection_info)} · p_sel ${fmt(b.p_erasure_selectivity_holm)} · p_steer ${fmt(b.p_steering_kl_holm)}`,
+            })),
+          }),
+          h("div", { class: "chart-grid" },
+            hbars({ compact: true, title: "Held-out eval AUROC by basis",
+              series: [{ cls: "fill-s1", label: "eval AUROC" }], refs: [{ v: 0.5, label: "0.5" }], include: [0, 1],
+              rows: bases.map((b) => ({ label: labelOf(b.basis), values: [num(b.heldout_auroc)],
+                note: `eval d ${fmt(b.heldout_cohens_d)}` })) }),
+            bnames.length ? matrixHeatmap({
+              compact: true, title: "Pairwise basis direction cosines",
+              matrix: cosMat, signed: true,
+              rowLabels: bnames.map(labelOf), colLabels: bnames.map(labelOf),
+            }) : null)),
+        section("Basis showdown metrics table", table(
+          ["basis", "selection", "eval AUROC", "eval d", "erase drop", "erase sel", "p_sel (Holm)", "steer KL", "p_steer (Holm)"],
+          bases.map((b) => [labelOf(b.basis), text(b.selection_info), fmt(b.heldout_auroc), fmt(b.heldout_cohens_d),
+            pct(b.erasure_proj_drop), fmt(b.erasure_selectivity), fmt(b.p_erasure_selectivity_holm),
+            fmt(b.steering_kl), fmt(b.p_steering_kl_holm)]),
+          [2, 3, 4, 5, 6, 7, 8])),
+        caveat(d.caveat),
+      ];
+    }
+
+    // sae
+    const sibs = arr(d.top_siblings);
+    const aligned = arr(d.top_aligned_neurons);
+    return [
+      section(null,
+        h("h2", { text: `5-Axis SAE Feature Audit: L${text(d.layer)} F${text(d.feature_idx)}` }),
+        h("p", { class: "subtitle", text: `${sub} · ${text(d.sae_activation)} · d_sae ${fmt(d.sae_d_sae)} · source ${text(d.sae_source)}` }),
+        h("div", { class: "badges" },
+          d.absorption_warning === true
+            ? badge(`sibling absorption warning (max |cos| ${fmt(d.max_sibling_cosine)})`, "warn")
+            : badge(`no sibling absorption (max |cos| ${fmt(d.max_sibling_cosine)})`, "good"),
+          badge(`error-term max diff ${fmt(d.error_term_identity_max_diff)}`, "quiet"),
+          badge(`firing rate ${pct(d.feature_firing_rate)}`, "quiet")),
+        tiles(
+          tile("Mean L0 / Recon R²", `${fmt(d.mean_l0)} / ${fmt(d.explained_variance_r2)}`, `recon KL ${fmt(d.recon_kl)}`),
+          tile("Ablation target KL (Holm)", `${fmt(d.ablation_target_kl)} (${fmt(d.p_ablation_kl_holm)})`,
+            `selectivity ${fmt(d.ablation_selectivity)} · p ${fmt(d.p_ablation_selectivity_holm)}`),
+          tile("Steering target KL", fmt(d.steering_target_kl),
+            `p_sae ${fmt(d.p_steer_random_features)} · p_haar ${fmt(d.p_steer_haar_directions)}`),
+          tile("Native MLP align / η_U", `${fmt(d.max_mlp_cosine)} / ${fmt(d.eta_u)}`,
+            `max sibling |cos| ${fmt(d.max_sibling_cosine)}`)),
+        warnings(d.warnings),
+        stripPlot({
+          title: "SAE feature ablation & steering against matched nulls",
+          subtitle: `Error-term-preserving ablation vs ${fmt(d.n_controls)} active SAE features; steering vs SAE features & ${fmt(d.n_mixtures)} Haar directions.`,
+          targetLabel: `F${text(d.feature_idx)}`, controlLabel: "null controls",
+          groups: [
+            { label: "ablation target KL", target: num(d.ablation_target_kl),
+              controls: nums(d.control_ablation_target_kls), note: P_NOTE(d.p_ablation_kl_holm) },
+            { label: "ablation selectivity", target: num(d.ablation_selectivity),
+              controls: nums(d.control_ablation_selectivities), note: P_NOTE(d.p_ablation_selectivity_holm) },
+            { label: "steer vs SAE features", target: num(d.steering_target_kl),
+              controls: nums(d.control_steer_feature_kls), note: P_NOTE(d.p_steer_random_features_holm) },
+            { label: "steer vs Haar dirs", target: num(d.steering_target_kl),
+              controls: nums(d.control_steer_haar_kls), note: P_NOTE(d.p_steer_haar_directions_holm) },
+          ],
+        }),
+        h("div", { class: "chart-grid" },
+          sibs.length ? hbars({ compact: true, title: "Top decoder siblings (absorption check)",
+            series: [{ cls: "fill-s2", label: "decoder cosine" }],
+            rows: sibs.slice(0, 8).map((sRow) => ({ label: `F${text(sRow.feature_idx)}`, values: [num(sRow.cosine)] })) }) : null,
+          aligned.length ? hbars({ compact: true, title: "Top aligned native MLP neurons",
+            series: [{ cls: "fill-s3", label: "cosine" }],
+            rows: aligned.slice(0, 8).map((aRow) => ({
+              label: aRow.ref ? text(aRow.ref) : `L${text(d.layer)} N${text(aRow.neuron)}`,
+              values: [num(aRow.cosine)],
+            })) }) : null)),
+      caveat(d.caveat),
+    ];
+  }
+
+  function geometryView(d) {
+    const mode = text(d.geometry_mode || "spectrum");
+
+    if (mode === "align") {
+      const deb = arr(d.debiased_cka_matrix);
+      const bia = arr(d.biased_cka_matrix);
+      const diagD = nums(d.diag_debiased_cka);
+      const diagB = nums(d.diag_biased_cka);
+      const peaks = arr(d.peak_target_layer);
+      const shifts = arr(d.depth_shifts);
+      const pRaw = arr(d.p_diag_cka);
+      const pHolm = arr(d.p_diag_cka_holm);
+      const proc = Array.isArray(d.diag_procrustes_r_rot) ? nums(d.diag_procrustes_r_rot) : null;
+      const nB = deb.length;
+      const nT = nB ? arr(deb[0]).length : 0;
+      const rowLabels = Array.from({ length: nB }, (_, i) => `B·L${i}`);
+      const colLabels = Array.from({ length: nT }, (_, j) => `T·L${j}`);
+      const finDiag = diagD.filter(Number.isFinite);
+      const meanDiag = finDiag.length ? finDiag.reduce((a, b) => a + b, 0) / finDiag.length : NaN;
+      const nShifted = shifts.filter((v) => Number.isFinite(num(v)) && num(v) !== 0).length;
+      const xs = diagD.map((_, i) => i);
+      const diagSeries = [
+        { label: "debiased CKA (diag)", cls: "stroke-s1", dot: "fill-s1", values: diagD },
+        { label: "biased CKA (diag)", cls: "stroke-neutral", dot: "fill-neutral", values: diagB },
+      ];
+      if (proc && proc.length === diagD.length) {
+        diagSeries.push({ label: "Procrustes R_rot", cls: "stroke-s3", dot: "fill-s3", values: proc });
+      }
+      return [
+        section(null,
+          h("h2", { text: `Representation Alignment: ${text(d.model_base)} × ${text(d.model_target)}` }),
+          h("p", { class: "subtitle", text: `${fmt(d.n_layers_base)}L × ${fmt(d.n_layers_target)}L · `
+            + `${fmt(d.n_tokens)} tokens · ${fmt(d.n_perm)} row permutations` }),
+          tiles(
+            tile("Mean diagonal debiased CKA", fmt(meanDiag)),
+            tile("Depth-shifted layers", `${fmt(nShifted)} / ${fmt(shifts.length)}`, "peak target layer ≠ base layer"),
+            tile("Tokens / passages", fmt(d.n_tokens), `${fmt(d.n_passages)} passage(s)`),
+            tile("Row permutations", fmt(d.n_perm), `min p ${fmt(1 / (1 + num(d.n_perm)))}`)),
+          warnings(d.warnings),
+          switcher([
+            { label: "Debiased CKA matrix", render: () => matrixHeatmap({
+              title: "L × L Debiased Linear CKA (Song et al. unbiased HSIC)",
+              subtitle: "Framed cells mark the same-layer diagonal; dots mark each base layer's peak target layer (depth shifts).",
+              matrix: deb, signed: false, diagHighlight: true, peakCols: peaks,
+              rowLabels, colLabels, xLabel: "target layer", yLabel: "base layer",
+              cellNote: (r, c) => (num(peaks[r]) === c ? `row peak (shift ${fmt(shifts[r])})` : ""),
+            }) },
+            { label: "Biased CKA matrix", render: () => matrixHeatmap({
+              title: "L × L Biased Linear CKA (for finite-sample comparison)",
+              subtitle: "Compare against debiased CKA to spot finite-sample upward bias when N < d.",
+              matrix: bia, signed: false, diagHighlight: true,
+              rowLabels, colLabels, xLabel: "target layer", yLabel: "base layer",
+            }) },
+          ]),
+          lineChart({
+            title: "Diagonal alignment by layer (debiased vs biased CKA)",
+            xs, xLabel: "layer", include: [0, 1], series: diagSeries,
+            readout: (i) => `L${i}: debiased CKA ${fmt(diagD[i])} (p ${fmt(pRaw[i])}, Holm ${fmt(pHolm[i])}) · `
+              + `peak T·L${text(peaks[i])} (shift ${fmt(shifts[i])})`
+              + (proc ? ` · Procrustes R_rot ${fmt(proc[i])}` : ""),
+          })),
+        section("Diagonal alignment & depth-shift table", table(
+          ["layer", "debiased CKA", "biased CKA", "peak target", "shift", "p_perm", "p_holm", "Procrustes R_rot"],
+          diagD.map((v, i) => [`L${i}`, fmt(v), fmt(diagB[i]), `L${text(peaks[i])}`, fmt(shifts[i]),
+            fmt(pRaw[i]), fmt(pHolm[i]), proc ? fmt(proc[i]) : "n/a"]),
+          [1, 2, 4, 5, 6, 7])),
+        caveat(d.caveat),
+      ];
+    }
+
+    if (mode === "tuned_lens") {
+      const ls = arr(d.layers);
+      const xs = ls.map((r) => num(r.layer));
+      const nSig = ls.filter((r) => Number.isFinite(num(r.p_kl_reduction_holm)) && num(r.p_kl_reduction_holm) <= 0.05).length;
+      const ciLo = ls.map((r) => (Array.isArray(r.kl_reduction_ci_95) ? num(r.kl_reduction_ci_95[0]) : NaN));
+      const ciHi = ls.map((r) => (Array.isArray(r.kl_reduction_ci_95) ? num(r.kl_reduction_ci_95[1]) : NaN));
+      return [
+        section(null,
+          h("h2", { text: "Closed-Form Tuned Lens vs Raw Logit Lens" }),
+          h("p", { class: "subtitle", text: `${text(d.model)} · ${text(d.family)} · ridge α = ${fmt(d.ridge_alpha)} · `
+            + `${fmt(d.n_train_tokens)} train / ${fmt(d.n_eval_tokens)} eval tokens · ${fmt(d.n_perm)} perms` }),
+          tiles(
+            tile("Mean KL reduction", fmt(d.mean_kl_reduction), "raw KL − tuned KL (nats)"),
+            tile("Layers Holm p ≤ 0.05", `${fmt(nSig)} / ${fmt(ls.length)}`),
+            tile("Ridge α", fmt(d.ridge_alpha)),
+            tile("Train / Eval tokens", `${fmt(d.n_train_tokens)} / ${fmt(d.n_eval_tokens)}`)),
+          h("p", { class: "hint", text: `Split SHA-256: train ${text(d.train_split_sha256).slice(0, 16)} · eval `
+            + text(d.eval_split_sha256).slice(0, 16) }),
+          warnings(d.warnings),
+          h("div", { class: "chart-grid" },
+            lineChart({
+              compact: true, title: "KL to final layer: Raw Logit Lens vs Tuned Lens",
+              subtitle: "Lower KL indicates closer alignment to the model's final next-token distribution.",
+              xs, xLabel: "layer",
+              series: [
+                { label: "raw logit lens KL", cls: "stroke-neutral", dot: "fill-neutral",
+                  values: ls.map((r) => num(r.raw_kl_to_final)) },
+                { label: "tuned lens KL", cls: "stroke-s1", dot: "fill-s1",
+                  values: ls.map((r) => num(r.tuned_kl_to_final)) },
+              ],
+            }),
+            lineChart({
+              compact: true, title: "Held-out KL reduction (Raw − Tuned)",
+              subtitle: "Positive values = Tuned Lens improves over Raw Logit Lens (shaded: 95% bootstrap CI).",
+              xs, xLabel: "layer", hlines: [{ v: 0, label: "0", cls: "ref-line" }],
+              series: [{ label: "KL reduction", cls: "stroke-s2", dot: "fill-s2",
+                values: ls.map((r) => num(r.kl_reduction)) }],
+              bands: [{ label: "95% CI", cls: "band-s2", lo: ciLo, hi: ciHi }],
+              readout: (i) => { const r = ls[i]; return `L${text(r.layer)}: reduction ${fmt(r.kl_reduction)} `
+                + `(${ciNote(r.kl_reduction_ci_95)}) · p ${fmt(r.p_kl_reduction)} · Holm ${fmt(r.p_kl_reduction_holm)}`; },
+            })),
+          lineChart({
+            title: "Top-1 agreement with final layer (Raw vs Tuned)",
+            xs, xLabel: "layer", include: [0, 1],
+            series: [
+              { label: "raw top-1 agree", cls: "stroke-neutral", dot: "fill-neutral",
+                values: ls.map((r) => num(r.raw_top1_agree)) },
+              { label: "tuned top-1 agree", cls: "stroke-s3", dot: "fill-s3",
+                values: ls.map((r) => num(r.tuned_top1_agree)) },
+            ],
+          })),
+        section("Per-layer Tuned Lens metrics", table(
+          ["layer", "raw KL", "tuned KL", "KL reduction", "95% CI", "raw top-1", "tuned top-1", "p_perm", "p_holm"],
+          ls.map((r) => [`L${text(r.layer)}`, fmt(r.raw_kl_to_final), fmt(r.tuned_kl_to_final), fmt(r.kl_reduction),
+            ciNote(r.kl_reduction_ci_95) || "n/a", pct(r.raw_top1_agree), pct(r.tuned_top1_agree),
+            fmt(r.p_kl_reduction), fmt(r.p_kl_reduction_holm)]),
+          [1, 2, 3, 5, 6, 7, 8])),
+        caveat(d.caveat),
+      ];
+    }
+
+    // spectrum
+    const ls = arr(d.layers);
+    const xs = ls.map((r) => num(r.layer));
+    const avg = (fn) => {
+      const vals = ls.map(fn).filter(Number.isFinite);
+      return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : NaN;
+    };
+    return [
+      section(null,
+        h("h2", { text: "Layerwise Spectral Rank & Residual Anisotropy" }),
+        h("p", { class: "subtitle", text: `${text(d.model)} · ${text(d.family)} · ${fmt(d.n_layers)} layers · `
+          + `d_model ${fmt(d.d_model)} · ${fmt(d.n_tokens)} tokens (skip_bos=${yes(d.skip_bos)})` }),
+        tiles(
+          tile("Mean effective rank", fmt(avg((r) => num(r.effective_rank)))),
+          tile("Mean participation ratio", fmt(avg((r) => num(r.participation_ratio)))),
+          tile("Mean anisotropy (pair cos)", fmt(avg((r) => num(r.mean_pairwise_cosine)))),
+          tile("Peak top-1 var share", pct(Math.max(...ls.map((r) => num(r.top1_variance_share)).filter(Number.isFinite), 0)))),
+        warnings(d.warnings),
+        h("div", { class: "chart-grid" },
+          lineChart({
+            compact: true, title: "Spectral effective rank, participation ratio & stable rank",
+            xs, xLabel: "layer",
+            series: [
+              { label: "effective rank", cls: "stroke-s1", dot: "fill-s1", values: ls.map((r) => num(r.effective_rank)) },
+              { label: "participation ratio", cls: "stroke-s2", dot: "fill-s2", values: ls.map((r) => num(r.participation_ratio)) },
+              { label: "stable rank", cls: "stroke-s3", dot: "fill-s3", values: ls.map((r) => num(r.stable_rank)) },
+            ],
+          }),
+          lineChart({
+            compact: true, title: "Anisotropy & top-1 variance concentration",
+            subtitle: "Exact O(Nd) mean off-diagonal pairwise cosine and leading singular value share.",
+            xs, xLabel: "layer", include: [0, 1],
+            series: [
+              { label: "mean pairwise cos", cls: "stroke-s1", dot: "fill-s1", values: ls.map((r) => num(r.mean_pairwise_cosine)) },
+              { label: "top-1 variance share", cls: "stroke-s2", dot: "fill-s2", values: ls.map((r) => num(r.top1_variance_share)) },
+            ],
+          })),
+        lineChart({
+          title: "Median residual norm ‖r^(L)‖₂ by layer",
+          xs, xLabel: "layer",
+          series: [{ label: "median ‖r‖₂", cls: "stroke-s3", dot: "fill-s3", values: ls.map((r) => num(r.median_resid_norm)) }],
+        })),
+      section("Per-layer spectral statistics", table(
+        ["layer", "eff rank", "stable rank", "part. ratio", "top-1 var share", "mean pair cos", "median ‖r‖₂"],
+        ls.map((r) => [`L${text(r.layer)}`, fmt(r.effective_rank), fmt(r.stable_rank), fmt(r.participation_ratio),
+          pct(r.top1_variance_share), fmt(r.mean_pairwise_cosine), fmt(r.median_resid_norm)]),
+        [1, 2, 3, 4, 5, 6])),
+      caveat(d.caveat),
+    ];
+  }
+
   // ------------------------------------------------------------------ dispatch
   function tree(value, depth = 0, budget = { n: 4000 }) {
     if (budget.n-- <= 0) return h("span", { text: "…" });
@@ -1535,7 +2279,8 @@
     phase_landscape: landscapeView, ablate: ablateView, steer: steerView, verify: verifyView,
     oscilloscope: oscilloscopeView, interactions_coupled: coupledView, interactions_synergy: synergyView,
     decompose: decomposeView, decompose_roles: rolesView, benchmark: benchmarkView, scan: scanView,
-    erasure: erasureView, trajectory: trajectoryView, compare: compareView, info: infoView, prereg: preregView,
+    erasure: erasureView, trajectory: trajectoryView, patch: patchView, features: featuresView,
+    geometry: geometryView, compare: compareView, info: infoView, prereg: preregView,
   };
 
   function detectKind(d) {
@@ -1544,6 +2289,9 @@
     if (d.kind === "compare" || has("metric_diffs", "verdict_changes", "exact_match")) return "compare";
     if (d.kind === "info" || (has("layers_path", "down_attr") && has("n_layers", "d_mlp"))) return "info";
     if (has("spec_sha256", "checks") || has("spec_sha256", "verb", "created_utc")) return "prereg";
+    if (d.kind === "patch" || has("patch_mode")) return "patch";
+    if (d.kind === "features" || has("features_mode")) return "features";
+    if (d.kind === "geometry" || has("geometry_mode")) return "geometry";
     if (d.kind === "scan" || has("scan_mode", "layers")) return "scan";
     if (d.kind === "erasure" || has("projection_drop_fraction", "control_target_kls")) return "erasure";
     if (d.kind === "trajectory" || has("trajectory_mode")) return "trajectory";
