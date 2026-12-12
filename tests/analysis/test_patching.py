@@ -10,6 +10,8 @@ from assay.analysis.patching import (
     PATCHING_PRESETS,
     DLAResult,
     HeadEqualityResult,
+    PatchingResult,
+    activation_patching,
     compile_head_edit,
     direct_logit_attribution,
     get_patching_preset,
@@ -159,4 +161,76 @@ def test_dla_warns_on_gemma2_post_norm_softcap_and_qwen35_hybrid():
     assert rq.residual_reconstruction_max_abs_err < 1e-12
     assert any("hybrid non-standard attention" in w for w in rq.warnings)
     json.dumps(rq.to_dict(), allow_nan=False)
+
+
+@pytest.mark.parametrize("mode", ("denoise", "noise"))
+@pytest.mark.parametrize("granularity", ("head", "mlp", "resid"))
+def test_activation_patching_modes_granularities_and_invariants(mode: str, granularity: str):
+    h = tiny_model("qwen3", n_layers=3, d_model=48, d_mlp=96, dtype="float64")
+    preset = get_patching_preset("ioi")
+    hooks_before = count_hooks(h)
+
+    res = activation_patching(
+        h,
+        preset["clean_prompts"][:4],
+        preset["corrupt_prompts"][:4],
+        preset["targets"][:4],
+        preset["foils"][:4],
+        mode=mode,
+        granularity=granularity,
+        n_controls=5,
+        seed=3,
+        preset="ioi",
+    )
+    assert isinstance(res, PatchingResult)
+    assert count_hooks(h) == hooks_before
+    assert res.patch_mode == mode
+    assert res.granularity == granularity
+    assert res.effective_positions == "all"
+    assert res.baseline_kl > 0.0
+    assert len(res.top_components) >= 1
+    for c in res.top_components:
+        assert c.ci_95 is not None and c.ci_95[0] <= c.ci_95[1]
+        assert c.p_raw is not None and c.p_holm is not None
+        assert 0.0 < c.p_raw <= c.p_holm <= 1.0
+
+    # Exact mathematical boundary invariant: patching the final residual stream restores/destroys 100% of the signal
+    if granularity == "resid":
+        last_comp = [c for c in res.components if c.layer == h.n_layers - 1][0]
+        assert last_comp.logit_diff_recovery is not None
+        assert abs(last_comp.logit_diff_recovery - 1.0) < 1e-10
+        assert last_comp.kl_recovery is not None
+        assert abs(last_comp.kl_recovery - 1.0) < 1e-10
+
+    d = res.to_dict()
+    assert d["kind"] == "patch"
+    json.dumps(d, allow_nan=False)
+
+
+def test_activation_patching_near_zero_gap_and_unequal_length_prompts():
+    h = tiny_model("qwen3", n_layers=2, d_model=32, d_mlp=64, dtype="float32")
+    # Near-zero baseline_gap (clean == corrupt): logit_diff_recovery must be None, never NaN/Inf
+    p = ["2 + 2 =", "3 + 4 ="]
+    r_zero = activation_patching(h, p, p, [" 4", " 7"], [" 5", " 8"], granularity="head", n_controls=3, seed=0)
+    assert abs(r_zero.baseline_gap) < 1e-9
+    assert all(c.logit_diff_recovery is None for c in r_zero.components)
+    assert any("baseline_gap" in w for w in r_zero.warnings)
+    json.dumps(r_zero.to_dict(), allow_nan=False)
+
+    # Unequal-length pairs (factual preset) auto-switch to effective_positions='last'
+    fac = get_patching_preset("factual")
+    r_fac = activation_patching(
+        h,
+        fac["clean_prompts"][:4],
+        fac["corrupt_prompts"][:4],
+        fac["targets"][:4],
+        fac["foils"][:4],
+        granularity="head",
+        n_controls=3,
+        seed=0,
+    )
+    assert r_fac.effective_positions == "last"
+    assert any("unequal token lengths" in w for w in r_fac.warnings)
+    json.dumps(r_fac.to_dict(), allow_nan=False)
+
 

@@ -7,6 +7,8 @@ Falsification-first mechanistic interpretability tools operating on attention he
 2. :data:`PATCHING_PRESETS` & :func:`direct_logit_attribution`: built-in counterfactual prompt suites (``ioi``,
    ``factual``, ``arithmetic``, ``syntax``) and exact Direct Logit Attribution decomposing ``logit[target] - logit[foil]``
    into embedding, per-head, per-MLP, and bias contributions through the exact final-norm linear operator.
+3. :func:`activation_patching`: null-calibrated counterfactual denoising and noising across attention heads, MLPs, and
+   residual streams with prompt-level 95% bootstrap CIs and Holm-Bonferroni FWER control.
 """
 
 from __future__ import annotations
@@ -14,15 +16,16 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 import numpy as np
 import torch
 
+from assay.core.engine import kl_rows
 from assay.core.hooks import HeadIntervention, intervene, suspended
 from assay.core.model import ModelHandle
-from assay.core.stats import json_safe, robust_zscore
+from assay.core.stats import bootstrap_ci, empirical_p_upper, holm_bonferroni, json_safe, robust_zscore
 
 from .audit import EXPLORATORY, _check_finite
 from .interactions import _is_layernorm
@@ -40,6 +43,9 @@ __all__ = [
     "DLAHeadEntry",
     "DLAResult",
     "direct_logit_attribution",
+    "PatchingComponent",
+    "PatchingResult",
+    "activation_patching",
 ]
 
 
@@ -257,10 +263,10 @@ PATCHING_PRESETS: dict[str, dict[str, Any]] = {
                 " John",
             ),
             (
-                "When Alice and Bob visited the park, Bob handed a book to",
-                "When Alice and Bob visited the park, Alice handed a book to",
-                " Alice",
-                " Bob",
+                "When Anne and Paul visited the park, Paul handed a book to",
+                "When Anne and Paul visited the park, Anne handed a book to",
+                " Anne",
+                " Paul",
             ),
             (
                 "After Sarah and David finished lunch, David passed the salt to",
@@ -269,22 +275,22 @@ PATCHING_PRESETS: dict[str, dict[str, Any]] = {
                 " David",
             ),
             (
-                "While Emma and Lucas walked to school, Lucas lent a coat to",
-                "While Emma and Lucas walked to school, Emma lent a coat to",
-                " Emma",
+                "While Emily and Lucas walked to school, Lucas lent a coat to",
+                "While Emily and Lucas walked to school, Emily lent a coat to",
+                " Emily",
                 " Lucas",
             ),
             (
-                "When Claire and Henry entered the room, Henry offered a seat to",
-                "When Claire and Henry entered the room, Claire offered a seat to",
-                " Claire",
+                "When Clara and Henry entered the room, Henry offered a seat to",
+                "When Clara and Henry entered the room, Clara offered a seat to",
+                " Clara",
                 " Henry",
             ),
             (
-                "After Nina and Oscar left the station, Oscar gave a ticket to",
-                "After Nina and Oscar left the station, Nina gave a ticket to",
-                " Nina",
-                " Oscar",
+                "After Alice and Brian left the station, Brian gave a ticket to",
+                "After Alice and Brian left the station, Alice gave a ticket to",
+                " Alice",
+                " Brian",
             ),
             (
                 "While Grace and Peter waited outside, Peter sent a message to",
@@ -293,10 +299,10 @@ PATCHING_PRESETS: dict[str, dict[str, Any]] = {
                 " Peter",
             ),
             (
-                "When Hannah and Victor met at noon, Victor brought flowers to",
-                "When Hannah and Victor met at noon, Hannah brought flowers to",
-                " Hannah",
-                " Victor",
+                "When Helen and Oscar met at noon, Oscar brought flowers to",
+                "When Helen and Oscar met at noon, Helen brought flowers to",
+                " Helen",
+                " Oscar",
             ),
             (
                 "After Laura and Kevin crossed the bridge, Kevin showed a map to",
@@ -305,22 +311,22 @@ PATCHING_PRESETS: dict[str, dict[str, Any]] = {
                 " Kevin",
             ),
             (
-                "While Rachel and Thomas sat by the lake, Thomas told a story to",
-                "While Rachel and Thomas sat by the lake, Rachel told a story to",
-                " Rachel",
-                " Thomas",
+                "While Julia and Simon sat by the lake, Simon told a story to",
+                "While Julia and Simon sat by the lake, Julia told a story to",
+                " Julia",
+                " Simon",
             ),
             (
-                "When Chloe and Daniel reached the gate, Daniel tossed the keys to",
-                "When Chloe and Daniel reached the gate, Chloe tossed the keys to",
+                "When Chloe and Frank reached the gate, Frank tossed the keys to",
+                "When Chloe and Frank reached the gate, Chloe tossed the keys to",
                 " Chloe",
-                " Daniel",
+                " Frank",
             ),
             (
-                "After Maya and Frank arrived at work, Frank poured coffee for",
-                "After Maya and Frank arrived at work, Maya poured coffee for",
-                " Maya",
-                " Frank",
+                "After Maria and Jacob arrived at work, Jacob poured coffee for",
+                "After Maria and Jacob arrived at work, Maria poured coffee for",
+                " Maria",
+                " Jacob",
             ),
         ),
     },
@@ -932,6 +938,616 @@ def direct_logit_attribution(
         has_post_attn_norm=has_post_attn,
         has_post_mlp_norm=has_post_mlp,
         logit_softcap=softcap,
+        warnings=warnings,
+        caveat=caveat,
+        preset=preset,
+    )
+
+
+# ============================================================================ shared counterfactual helpers
+@dataclass
+class _ChunkBatch:
+    indices: list[int]
+    batch: dict[str, torch.Tensor]
+    mask: torch.Tensor
+    last_pos: torch.Tensor
+
+
+@dataclass
+class _CachedRun:
+    chunks: list[_ChunkBatch]
+    logits_last: torch.Tensor  # [N, vocab] float64 CPU
+    logprobs_last: torch.Tensor  # [N, vocab] float64 CPU
+    per_prompt_ld: np.ndarray  # [N] float64
+    heads: list[dict[int, torch.Tensor]]  # per-chunk {L: [B, T, H, d_h]} native dtype CPU
+    mlp: list[dict[int, torch.Tensor]]  # per-chunk {L: [B, T, d_model]} native dtype CPU
+    resid: list[dict[int, torch.Tensor]]  # per-chunk {L: [B, T, d_model]} native dtype CPU
+
+
+def _validate_pair_prompts(
+    h: ModelHandle,
+    clean_prompts: Sequence[str],
+    corrupt_prompts: Sequence[str],
+    target_tokens: Sequence[str | int],
+    foil_tokens: Sequence[str | int],
+    *,
+    positions: str = "auto",
+) -> tuple[list[str], list[str], ResolvedTokenPairs, str, list[str]]:
+    if isinstance(clean_prompts, (str, bytes)) or isinstance(corrupt_prompts, (str, bytes)):
+        raise TypeError("clean_prompts and corrupt_prompts must be sequences of strings, not bare strings")
+    clean = list(clean_prompts)
+    corrupt = list(corrupt_prompts)
+    if not clean or len(clean) != len(corrupt):
+        raise ValueError(
+            f"clean_prompts ({len(clean)}) and corrupt_prompts ({len(corrupt)}) must be non-empty and equal length"
+        )
+    if any(not isinstance(p, str) or not p.strip() for p in clean + corrupt):
+        raise ValueError("all clean_prompts and corrupt_prompts must be non-empty strings")
+    if positions not in ("auto", "all", "last"):
+        raise ValueError(f"positions must be 'auto', 'all', or 'last', got {positions!r}")
+    if h.adapter.loop_steps > 1:
+        raise ValueError(f"patching does not support looped models (loop_steps={h.adapter.loop_steps})")
+
+    resolved = resolve_target_foil_ids(h, target_tokens, foil_tokens)
+    if len(resolved.target_ids) != len(clean):
+        raise ValueError(
+            f"prompts ({len(clean)}) and target/foil tokens ({len(resolved.target_ids)}) must have equal length"
+        )
+
+    clean_lens = [int(h.model_inputs([p])["attention_mask"].sum()) for p in clean]
+    corrupt_lens = [int(h.model_inputs([p])["attention_mask"].sum()) for p in corrupt]
+    aligned = clean_lens == corrupt_lens
+    warnings = list(resolved.warnings)
+    if positions == "all":
+        if not aligned:
+            raise ValueError(
+                "positions='all' requires each clean/corrupt pair to have equal token length; pass positions='last' "
+                "or positions='auto' for unequal-length pairs"
+            )
+        eff_pos = "all"
+    elif positions == "last":
+        eff_pos = "last"
+    else:
+        if aligned:
+            eff_pos = "all"
+        else:
+            eff_pos = "last"
+            warnings.append(
+                "clean and corrupt prompts have unequal token lengths on at least one pair; automatically patching "
+                "at the final real token position ('last')."
+            )
+    return clean, corrupt, resolved, eff_pos, warnings
+
+
+def _build_chunks(h: ModelHandle, prompts: Sequence[str], *, force_single: bool = False) -> list[_ChunkBatch]:
+    n = len(prompts)
+    groups = [[i] for i in range(n)] if (force_single or _needs_unpadded_single_batches(h, prompts)) else [list(range(n))]
+    out: list[_ChunkBatch] = []
+    for idxs in groups:
+        sub = [prompts[i] for i in idxs]
+        batch = h.model_inputs(sub)
+        mask = batch["attention_mask"].bool().cpu()
+        last_pos = torch.tensor(
+            [int(torch.nonzero(mask[b], as_tuple=False)[-1]) for b in range(len(idxs))],
+            dtype=torch.long,
+        )
+        out.append(_ChunkBatch(indices=idxs, batch=batch, mask=mask, last_pos=last_pos))
+    return out
+
+
+def _capture_cached_run(
+    h: ModelHandle,
+    chunks: list[_ChunkBatch],
+    target_ids: Sequence[int],
+    foil_ids: Sequence[int],
+    *,
+    head_layers: Sequence[int] = (),
+    mlp_layers: Sequence[int] = (),
+    resid_layers: Sequence[int] = (),
+) -> _CachedRun:
+    n_total = sum(len(c.indices) for c in chunks)
+    logits_all = torch.empty((n_total, h.vocab_size), dtype=torch.float64)
+    heads_chunks: list[dict[int, torch.Tensor]] = []
+    mlp_chunks: list[dict[int, torch.Tensor]] = []
+    resid_chunks: list[dict[int, torch.Tensor]] = []
+    head_dims = {L: (h.adapter.n_heads(L), h.adapter.head_dim(L)) for L in head_layers}
+
+    for chunk in chunks:
+        B = len(chunk.indices)
+        ar = torch.arange(B, dtype=torch.long)
+        cap_h: dict[int, torch.Tensor] = {}
+        cap_m: dict[int, torch.Tensor] = {}
+        cap_r: dict[int, torch.Tensor] = {}
+        handles = []
+
+        def _mk_h(L: int, nh: int, hd: int, dst: dict[int, torch.Tensor]):
+            def fn(module, args):
+                if args:
+                    x = args[0].detach().cpu()
+                    if x.dim() == 2:
+                        x = x.unsqueeze(0)
+                    dst[L] = x.reshape(x.shape[0], x.shape[1], nh, hd)
+
+            return fn
+
+        def _mk_post(L: int, dst: dict[int, torch.Tensor]):
+            def fn(module, args, output):
+                out = output[0] if isinstance(output, tuple) else output
+                t = out.detach().cpu()
+                if t.dim() == 2:
+                    t = t.unsqueeze(0)
+                dst[L] = t
+
+            return fn
+
+        try:
+            for L in head_layers:
+                nh, hd = head_dims[L]
+                handles.append(h.adapter.o_proj(L).register_forward_pre_hook(_mk_h(L, nh, hd, cap_h)))
+            for L in mlp_layers:
+                handles.append(h.adapter.mlp(L).register_forward_hook(_mk_post(L, cap_m)))
+            for L in resid_layers:
+                handles.append(h.adapter.layer(L).register_forward_hook(_mk_post(L, cap_r)))
+            with suspended(h), torch.no_grad():
+                logits = h.model(**chunk.batch, use_cache=False).logits.detach().double().cpu()
+        finally:
+            for hd_h in handles:
+                hd_h.remove()
+
+        lg_last = logits[ar, chunk.last_pos]
+        for b_i, orig_i in enumerate(chunk.indices):
+            logits_all[orig_i] = lg_last[b_i]
+        heads_chunks.append(cap_h)
+        mlp_chunks.append(cap_m)
+        resid_chunks.append(cap_r)
+
+    lp_all = torch.log_softmax(logits_all, dim=-1)
+    ld = np.array(
+        [float(logits_all[i, target_ids[i]] - logits_all[i, foil_ids[i]]) for i in range(n_total)],
+        dtype=np.float64,
+    )
+    return _CachedRun(
+        chunks=chunks,
+        logits_last=logits_all,
+        logprobs_last=lp_all,
+        per_prompt_ld=ld,
+        heads=heads_chunks,
+        mlp=mlp_chunks,
+        resid=resid_chunks,
+    )
+
+
+def _eval_patched_units(
+    h: ModelHandle,
+    dst_run: _CachedRun,
+    src_run: _CachedRun,
+    *,
+    granularity: str,
+    units: Sequence[tuple[int, int] | int],
+    effective_positions: str,
+    target_ids: Sequence[int],
+    foil_ids: Sequence[int],
+    lp_clean: torch.Tensor,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Run ``dst_run`` while patching ``units`` from ``src_run``; return ``(per_prompt_ld, per_prompt_kl_to_clean)``."""
+    n_total = len(target_ids)
+    logits_out = torch.empty((n_total, h.vocab_size), dtype=torch.float64)
+
+    for c_idx, (dst_c, src_c) in enumerate(zip(dst_run.chunks, src_run.chunks)):
+        B = len(dst_c.indices)
+        ar = torch.arange(B, dtype=torch.long)
+
+        if granularity == "head":
+            ivs: list[HeadIntervention] = []
+            for item in units:
+                assert isinstance(item, tuple)
+                L, hd = item
+                z_src = src_run.heads[c_idx][L]  # [B, T_src, n_heads, head_dim]
+                if effective_positions == "all":
+                    rep = z_src[:, :, hd, :]
+                    pos = None
+                else:
+                    rep = z_src[ar, src_c.last_pos, hd, :]
+                    pos = [-1]
+                ivs.append(HeadIntervention(layer=L, head=hd, mode="patch", replacement=rep, positions=pos))
+            with intervene(h, ivs), torch.no_grad():
+                logits = h.model(**dst_c.batch, use_cache=False).logits.detach().double().cpu()
+        else:
+            handles = []
+            src_map = src_run.mlp[c_idx] if granularity == "mlp" else src_run.resid[c_idx]
+
+            def _mk_replace_hook(src_t: torch.Tensor, src_lp: torch.Tensor, dst_lp: torch.Tensor):
+                def fn(module, args, output):
+                    is_tup = isinstance(output, tuple)
+                    hs = output[0] if is_tup else output
+                    rep = src_t.to(device=hs.device, dtype=hs.dtype)
+                    if effective_positions == "all":
+                        new_hs = rep
+                    else:
+                        new_hs = hs.clone()
+                        b_ar = torch.arange(hs.shape[0], device=hs.device)
+                        new_hs[b_ar, dst_lp.to(hs.device)] = rep[b_ar, src_lp.to(hs.device)]
+                    return (new_hs,) + tuple(output[1:]) if is_tup else new_hs
+
+                return fn
+
+            try:
+                for item in units:
+                    L = int(item) if not isinstance(item, tuple) else int(item[0])
+                    mod = h.adapter.mlp(L) if granularity == "mlp" else h.adapter.layer(L)
+                    handles.append(
+                        mod.register_forward_hook(
+                            _mk_replace_hook(src_map[L], src_c.last_pos, dst_c.last_pos),
+                            prepend=True,
+                        )
+                    )
+                with torch.no_grad():
+                    logits = h.model(**dst_c.batch, use_cache=False).logits.detach().double().cpu()
+            finally:
+                for hd_h in handles:
+                    hd_h.remove()
+
+        lg_last = logits[ar, dst_c.last_pos]
+        for b_i, orig_i in enumerate(dst_c.indices):
+            logits_out[orig_i] = lg_last[b_i]
+
+    lp_patched = torch.log_softmax(logits_out, dim=-1)
+    per_kl = kl_rows(lp_clean, lp_patched).numpy().astype(np.float64)
+    per_ld = np.array(
+        [float(logits_out[i, target_ids[i]] - logits_out[i, foil_ids[i]]) for i in range(n_total)],
+        dtype=np.float64,
+    )
+    return per_ld, per_kl
+
+
+def _resolve_patch_layers(h: ModelHandle, granularity: str, layers: Sequence[int] | int | None) -> list[int]:
+    if layers is None:
+        return h.adapter.attn_layers() if granularity == "head" else list(range(h.n_layers))
+    if isinstance(layers, (int, np.integer)) and not isinstance(layers, bool):
+        raw = [int(layers)]
+    elif isinstance(layers, Sequence) and not isinstance(layers, (str, bytes)):
+        raw = []
+        for x in layers:
+            if isinstance(x, bool) or not isinstance(x, (int, np.integer)):
+                raise TypeError(f"layer index must be an int, got {type(x).__name__}")
+            raw.append(int(x))
+    else:
+        raise TypeError(f"layers must be None, int, or sequence of ints, got {type(layers).__name__}")
+    out = list(dict.fromkeys(raw))
+    if not out:
+        raise ValueError("layers must be non-empty")
+    for L in out:
+        if not 0 <= L < h.n_layers:
+            raise IndexError(f"layer {L} out of range [0, {h.n_layers})")
+        if granularity == "head":
+            h.adapter.o_proj(L)
+    return out
+
+
+# ============================================================================ Activation Patching
+@dataclass(frozen=True)
+class PatchingComponent:
+    """Causal effect of patching one attention head, MLP block, or residual stream layer."""
+
+    layer: int
+    head: int | None
+    ref: str
+    patched_logit_diff: float
+    delta_logit_diff: float
+    logit_diff_recovery: float | None
+    kl_to_clean: float
+    kl_recovery: float | None
+    effect_score: float
+    ci_95: tuple[float, float] | None = None
+    rank: int | None = None
+    p_raw: float | None = None
+    p_holm: float | None = None
+
+
+@dataclass(frozen=True)
+class PatchingResult:
+    """Null-calibrated counterfactual activation patching result across heads, MLPs, or residual layers."""
+
+    model: str
+    family: str
+    dtype: str
+    patch_mode: str
+    granularity: str
+    effective_positions: str
+    n_prompts: int
+    n_layers: int
+    n_heads: int
+    layers: list[int]
+    prompts: list[str]
+    corrupt_prompts: list[str]
+    target_ids: list[int]
+    foil_ids: list[int]
+    target_tokens: list[str]
+    foil_tokens: list[str]
+    clean_logit_diff: float
+    corrupt_logit_diff: float
+    baseline_gap: float
+    baseline_kl: float
+    scores: list[list[float]] | list[float]
+    components: list[PatchingComponent]
+    top_components: list[PatchingComponent]
+    max_stat_ref: str
+    max_stat_score: float
+    max_stat_rank: int
+    max_stat_p: float
+    max_stat_p_holm: float
+    null_scope: str
+    n_controls: int
+    n_controls_requested: int
+    seed: int
+    warnings: list[str]
+    caveat: str
+    preset: str = "custom"
+
+    def to_dict(self) -> dict[str, Any]:
+        d = json_safe(asdict(self))
+        d["kind"] = "patch"
+        return d
+
+
+def activation_patching(
+    h: ModelHandle,
+    clean_prompts: Sequence[str],
+    corrupt_prompts: Sequence[str],
+    target_tokens: Sequence[str | int],
+    foil_tokens: Sequence[str | int],
+    *,
+    mode: str = "denoise",
+    granularity: str = "head",
+    layers: Sequence[int] | int | None = None,
+    positions: str = "auto",
+    top_k: int = 8,
+    n_controls: int = 19,
+    seed: int = 0,
+    preset: str = "custom",
+) -> PatchingResult:
+    """Run null-calibrated counterfactual activation patching (``denoise`` or ``noise``) over heads, MLPs, or resid.
+
+    Computes ``logit_diff_recovery`` (``None`` when ``|baseline_gap| < 1e-9``), ``kl_to_clean``, ``kl_recovery``,
+    prompt-level 95% bootstrap CIs for top components, and empirical p-values against matched random same-layer (or
+    cross-layer when ``n_heads`` is small) controls with Holm-Bonferroni FWER adjustment.
+    """
+    if mode not in ("denoise", "noise"):
+        raise ValueError(f"mode must be 'denoise' or 'noise', got {mode!r}")
+    if granularity not in ("head", "mlp", "resid"):
+        raise ValueError(f"granularity must be 'head', 'mlp', or 'resid', got {granularity!r}")
+    if isinstance(n_controls, bool) or not isinstance(n_controls, (int, np.integer)) or int(n_controls) < 0:
+        raise ValueError(f"n_controls must be an integer >= 0, got {n_controls!r}")
+    if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+    if isinstance(top_k, bool) or not isinstance(top_k, (int, np.integer)) or int(top_k) < 1:
+        raise ValueError(f"top_k must be an integer >= 1, got {top_k!r}")
+
+    n_ctl_req = int(n_controls)
+    seed_i = int(seed)
+    clean, corrupt, resolved, eff_pos, warnings = _validate_pair_prompts(
+        h, clean_prompts, corrupt_prompts, target_tokens, foil_tokens, positions=positions
+    )
+    layer_list = _resolve_patch_layers(h, granularity, layers)
+    if granularity == "head" and not layer_list:
+        raise ValueError(f"family {h.family!r} has no standard attention layers for head patching")
+
+    force_single = _needs_unpadded_single_batches(h, clean) or _needs_unpadded_single_batches(h, corrupt)
+    clean_chunks = _build_chunks(h, clean, force_single=force_single)
+    corrupt_chunks = _build_chunks(h, corrupt, force_single=force_single)
+
+    cap_kw = dict(
+        head_layers=layer_list if granularity == "head" else (),
+        mlp_layers=layer_list if granularity == "mlp" else (),
+        resid_layers=layer_list if granularity == "resid" else (),
+    )
+    clean_run = _capture_cached_run(h, clean_chunks, resolved.target_ids, resolved.foil_ids, **cap_kw)
+    corrupt_run = _capture_cached_run(h, corrupt_chunks, resolved.target_ids, resolved.foil_ids, **cap_kw)
+
+    clean_ld = float(clean_run.per_prompt_ld.mean())
+    corrupt_ld = float(corrupt_run.per_prompt_ld.mean())
+    baseline_gap = clean_ld - corrupt_ld
+    baseline_kl = float(kl_rows(clean_run.logprobs_last, corrupt_run.logprobs_last).mean())
+    _check_finite(clean_ld, corrupt_ld, baseline_gap, baseline_kl)
+
+    gap_valid = abs(baseline_gap) >= 1e-9
+    kl_valid = baseline_kl >= 1e-12
+    if not gap_valid:
+        warnings.append(
+            f"|baseline_gap| = {abs(baseline_gap):.3e} < 1e-9; logit_diff_recovery is set to None and ranking falls "
+            "back to signed delta_logit_diff."
+        )
+
+    dst_run, src_run = (corrupt_run, clean_run) if mode == "denoise" else (clean_run, corrupt_run)
+    n_heads = h.n_heads if h.adapter.attn_layers() else 0
+
+    unit_list: list[tuple[int, int] | int]
+    if granularity == "head":
+        unit_list = [(L, hd) for L in layer_list for hd in range(h.adapter.n_heads(L))]
+    else:
+        unit_list = list(layer_list)
+
+    components: list[PatchingComponent] = []
+    per_prompt_scores_map: dict[str, np.ndarray] = {}
+    scores_grid: Any = (
+        np.zeros((h.n_layers, n_heads), dtype=np.float64)
+        if granularity == "head"
+        else np.zeros(h.n_layers, dtype=np.float64)
+    )
+
+    for u in unit_list:
+        per_ld, per_kl = _eval_patched_units(
+            h,
+            dst_run,
+            src_run,
+            granularity=granularity,
+            units=[u],
+            effective_positions=eff_pos,
+            target_ids=resolved.target_ids,
+            foil_ids=resolved.foil_ids,
+            lp_clean=clean_run.logprobs_last,
+        )
+        patched_ld = float(per_ld.mean())
+        kl_to_clean = float(per_kl.mean())
+        if mode == "denoise":
+            per_delta = per_ld - corrupt_run.per_prompt_ld
+            delta_ld = patched_ld - corrupt_ld
+            ld_rec = (delta_ld / baseline_gap) if gap_valid else None
+            kl_rec = ((baseline_kl - kl_to_clean) / baseline_kl) if kl_valid else None
+        else:
+            per_delta = clean_run.per_prompt_ld - per_ld
+            delta_ld = clean_ld - patched_ld
+            ld_rec = (delta_ld / baseline_gap) if gap_valid else None
+            kl_rec = (kl_to_clean / baseline_kl) if kl_valid else None
+
+        eff_score = float(ld_rec) if ld_rec is not None else float(delta_ld)
+        per_eff = (per_delta / baseline_gap) if gap_valid else per_delta
+        _check_finite(patched_ld, delta_ld, kl_to_clean, eff_score)
+
+        if granularity == "head":
+            assert isinstance(u, tuple)
+            L, hd = u
+            ref = f"L{L} H{hd}"
+            scores_grid[L, hd] = eff_score
+            comp = PatchingComponent(
+                layer=L,
+                head=hd,
+                ref=ref,
+                patched_logit_diff=patched_ld,
+                delta_logit_diff=delta_ld,
+                logit_diff_recovery=ld_rec,
+                kl_to_clean=kl_to_clean,
+                kl_recovery=kl_rec,
+                effect_score=eff_score,
+            )
+        else:
+            L = int(u)  # type: ignore[arg-type]
+            ref = f"L{L} {'MLP' if granularity == 'mlp' else 'resid'}"
+            scores_grid[L] = eff_score
+            comp = PatchingComponent(
+                layer=L,
+                head=None,
+                ref=ref,
+                patched_logit_diff=patched_ld,
+                delta_logit_diff=delta_ld,
+                logit_diff_recovery=ld_rec,
+                kl_to_clean=kl_to_clean,
+                kl_recovery=kl_rec,
+                effect_score=eff_score,
+            )
+        components.append(comp)
+        per_prompt_scores_map[ref] = per_eff
+
+    ranked = sorted(components, key=lambda c: (-c.effect_score, c.layer, -1 if c.head is None else c.head))
+    k_eff = min(int(top_k), len(ranked))
+    top_base = ranked[:k_eff]
+
+    # Null calibration + 95% prompt bootstrap CI for top_k components
+    ss = np.random.SeedSequence(seed_i)
+    child_seeds = ss.spawn(k_eff + 1)
+    rng_null = np.random.default_rng(child_seeds[0])
+
+    scopes_used: set[str] = set()
+    actual_n_controls_list: list[int] = []
+    raw_ps: list[float] = []
+    ranks: list[int] = []
+    cis: list[tuple[float, float]] = []
+
+    for idx_t, comp in enumerate(top_base):
+        ci = bootstrap_ci(per_prompt_scores_map[comp.ref], seed=int(child_seeds[idx_t + 1].generate_state(1)[0]))
+        cis.append(ci)
+        if n_ctl_req == 0:
+            ranks.append(1)
+            raw_ps.append(1.0)
+            actual_n_controls_list.append(0)
+            scopes_used.add("none")
+            continue
+
+        if granularity == "head":
+            same_pool = [c.effect_score for c in components if c.layer == comp.layer and c.head != comp.head]
+            cross_pool = [c.effect_score for c in components if (c.layer, c.head) != (comp.layer, comp.head)]
+        else:
+            same_pool = []
+            cross_pool = [c.effect_score for c in components if c.layer != comp.layer]
+
+        if len(same_pool) >= n_ctl_req:
+            chosen = rng_null.choice(np.asarray(same_pool, dtype=np.float64), size=n_ctl_req, replace=False)
+            scopes_used.add("same_layer")
+        elif len(cross_pool) >= n_ctl_req:
+            chosen = rng_null.choice(np.asarray(cross_pool, dtype=np.float64), size=n_ctl_req, replace=False)
+            scopes_used.add("cross_layer")
+        else:
+            chosen = np.asarray(cross_pool, dtype=np.float64)
+            scopes_used.add("cross_layer_exhaustive")
+
+        actual_n_controls_list.append(int(chosen.size))
+        r_i, p_i = empirical_p_upper(comp.effect_score, chosen)
+        ranks.append(r_i)
+        raw_ps.append(p_i)
+
+    holm_ps = holm_bonferroni(raw_ps) if raw_ps else []
+    top_calibrated = [
+        replace(comp, ci_95=cis[i], rank=ranks[i], p_raw=raw_ps[i], p_holm=holm_ps[i])
+        for i, comp in enumerate(top_base)
+    ]
+
+    actual_nc = min(actual_n_controls_list) if actual_n_controls_list else 0
+    if n_ctl_req > 0 and actual_nc < n_ctl_req:
+        warnings.append(
+            f"Only {actual_nc} distinct non-target {granularity} unit(s) exist (requested n_controls={n_ctl_req}); "
+            f"smallest attainable empirical p is {1.0 / (actual_nc + 1):.3g}."
+        )
+    if "same_layer" in scopes_used and len(scopes_used) == 1:
+        null_scope = "same_layer"
+    elif "cross_layer_exhaustive" in scopes_used:
+        null_scope = "cross_layer_exhaustive"
+    elif "cross_layer" in scopes_used:
+        null_scope = "cross_layer"
+    else:
+        null_scope = "none"
+
+    best = top_calibrated[0]
+    caveat = (
+        f"Counterfactual activation patching ({mode}, granularity={granularity}, positions={eff_pos}) over "
+        f"{len(clean)} prompt pair(s) on {h.name} ({h.dtype}). Top unit {best.ref} achieved effect_score="
+        f"{best.effect_score:+.4g} (rank {best.rank} of {actual_nc + 1}, p_raw={best.p_raw:.3g}, "
+        f"p_holm={best.p_holm:.3g} across top {len(top_calibrated)} units; null_scope={null_scope}). "
+        f"Single-component patching can miss redundant backup heads or nonlinear interactions. {EXPLORATORY}"
+    )
+
+    return PatchingResult(
+        model=h.name,
+        family=h.family,
+        dtype=str(h.dtype),
+        patch_mode=mode,
+        granularity=granularity,
+        effective_positions=eff_pos,
+        n_prompts=len(clean),
+        n_layers=h.n_layers,
+        n_heads=n_heads,
+        layers=layer_list,
+        prompts=list(clean),
+        corrupt_prompts=list(corrupt),
+        target_ids=resolved.target_ids,
+        foil_ids=resolved.foil_ids,
+        target_tokens=resolved.target_tokens,
+        foil_tokens=resolved.foil_tokens,
+        clean_logit_diff=clean_ld,
+        corrupt_logit_diff=corrupt_ld,
+        baseline_gap=baseline_gap,
+        baseline_kl=baseline_kl,
+        scores=scores_grid.tolist(),
+        components=components,
+        top_components=top_calibrated,
+        max_stat_ref=best.ref,
+        max_stat_score=best.effect_score,
+        max_stat_rank=int(best.rank or 1),
+        max_stat_p=float(best.p_raw if best.p_raw is not None else 1.0),
+        max_stat_p_holm=float(best.p_holm if best.p_holm is not None else 1.0),
+        null_scope=null_scope,
+        n_controls=actual_nc,
+        n_controls_requested=n_ctl_req,
+        seed=seed_i,
         warnings=warnings,
         caveat=caveat,
         preset=preset,
