@@ -67,6 +67,56 @@ def test_example_04_trajectory_and_multilayer_verify(tmp_path, capsys):
     assert data["multilayer_verify"]["equal"] is True and data["multilayer_verify"]["restored"] is True
 
 
+def test_example_05_head_patching_and_circuit(tmp_path, capsys):
+    mod = _load_example("05_head_patching_and_circuit.py")
+    code = mod.main(["--out-dir", str(tmp_path), "--n-controls", "3", "--seed", "0"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "DLA reconstruction:" in out and "AtP faithfulness:" in out
+    assert "equal=YES" in out and "restored=YES" in out and "Mediator audit:" in out
+    data = json.loads((tmp_path / "head_patching_and_circuit.json").read_text(encoding="utf-8"))
+    assert data["dla"]["reconstruction_max_abs_err"] < 1e-4
+    assert data["circuit"]["compile_check"]["equal"] is True
+    assert data["circuit"]["compile_check"]["restored"] is True
+    assert len(data["mediators"]["pair_matrix"]) == 6
+    md = (tmp_path / "circuit_report.md").read_text(encoding="utf-8")
+    assert "# Disjoint Train/Eval Circuit Verification Report" in md and "## Disjoint Train/Eval Circuit Verification" in md
+
+
+def test_example_06_lrh_and_sae_ica_showdown(tmp_path, capsys):
+    mod = _load_example("06_lrh_and_sae_ica_showdown.py")
+    code = mod.main(["--out-dir", str(tmp_path), "--n-controls", "3", "--n-perm", "5", "--seed", "0"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "4-Axis LRH" in out and "SAE audit" in out and "4-Way Showdown:" in out
+    data = json.loads((tmp_path / "lrh_and_showdown.json").read_text(encoding="utf-8"))
+    assert set(data["lrh"]["verdict_matrix"]) == {
+        "read_passes", "erase_passes", "steer_passes", "cross_template_passes"
+    }
+    assert data["sae_audit"]["error_term_identity_max_diff"] < 1e-4
+    assert [b["basis"] for b in data["showdown"]["bases"]] == [
+        "linear_probe", "native_mlp_neuron", "fastica", "sae_feature"
+    ]
+    md = (tmp_path / "showdown_report.md").read_text(encoding="utf-8")
+    assert "# 4-Way Concept-Basis Showdown Report" in md and "## Concept Basis Showdown" in md
+
+
+def test_example_07_tuned_lens_and_cka_geometry(tmp_path, capsys):
+    mod = _load_example("07_tuned_lens_and_cka_geometry.py")
+    code = mod.main(["--out-dir", str(tmp_path), "--n-perm", "3", "--seed", "0"])
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "Independent N<d CKA" in out and "Alignment (4x4):" in out and "Tuned Lens" in out
+    data = json.loads((tmp_path / "tuned_lens_and_geometry.json").read_text(encoding="utf-8"))
+    assert data["cka_independent_n_lt_d"]["biased_cka"] > 0.4
+    assert abs(data["cka_independent_n_lt_d"]["debiased_cka"]) < 0.25
+    assert len(data["alignment"]["debiased_cka_matrix"]) == 4
+    assert len(data["spectrum"]["layers"]) == 4
+    assert len(data["tuned_lens"]["layers"]) == 4
+    md = (tmp_path / "tuned_lens_report.md").read_text(encoding="utf-8")
+    assert "# Closed-Form Tuned Lens Evaluation Report" in md and "## Closed-Form Tuned Lens vs Raw Logit Lens" in md
+
+
 def test_readme_python_api_workflow_offline(tmp_path):
     """Execute the exact README Python API sequence offline on tiny fixtures."""
     import assay

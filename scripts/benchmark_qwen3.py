@@ -97,6 +97,17 @@ def main(argv: list[str] | None = None) -> int:
     from assay.analysis.audit import audit_recipe, heldout_passages
     from assay.analysis.causal import ablation_test, steer
     from assay.analysis.erasure import causal_erasure_test, erasure_equality_check, extract_concept_direction
+    from assay.analysis.features import (
+        audit_linear_representation,
+        audit_sae_feature,
+        compare_concept_bases,
+        tiny_sae,
+    )
+    from assay.analysis.geometry import (
+        evaluate_tuned_lens,
+        layer_spectral_profile,
+        representation_alignment_matrix,
+    )
     from assay.analysis.interactions import (
         INJECTION_A,
         INJECTION_B,
@@ -105,6 +116,13 @@ def main(argv: list[str] | None = None) -> int:
         measure_pair_synergy,
     )
     from assay.analysis.oscilloscope import DEFAULT_OSC_TEXT, inspect_neuron_oscilloscope
+    from assay.analysis.patching import (
+        attribution_patching,
+        direct_logit_attribution,
+        discover_and_verify_circuit,
+        get_patching_preset,
+        mediator_interaction_audit,
+    )
     from assay.analysis.phase import sweep_dose_phase
     from assay.analysis.scan import scan_contrastive_neurons, scan_weight_neurons
     from assay.analysis.trajectory import compare_steered_trajectory, trace_logit_trajectory
@@ -273,13 +291,83 @@ def main(argv: list[str] | None = None) -> int:
                 del ht
                 gc.collect()
 
+    def do_patch():
+        suite = get_patching_preset("ioi")
+        clean = suite["clean_prompts"]
+        corrupt = suite["corrupt_prompts"]
+        targets = suite["targets"]
+        foils = suite["foils"]
+        n_c = min(nc, 5) if small else nc
+        dla = direct_logit_attribution(h, clean, targets, foils, top_k=4, preset="ioi")
+        atp = attribution_patching(h, clean, corrupt, targets, foils, verify_top_k=4, n_controls=n_c,
+                                   seed=args.seed, preset="ioi")
+        cir = discover_and_verify_circuit(h, clean, corrupt, targets, foils, k_heads=2 if small else 4,
+                                          n_controls=n_c, seed=args.seed, compile_check=True, preset="ioi")
+        med = mediator_interaction_audit(h, clean, corrupt, targets, foils, k_heads=2 if small else 3,
+                                         n_controls=n_c, seed=args.seed, preset="ioi")
+        cc = cir.compile_check
+        return {
+            "dla_max_abs_err": dla.reconstruction_max_abs_err,
+            "atp_faithfulness_rho": atp.faithfulness_spearman_rho,
+            "circuit_sufficiency": cir.eval_sufficiency_recovery,
+            "circuit_necessity": cir.eval_necessity_drop,
+            "circuit_compile_equal": bool(cc.equal) if cc is not None else None,
+            "circuit_compile_restored": bool(cc.restored) if cc is not None else None,
+            "mediator_regime": med.interaction_regime,
+            "mediator_backup_pairs": med.n_backup_pairs,
+        }
+
+    def do_features():
+        n_c = min(nc, 5) if small else nc
+        lrh = audit_linear_representation(h, L, preset="factual_vs_math", n_controls=n_c,
+                                          n_perm=n_c, seed=args.seed)
+        sae_w = tiny_sae(h, layer=L, seed=args.seed)
+        sae_res = audit_sae_feature(h, sae_w, feature_idx=0, target_texts=texts[:3],
+                                    n_controls=n_c, n_mixtures=n_c, seed=args.seed)
+        showdown = compare_concept_bases(h, L, sae=sae_w, preset="factual_vs_math",
+                                         n_ica_components=4 if small else 8, n_controls=n_c, seed=args.seed)
+        return {
+            "lrh_read_auroc": lrh.read_auroc,
+            "lrh_verdict_matrix": lrh.verdict_matrix,
+            "lrh_dissociation": lrh.lrh_dissociation,
+            "sae_recon_r2": sae_res.explained_variance_r2,
+            "sae_error_term_max_diff": sae_res.error_term_identity_max_diff,
+            "showdown_best_auroc": showdown.best_by_heldout_auroc,
+            "showdown_best_erasure": showdown.best_by_erasure_selectivity,
+            "showdown_n_bases": len(showdown.bases),
+        }
+
+    def do_geometry():
+        n_c = min(nc, 5) if small else nc
+        spec = layer_spectral_profile(h, texts=texts[:4])
+        tl = evaluate_tuned_lens(h, eval_texts=texts[:4], ridge_alpha=1.0, n_perm=n_c,
+                                 seed=args.seed, chunk_rows=args.chunk_rows)
+        if args.tiny:
+            from assay.core.testing import tiny_transplant_pair
+
+            hb, ht = tiny_transplant_pair("qwen3", n_layers=4, d_model=64, d_mlp=256, dtype="float32", seed=args.seed)
+            aln = representation_alignment_matrix(hb, ht, texts=texts[:3], n_perm=n_c, seed=args.seed)
+        else:
+            aln = representation_alignment_matrix(h, h, texts=texts[:3], n_perm=n_c, seed=args.seed,
+                                                  include_procrustes=False)
+        return {
+            "mean_effective_rank": sum(r.effective_rank for r in spec.layers) / max(1, len(spec.layers)),
+            "mean_anisotropy": sum(r.mean_pairwise_cosine for r in spec.layers) / max(1, len(spec.layers)),
+            "tuned_lens_mean_kl_reduction": tl.mean_kl_reduction,
+            "align_diag_debiased_cka_mean": sum(
+                v for v in aln.diag_debiased_cka if v is not None
+            ) / max(1, sum(1 for v in aln.diag_debiased_cka if v is not None)),
+            "align_depth_shifts": aln.depth_shifts,
+        }
+
     print(f"assay {__version__} benchmark on {model_label} ({str(h.dtype).replace('torch.', '')}, "
           f"{torch.get_num_threads()} threads); model loaded in {load_s:.1f} s", file=sys.stderr)
     for name, fn in (("audit", do_audit), ("ablate", do_ablate), ("steer", do_steer), ("phase_curve", do_phase),
                      ("interactions_coupled", do_coupled), ("interactions_synergy", do_synergy),
                      ("decompose", do_decompose), ("oscilloscope", do_oscilloscope), ("verify", do_verify),
                      ("scan", do_scan), ("erase", do_erase), ("trajectory", do_trajectory),
-                     ("transplant", do_transplant)):
+                     ("transplant", do_transplant), ("patch", do_patch), ("features", do_features),
+                     ("geometry", do_geometry)):
         run(name, fn)
 
     ok = all(r["ok"] for r in instruments) and bool(parity.get("equal")) and bool(parity.get("restored"))

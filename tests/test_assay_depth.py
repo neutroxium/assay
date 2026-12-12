@@ -504,7 +504,8 @@ def test_benchmark_script_runs_offline_on_tiny(tmp_path):
     assert d["model"].startswith("tiny") and d["ok"] is True
     names = {r["name"] for r in d["instruments"]}
     assert names == {"audit", "ablate", "steer", "phase_curve", "interactions_coupled", "interactions_synergy",
-                     "decompose", "oscilloscope", "verify", "scan", "erase", "trajectory", "transplant"}
+                     "decompose", "oscilloscope", "verify", "scan", "erase", "trajectory", "transplant",
+                     "patch", "features", "geometry"}
     assert all(r["seconds"] >= 0 and r["ok"] for r in d["instruments"])
     assert d["hook_vs_weight_parity"]["equal"] is True and d["hook_vs_weight_parity"]["restored"] is True
 
@@ -616,6 +617,9 @@ def test_all_examples_and_cli_commands_registered():
         "02_transplant_procrustes_chain.py",
         "03_scan_and_erase.py",
         "04_trajectory_and_multilayer_verify.py",
+        "05_head_patching_and_circuit.py",
+        "06_lrh_and_sae_ica_showdown.py",
+        "07_tuned_lens_and_cka_geometry.py",
     ]
     parser = cli.build_parser()
     sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
