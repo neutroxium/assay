@@ -20,7 +20,14 @@ from typing import Any
 import numpy as np
 import torch
 
-from assay.core.engine import UNEMBED_ROW_CHUNK, kl_rows, last_token_sel, next_token_sel, unembed_rows
+from assay.core.engine import (
+    UNEMBED_ROW_CHUNK,
+    jensen_shannon_rows,
+    kl_rows,
+    last_token_sel,
+    next_token_sel,
+    unembed_rows,
+)
 from assay.core.hooks import ResidAdd, intervene, suspended
 from assay.core.model import (
     ModelHandle,
@@ -31,9 +38,10 @@ from assay.core.model import (
     default_hub_cache,
     normalize_model_source,
 )
-from assay.core.stats import bootstrap_ci, empirical_p_upper, holm_bonferroni, json_safe
+from assay.core.stats import auroc, bootstrap_ci, cohens_d, empirical_p_upper, holm_bonferroni, json_safe
 
 from .audit import EXPLORATORY, _capture, _check_finite, heldout_passages
+from .erasure import _capture_resid_vecs, _split_sha, causal_erasure_test
 from .interactions import _is_layernorm
 from .oscilloscope import radial_unembed_stats, unembedding_gram
 
@@ -46,6 +54,10 @@ __all__ = [
     "sae_ablate_residual",
     "SAEFeatureAuditResult",
     "audit_sae_feature",
+    "LRH_PRESETS",
+    "get_lrh_preset",
+    "LRHAuditResult",
+    "audit_linear_representation",
 ]
 
 SAE_ACTIVATIONS: tuple[str, ...] = ("relu", "topk", "jumprelu")
@@ -1253,6 +1265,651 @@ def audit_sae_feature(
         null_space_proxy=null_proxy,
         n_controls=nc_eff,
         n_mixtures=nm_req,
+        seed=seed_i,
+        warnings=warnings,
+        caveat=caveat,
+    )
+
+
+# ============================================================================ 4-Axis LRH Decomposition Audit
+LRH_PRESETS: dict[str, dict[str, Any]] = {
+    "factual_vs_math": {
+        "description": "Geography/world facts vs arithmetic/algebra across two distinct lexical templates.",
+        "template_a": (
+            (
+                "Which river flows through the city of Cairo?",
+                "Name the capital city of Norway.",
+                "What gas makes up the majority of Earth's atmosphere?",
+                "In which century was the printing press introduced in Europe?",
+                "Which planet in the solar system has the largest ring system?",
+                "What instrument measures atmospheric pressure?",
+                "Which ocean borders the western coast of Peru?",
+                "Who wrote the novel Pride and Prejudice?",
+                "What mineral is the main component of limestone?",
+                "Which continent contains the Atacama Desert?",
+            ),
+            (
+                "Compute 17 multiplied by 23 and show the result.",
+                "Solve the linear equation 4x + 7 = 31 for x.",
+                "What is the greatest common divisor of 84 and 126?",
+                "Evaluate the integral of 3x^2 from x = 0 to x = 2.",
+                "Find the sum of the first twelve positive integers.",
+                "If a right triangle has legs 5 and 12, what is its hypotenuse?",
+                "Compute the remainder when 257 is divided by 13.",
+                "What is 15 percent of 240?",
+                "Simplify the fraction 42/98 to lowest terms.",
+                "Solve x^2 - 9x + 20 = 0 for all real roots.",
+            ),
+        ),
+        "template_b": (
+            (
+                "Encyclopedia note: The Amazon basin drains into the Atlantic Ocean.",
+                "Atlas summary: Mount Kilimanjaro rises in northeastern Tanzania.",
+                "Reference card: Mercury orbits closer to the Sun than Venus.",
+                "Historical record: The Magna Carta was sealed in the year 1215.",
+                "Geology entry: Granite forms slowly beneath continental crust.",
+                "Botany note: Maple trees shed broad leaves every autumn.",
+                "Geography brief: Lake Baikal lies in southern Siberia.",
+                "Science fact: Diamond consists of carbon atoms in a cubic lattice.",
+                "History brief: Ancient Carthage stood along the coast of Tunisia.",
+                "Oceanography note: The Mariana Trench is located in the Pacific.",
+            ),
+            (
+                "Worksheet item: Given 5y - 9 = 26, isolate y to get 7.",
+                "Calculation log: 19 squared minus 11 squared equals 240.",
+                "Number theory card: 29 and 31 form a pair of twin primes.",
+                "Calculus lemma: The derivative of x^4 with respect to x is 4x^3.",
+                "Series identity: The sum 1 + 2 + 4 + 8 + 16 equals 31.",
+                "Geometry check: A circle of radius 6 has circumference 12 pi.",
+                "Modular arithmetic: 100 congruent to 2 modulo 7.",
+                "Ratio note: Dividing 144 by 12 yields a quotient of 12.",
+                "Factorization step: x^2 - 16 factors cleanly as (x - 4)(x + 4).",
+                "Matrix trace: The trace of diag(3, 8, -2) is equal to 9.",
+            ),
+        ),
+    },
+    "formal_vs_casual": {
+        "description": "Formal institutional prose vs casual everyday speech across memo and dialogue templates.",
+        "template_a": (
+            (
+                "Dear Committee Members, please find attached the quarterly budget review.",
+                "We regret to inform you that the scheduled maintenance window is postponed.",
+                "Pursuant to our earlier correspondence, kindly confirm receipt of the contract.",
+                "The research group appreciates your prompt response regarding the timeline.",
+                "Please be advised that laboratory access badges expire at month end.",
+                "I am writing to formally request an extension for compliance documentation.",
+                "Kindly direct technical inquiries to the engineering office during office hours.",
+                "Thank you for your continued cooperation throughout the verification process.",
+                "We hereby certify that the enclosed figures reflect preliminary measurements.",
+                "Should clarification be required, please contact our administrative staff.",
+            ),
+            (
+                "Hey folks, dropped the budget numbers in the folder, take a quick look!",
+                "Heads up, we are pushing the maintenance stuff back until Tuesday.",
+                "Just checking in from earlier, did you grab the signed copy okay?",
+                "Thanks a ton for getting back so fast about the new deadline!",
+                "Quick reminder to renew your lab badge before the month wraps up.",
+                "Hey, any chance we can get a couple extra days on the paperwork?",
+                "Got tech questions? Just ping the engineering crew during the workday.",
+                "Really appreciate you sticking with us through all the audit checks.",
+                "Yep, those numbers look solid and match our first measurements.",
+                "Let me know if anything looks weird and we will sort it out.",
+            ),
+        ),
+        "template_b": (
+            (
+                "Announcement: The board convenes at nine o'clock sharp in the assembly hall.",
+                "Protocol directive: Personnel shall log every calibration adjustment in triplicate.",
+                "Official notice: Applications submitted after Friday cannot be adjudicated.",
+                "Executive summary: Revenue growth exceeded projections across all divisions.",
+                "Legal addendum: Neither party shall assign obligations without written consent.",
+                "Academic preface: The present monograph examines coastal sediment dynamics.",
+                "Diplomatic statement: Both delegations reaffirmed their commitment to dialogue.",
+                "Policy memorandum: Travel reimbursements require itemized original receipts.",
+                "Editorial note: The committee selected three manuscripts for publication.",
+                "Annual report: Capital reserves remain adequate under conservative assumptions.",
+            ),
+            (
+                "So basically everyone is meeting up at nine in the big room downstairs.",
+                "Don't forget to jot down any tweaks you make so nobody gets confused.",
+                "Seriously, try to turn your form in by Friday or you miss the cut.",
+                "Good news, sales beat our guesses pretty much everywhere this quarter!",
+                "Long story short, nobody hands off their part unless everyone says cool.",
+                "Anyway, this book is all about how sand moves along the beach.",
+                "Both sides chatted and agreed they want to keep talking things through.",
+                "Keep your receipts from the trip so accounting can pay you back.",
+                "The editors picked three cool drafts to print in the next issue.",
+                "We still have plenty of cash stashed away just in case things slow down.",
+            ),
+        ),
+    },
+    "sentiment": {
+        "description": "Positive vs negative valence across review and personal-journal lexical templates.",
+        "template_a": (
+            (
+                "Review: This film was a brilliant triumph with unforgettable performances.",
+                "Review: The novel captivated me from the very first joyful chapter.",
+                "Review: Every dish at the restaurant tasted fresh, vibrant, and delicious.",
+                "Review: The concert delivered pure magic and left the audience beaming.",
+                "Review: Exceptional craftsmanship makes this headphones model a true delight.",
+                "Review: Our guide was warm, knowledgeable, and made the tour wonderful.",
+                "Review: The exhibition showcased inspiring artistry in every bright gallery.",
+                "Review: Crisp design and effortless reliability make this tool a pleasure.",
+                "Review: The symphony finale was exhilarating, luminous, and deeply moving.",
+                "Review: Fast service and cheerful hospitality made our stay memorable.",
+            ),
+            (
+                "Review: This film was a tedious disaster with painfully flat acting.",
+                "Review: The novel dragged miserably and wasted a promising premise.",
+                "Review: Every dish arrived lukewarm, bland, and thoroughly disappointing.",
+                "Review: The concert suffered terrible acoustics and bored the whole crowd.",
+                "Review: Flimsy construction makes this headphones model a frustrating waste.",
+                "Review: Our guide seemed impatient, disorganized, and ruined the afternoon.",
+                "Review: The exhibition felt cramped, dull, and completely uninspired.",
+                "Review: Clunky controls and constant crashes make this tool exasperating.",
+                "Review: The symphony finale sounded muddled, sluggish, and lifeless.",
+                "Review: Slow service and rude staff made our stay thoroughly unpleasant.",
+            ),
+        ),
+        "template_b": (
+            (
+                "Journal: Today felt wonderfully peaceful, energizing, and full of hope.",
+                "Journal: Walking under the golden sunrise filled me with quiet gratitude.",
+                "Journal: Sharing laughter with old friends lifted my spirits all evening.",
+                "Journal: Finishing the project ahead of schedule brought genuine pride.",
+                "Journal: The garden bloomed vibrantly after the gentle spring rain.",
+                "Journal: A kind note from a colleague brightened my entire afternoon.",
+                "Journal: Everything clicked into place smoothly during today's rehearsal.",
+                "Journal: Watching the clear starry sky left me calm and optimistic.",
+                "Journal: We celebrated a joyful milestone together around the dinner table.",
+                "Journal: Warm sunshine and crisp breeze made the hike truly refreshing.",
+            ),
+            (
+                "Journal: Today felt exhausting, dreary, and weighed down by setbacks.",
+                "Journal: Trudging through the freezing drizzle left me utterly miserable.",
+                "Journal: Endless arguments drained my patience and spoiled the evening.",
+                "Journal: Missing the deadline after all that effort felt deeply discouraging.",
+                "Journal: The garden wilted sadly under the harsh, relentless heatwave.",
+                "Journal: A harsh email from management soured my entire afternoon.",
+                "Journal: Nothing went right during today's chaotic, stressful rehearsal.",
+                "Journal: Staring at the gray ceiling left me anxious and gloomy.",
+                "Journal: We endured a tense, awkward silence around the dinner table.",
+                "Journal: Heavy fog and muddy trails made the hike completely grueling.",
+            ),
+        ),
+    },
+}
+
+
+def get_lrh_preset(name: str) -> dict[str, Any]:
+    """Return a copy of one built-in cross-template LRH preset (``factual_vs_math``, ``formal_vs_casual``, ``sentiment``)."""
+    if not isinstance(name, str) or name.strip().lower() not in LRH_PRESETS:
+        raise ValueError(f"unknown LRH preset {name!r}; expected one of {tuple(LRH_PRESETS)}")
+    key = name.strip().lower()
+    entry = LRH_PRESETS[key]
+    pos_a, neg_a = entry["template_a"]
+    pos_b, neg_b = entry["template_b"]
+    return {
+        "name": key,
+        "description": entry["description"],
+        "pos_a": list(pos_a),
+        "neg_a": list(neg_a),
+        "pos_b": list(pos_b),
+        "neg_b": list(neg_b),
+    }
+
+
+def _safe_cohens_d_arr(pos: np.ndarray, neg: np.ndarray) -> float:
+    if pos.size + neg.size < 3:
+        return 0.0
+    d = cohens_d(pos, neg)
+    return 0.0 if not math.isfinite(d) else float(d)
+
+
+def _label_perm_p(
+    pos_scores: np.ndarray,
+    neg_scores: np.ndarray,
+    n_perm: int,
+    rng: np.random.Generator,
+) -> tuple[int, float]:
+    """Exact Fisher-Pitman upper-tail label permutation p-value (monotone-equivalent to Cohen's d)."""
+    obs = float(pos_scores.mean() - neg_scores.mean())
+    combined = np.concatenate([pos_scores, neg_scores])
+    n_pos = int(pos_scores.size)
+    n_tot = int(combined.size)
+    nulls = np.empty(n_perm, dtype=np.float64)
+    for i in range(n_perm):
+        perm = rng.permutation(n_tot)
+        p_grp = combined[perm[:n_pos]]
+        n_grp = combined[perm[n_pos:]]
+        nulls[i] = float(p_grp.mean() - n_grp.mean())
+    return empirical_p_upper(obs, nulls)
+
+
+def _split_pos_neg(
+    pos: Sequence[str],
+    neg: Sequence[str],
+    train_frac: float,
+    rng: np.random.Generator,
+) -> tuple[list[str], list[str], list[str], list[str]]:
+    n_pos_tr = max(1, min(len(pos) - 1, int(round(len(pos) * train_frac))))
+    n_neg_tr = max(1, min(len(neg) - 1, int(round(len(neg) * train_frac))))
+    pos_ord = rng.permutation(len(pos)).tolist()
+    neg_ord = rng.permutation(len(neg)).tolist()
+    return (
+        [pos[i] for i in pos_ord[:n_pos_tr]],
+        [pos[i] for i in pos_ord[n_pos_tr:]],
+        [neg[i] for i in neg_ord[:n_neg_tr]],
+        [neg[i] for i in neg_ord[n_neg_tr:]],
+    )
+
+
+def _chunked_js_mean(
+    h: ModelHandle,
+    hs_a: torch.Tensor,
+    hs_b: torch.Tensor,
+    *,
+    chunk_rows: int = UNEMBED_ROW_CHUNK,
+) -> float:
+    n = int(hs_a.shape[0])
+    if n == 0:
+        raise ValueError("no positions selected to score")
+    parts: list[torch.Tensor] = []
+    for r0 in range(0, n, chunk_rows):
+        r1 = min(r0 + chunk_rows, n)
+        lp_a = torch.log_softmax(unembed_rows(h, hs_a[r0:r1]), dim=-1)
+        lp_b = torch.log_softmax(unembed_rows(h, hs_b[r0:r1]), dim=-1)
+        parts.append(jensen_shannon_rows(lp_a, lp_b).double().cpu())
+    val = float(torch.cat(parts, dim=0).mean())
+    _check_finite(val)
+    return val
+
+
+@dataclass(frozen=True)
+class LRHAuditResult:
+    """4-axis Linear Representation Hypothesis decomposition: Read vs Erase vs Steer vs Cross-Template."""
+
+    model: str
+    family: str
+    dtype: str
+    features_mode: str
+    preset: str
+    layer: int
+    position: str
+    dose: float
+    alpha: float
+    train_frac: float
+    n_pos_train: int
+    n_neg_train: int
+    n_pos_eval: int
+    n_neg_eval: int
+    train_split_sha256: str
+    eval_split_sha256: str
+    direction_norm: float
+    # Axis 1: READ
+    train_auroc: float
+    read_auroc: float
+    read_cohens_d: float
+    rank_read: int
+    p_read: float
+    p_read_holm: float
+    # Axis 2: ERASE
+    erase_proj_drop: float
+    erase_target_kl: float
+    erase_collateral_kl: float
+    erase_selectivity: float
+    p_erase_target: float
+    p_erase_target_holm: float
+    p_erase_selectivity: float
+    p_erase_selectivity_holm: float
+    # Axis 3: STEER
+    steer_pos_kl: float
+    steer_neg_kl: float
+    steer_mean_kl: float
+    steer_bidirectional_js: float
+    steer_proj_shift_pos: float
+    steer_proj_shift_neg: float
+    steer_monotonic: bool
+    rank_steer_kl: int
+    p_steer_kl: float
+    p_steer_kl_holm: float
+    rank_steer_shift: int
+    p_steer_shift: float
+    p_steer_shift_holm: float
+    # Axis 4: CROSS-TEMPLATE INVARIANCE
+    has_template_b: bool
+    template_b_train_sha256: str | None
+    template_b_eval_sha256: str | None
+    cross_template_cosine: float | None
+    transfer_auroc_a_to_b: float | None
+    transfer_auroc_b_to_a: float | None
+    p_transfer_a_to_b: float | None
+    p_transfer_a_to_b_holm: float | None
+    p_transfer_b_to_a: float | None
+    p_transfer_b_to_a_holm: float | None
+    # Verdict matrix
+    verdict_matrix: dict[str, bool | None]
+    lrh_dissociation: bool
+    # Provenance
+    n_controls: int
+    n_perm: int
+    seed: int
+    warnings: list[str]
+    caveat: str
+
+    def to_dict(self) -> dict[str, Any]:
+        d = json_safe(asdict(self))
+        d["kind"] = "features"
+        return d
+
+
+def audit_linear_representation(
+    h: ModelHandle,
+    layer: int,
+    *,
+    preset: str | None = None,
+    pos_texts: Sequence[str] | None = None,
+    neg_texts: Sequence[str] | None = None,
+    pos_template_b: Sequence[str] | None = None,
+    neg_template_b: Sequence[str] | None = None,
+    collateral_texts: Sequence[str] | None = None,
+    dose: float = 1.0,
+    n_controls: int = 19,
+    n_perm: int = 49,
+    alpha: float = 0.05,
+    train_frac: float = 0.5,
+    seed: int = 0,
+    position: str = "last",
+    chunk_rows: int = UNEMBED_ROW_CHUNK,
+) -> LRHAuditResult:
+    """Decouple Read vs Erase vs Steer vs Cross-Template claims for a linear concept direction at ``layer``.
+
+    Operationalizes the 4-axis LRH falsification protocol with strict TRAIN/EVAL separation (zero eval leakage),
+    matched Haar-rotated/orthogonal nulls, exact label-permutation p-values, and Holm-Bonferroni FWER adjustment.
+    """
+    if isinstance(layer, bool) or not isinstance(layer, (int, np.integer)):
+        raise TypeError(f"layer must be an integer, got {type(layer).__name__}")
+    layer_i = int(layer)
+    if not 0 <= layer_i < h.n_layers:
+        raise IndexError(f"layer {layer_i} out of range [0, {h.n_layers})")
+    if position not in ("last", "mean"):
+        raise ValueError(f"position must be 'last' or 'mean', got {position!r}")
+    if isinstance(dose, bool) or not (isinstance(dose, (int, float, np.integer, np.floating)) and math.isfinite(dose) and float(dose) > 0.0):
+        raise ValueError(f"dose must be a positive finite float, got {dose!r}")
+    if isinstance(n_controls, bool) or not isinstance(n_controls, (int, np.integer)) or int(n_controls) < 1:
+        raise ValueError(f"n_controls must be an integer >= 1, got {n_controls!r}")
+    if isinstance(n_perm, bool) or not isinstance(n_perm, (int, np.integer)) or int(n_perm) < 1:
+        raise ValueError(f"n_perm must be an integer >= 1, got {n_perm!r}")
+    if isinstance(alpha, bool) or not (isinstance(alpha, (int, float)) and 0.0 < float(alpha) < 1.0):
+        raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}")
+    if isinstance(train_frac, bool) or not (isinstance(train_frac, (int, float)) and 0.0 < float(train_frac) < 1.0):
+        raise ValueError(f"train_frac must lie strictly in (0, 1), got {train_frac!r}")
+    if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+
+    if preset is not None:
+        if pos_texts is not None or neg_texts is not None:
+            raise ValueError("give either preset or pos_texts/neg_texts, not both")
+        p_data = get_lrh_preset(preset)
+        pos_a_raw, neg_a_raw = p_data["pos_a"], p_data["neg_a"]
+        pos_b_raw = list(pos_template_b) if pos_template_b is not None else p_data["pos_b"]
+        neg_b_raw = list(neg_template_b) if neg_template_b is not None else p_data["neg_b"]
+        preset_name = p_data["name"]
+    else:
+        if pos_texts is None or neg_texts is None:
+            raise ValueError("give both pos_texts and neg_texts, or pass preset=...")
+        pos_a_raw, neg_a_raw = list(pos_texts), list(neg_texts)
+        pos_b_raw = list(pos_template_b) if pos_template_b is not None else None
+        neg_b_raw = list(neg_template_b) if neg_template_b is not None else None
+        preset_name = "custom"
+
+    if (pos_b_raw is None) != (neg_b_raw is None):
+        raise ValueError("pos_template_b and neg_template_b must either both be provided or both be omitted")
+
+    pos_a = [t for t in pos_a_raw if isinstance(t, str) and t.strip()]
+    neg_a = [t for t in neg_a_raw if isinstance(t, str) and t.strip()]
+    if len(pos_a) < 2 or len(neg_a) < 2:
+        raise ValueError("need at least 2 positive and 2 negative non-empty texts for a train/eval split")
+
+    has_b = pos_b_raw is not None and neg_b_raw is not None
+    pos_b: list[str] = []
+    neg_b: list[str] = []
+    if has_b:
+        assert pos_b_raw is not None and neg_b_raw is not None
+        pos_b = [t for t in pos_b_raw if isinstance(t, str) and t.strip()]
+        neg_b = [t for t in neg_b_raw if isinstance(t, str) and t.strip()]
+        if len(pos_b) < 2 or len(neg_b) < 2:
+            raise ValueError("Template B needs at least 2 positive and 2 negative non-empty texts")
+
+    dose_f = float(dose)
+    nc_i = int(n_controls)
+    np_i = int(n_perm)
+    alpha_f = float(alpha)
+    seed_i = int(seed)
+    warnings: list[str] = []
+
+    ss = np.random.SeedSequence(seed_i)
+    s_split_a, s_perm_read, s_erase, s_steer_haar, s_split_b, s_perm_ab, s_perm_ba = ss.spawn(7)
+
+    # ---- Disjoint TRAIN / EVAL split on Template A (separate forwards, zero eval leakage)
+    pos_tr, pos_ev, neg_tr, neg_ev = _split_pos_neg(pos_a, neg_a, float(train_frac), np.random.default_rng(s_split_a))
+    train_sha = _split_sha(pos_tr, neg_tr)
+    eval_sha = _split_sha(pos_ev, neg_ev)
+
+    r_pos_tr = _capture_resid_vecs(h, pos_tr, layer_i, position)
+    r_neg_tr = _capture_resid_vecs(h, neg_tr, layer_i, position)
+    diff_a = r_pos_tr.mean(dim=0) - r_neg_tr.mean(dim=0)
+    dir_norm = float(torch.linalg.vector_norm(diff_a))
+    if not math.isfinite(dir_norm) or dir_norm <= 1e-12:
+        raise ValueError(f"train mean-difference vector at layer {layer_i} has near-zero norm ({dir_norm:.3e})")
+    u_read = diff_a / dir_norm
+    train_auc = float(auroc((r_pos_tr @ u_read).numpy(), (r_neg_tr @ u_read).numpy()))
+
+    # ---- Axis 1: READ on disjoint EVAL
+    r_pos_ev = _capture_resid_vecs(h, pos_ev, layer_i, position)
+    r_neg_ev = _capture_resid_vecs(h, neg_ev, layer_i, position)
+    ev_pos_proj = (r_pos_ev @ u_read).numpy()
+    ev_neg_proj = (r_neg_ev @ u_read).numpy()
+    read_auc = float(auroc(ev_pos_proj, ev_neg_proj))
+    read_d = _safe_cohens_d_arr(ev_pos_proj, ev_neg_proj)
+    rank_read, p_read = _label_perm_p(ev_pos_proj, ev_neg_proj, np_i, np.random.default_rng(s_perm_read))
+
+    # ---- Axis 2: ERASE on EVAL via causal_erasure_test
+    eval_all = pos_ev + neg_ev
+    erase_seed = int(s_erase.generate_state(1)[0])
+    er = causal_erasure_test(
+        h,
+        u_read,
+        layer=layer_i,
+        target_texts=eval_all,
+        collateral_texts=collateral_texts,
+        n_controls=nc_i,
+        strength=1.0,
+        seed=erase_seed,
+        position=position,
+        chunk_rows=chunk_rows,
+    )
+    warnings.extend(w for w in er.warnings if w not in warnings)
+
+    # ---- Axis 3: STEER (+dose / -dose along u_read vs n_controls Haar-rotated unit directions)
+    ev_batch = h.model_inputs(eval_all)
+    ev_sel = last_token_sel(ev_batch["attention_mask"])
+    hs_clean = _hidden_with_resid_transform(h, ev_batch, ev_sel)
+
+    iv_pos = ResidAdd(layer_i, u_read, scale=dose_f, units="resid")
+    iv_neg = ResidAdd(layer_i, u_read, scale=-dose_f, units="resid")
+    hs_pos = _hidden_with_resid_transform(h, ev_batch, ev_sel, ivs=[iv_pos])
+    hs_neg = _hidden_with_resid_transform(h, ev_batch, ev_sel, ivs=[iv_neg])
+
+    steer_pos_kl = float(_chunked_kl_rows(h, hs_clean, hs_pos, chunk_rows=chunk_rows).mean())
+    steer_neg_kl = float(_chunked_kl_rows(h, hs_clean, hs_neg, chunk_rows=chunk_rows).mean())
+    steer_mean_kl = 0.5 * (steer_pos_kl + steer_neg_kl)
+    steer_bidir_js = _chunked_js_mean(h, hs_pos, hs_neg, chunk_rows=chunk_rows)
+
+    # Measure bidirectional residual projection shift along u_read at the final layer
+    r_clean_fin = hs_clean.detach().double().cpu()
+    r_pos_fin = hs_pos.detach().double().cpu()
+    r_neg_fin = hs_neg.detach().double().cpu()
+    shift_pos = float(((r_pos_fin - r_clean_fin) @ u_read).mean())
+    shift_neg = float(((r_neg_fin - r_clean_fin) @ u_read).mean())
+    steer_mono = bool(shift_pos > 0.0 and shift_neg < 0.0)
+
+    haar_dirs = _haar_unit_directions(h.d_model, nc_i, np.random.default_rng(s_steer_haar))
+    ctrl_steer_kls: list[float] = []
+    ctrl_steer_shifts: list[float] = []
+    for w_dir in haar_dirs:
+        hs_wp = _hidden_with_resid_transform(h, ev_batch, ev_sel, ivs=[ResidAdd(layer_i, w_dir, scale=dose_f, units="resid")])
+        hs_wn = _hidden_with_resid_transform(h, ev_batch, ev_sel, ivs=[ResidAdd(layer_i, w_dir, scale=-dose_f, units="resid")])
+        kl_p = float(_chunked_kl_rows(h, hs_clean, hs_wp, chunk_rows=chunk_rows).mean())
+        kl_n = float(_chunked_kl_rows(h, hs_clean, hs_wn, chunk_rows=chunk_rows).mean())
+        ctrl_steer_kls.append(0.5 * (kl_p + kl_n))
+        ctrl_steer_shifts.append(_chunked_js_mean(h, hs_wp, hs_wn, chunk_rows=chunk_rows))
+
+    r_st_kl, p_st_kl = empirical_p_upper(steer_mean_kl, ctrl_steer_kls)
+    r_st_sh, p_st_sh = empirical_p_upper(steer_bidir_js, ctrl_steer_shifts)
+
+    # ---- Axis 4: CROSS-TEMPLATE INVARIANCE (when Template B is provided)
+    tb_train_sha: str | None = None
+    tb_eval_sha: str | None = None
+    cross_cos: float | None = None
+    auc_a2b: float | None = None
+    auc_b2a: float | None = None
+    p_a2b: float | None = None
+    p_b2a: float | None = None
+
+    if has_b:
+        pos_b_tr, pos_b_ev, neg_b_tr, neg_b_ev = _split_pos_neg(
+            pos_b, neg_b, float(train_frac), np.random.default_rng(s_split_b)
+        )
+        tb_train_sha = _split_sha(pos_b_tr, neg_b_tr)
+        tb_eval_sha = _split_sha(pos_b_ev, neg_b_ev)
+
+        r_b_pos_tr = _capture_resid_vecs(h, pos_b_tr, layer_i, position)
+        r_b_neg_tr = _capture_resid_vecs(h, neg_b_tr, layer_i, position)
+        diff_b = r_b_pos_tr.mean(dim=0) - r_b_neg_tr.mean(dim=0)
+        norm_b = float(torch.linalg.vector_norm(diff_b))
+        if not math.isfinite(norm_b) or norm_b <= 1e-12:
+            raise ValueError(f"Template B train mean-difference at layer {layer_i} has near-zero norm ({norm_b:.3e})")
+        u_b = diff_b / norm_b
+        cross_cos = float(u_read @ u_b)
+
+        r_b_pos_ev = _capture_resid_vecs(h, pos_b_ev, layer_i, position)
+        r_b_neg_ev = _capture_resid_vecs(h, neg_b_ev, layer_i, position)
+        p_a2b_pos = (r_b_pos_ev @ u_read).numpy()
+        p_a2b_neg = (r_b_neg_ev @ u_read).numpy()
+        auc_a2b = float(auroc(p_a2b_pos, p_a2b_neg))
+        _, p_a2b = _label_perm_p(p_a2b_pos, p_a2b_neg, np_i, np.random.default_rng(s_perm_ab))
+
+        p_b2a_pos = (r_pos_ev @ u_b).numpy()
+        p_b2a_neg = (r_neg_ev @ u_b).numpy()
+        auc_b2a = float(auroc(p_b2a_pos, p_b2a_neg))
+        _, p_b2a = _label_perm_p(p_b2a_pos, p_b2a_neg, np_i, np.random.default_rng(s_perm_ba))
+
+    # ---- Holm-Bonferroni FWER across all tested axes
+    raw_ps = [p_read, er.p_target_kl, er.p_selectivity, p_st_kl, p_st_sh]
+    if has_b:
+        assert p_a2b is not None and p_b2a is not None
+        raw_ps.extend([p_a2b, p_b2a])
+    holm_ps = holm_bonferroni(raw_ps)
+    p_read_h, p_er_t_h, p_er_s_h, p_st_kl_h, p_st_sh_h = holm_ps[:5]
+    p_a2b_h = holm_ps[5] if has_b else None
+    p_b2a_h = holm_ps[6] if has_b else None
+
+    read_passes = bool(p_read_h <= alpha_f and read_auc > 0.5)
+    erase_passes = bool(p_er_t_h <= alpha_f and p_er_s_h <= alpha_f and er.projection_drop_fraction > 0.5)
+    steer_passes = bool(p_st_kl_h <= alpha_f and p_st_sh_h <= alpha_f and steer_mono)
+    if has_b:
+        assert p_a2b_h is not None and p_b2a_h is not None and cross_cos is not None
+        cross_passes: bool | None = bool(p_a2b_h <= alpha_f and p_b2a_h <= alpha_f and cross_cos > 0.0)
+    else:
+        cross_passes = None
+
+    verdict_matrix: dict[str, bool | None] = {
+        "read_passes": read_passes,
+        "erase_passes": erase_passes,
+        "steer_passes": steer_passes,
+        "cross_template_passes": cross_passes,
+    }
+    eval_bools = [v for v in verdict_matrix.values() if v is not None]
+    dissociation = bool(any(eval_bools) and not all(eval_bools))
+
+    _check_finite(
+        dir_norm, train_auc, read_auc, read_d, steer_pos_kl, steer_neg_kl, steer_mean_kl, steer_bidir_js, shift_pos, shift_neg
+    )
+
+    cross_txt = (
+        f"Cross-template: cos={cross_cos:+.3f}, A->B AUROC={auc_a2b:.3f} (Holm p={p_a2b_h:.3g}), "
+        f"B->A AUROC={auc_b2a:.3f} (Holm p={p_b2a_h:.3g}). "
+        if has_b
+        else "Cross-template: omitted (no Template B provided). "
+    )
+    caveat = (
+        f"4-axis LRH decomposition at L{layer_i} ({preset_name}, {position}, dose={dose_f:g} resid) on {h.name} "
+        f"({h.dtype}). Read AUROC={read_auc:.3f} (Holm p={p_read_h:.3g}); Erase drop={er.projection_drop_fraction:.1%}, "
+        f"sel={er.selectivity_ratio:.3g} (Holm p_t={p_er_t_h:.3g}, p_sel={p_er_s_h:.3g}); Steer mean KL="
+        f"{steer_mean_kl:.4g}, monotonic={steer_mono} (Holm p_kl={p_st_kl_h:.3g}, p_shift={p_st_sh_h:.3g}). "
+        f"{cross_txt}Dissociation={dissociation}. {EXPLORATORY}"
+    )
+
+    return LRHAuditResult(
+        model=h.name,
+        family=h.family,
+        dtype=str(h.dtype).replace("torch.", ""),
+        features_mode="lrh",
+        preset=preset_name,
+        layer=layer_i,
+        position=position,
+        dose=dose_f,
+        alpha=alpha_f,
+        train_frac=float(train_frac),
+        n_pos_train=len(pos_tr),
+        n_neg_train=len(neg_tr),
+        n_pos_eval=len(pos_ev),
+        n_neg_eval=len(neg_ev),
+        train_split_sha256=train_sha,
+        eval_split_sha256=eval_sha,
+        direction_norm=dir_norm,
+        train_auroc=train_auc,
+        read_auroc=read_auc,
+        read_cohens_d=read_d,
+        rank_read=int(rank_read),
+        p_read=float(p_read),
+        p_read_holm=float(p_read_h),
+        erase_proj_drop=float(er.projection_drop_fraction),
+        erase_target_kl=float(er.target_kl),
+        erase_collateral_kl=float(er.collateral_kl),
+        erase_selectivity=float(er.selectivity_ratio),
+        p_erase_target=float(er.p_target_kl),
+        p_erase_target_holm=float(p_er_t_h),
+        p_erase_selectivity=float(er.p_selectivity),
+        p_erase_selectivity_holm=float(p_er_s_h),
+        steer_pos_kl=steer_pos_kl,
+        steer_neg_kl=steer_neg_kl,
+        steer_mean_kl=steer_mean_kl,
+        steer_bidirectional_js=steer_bidir_js,
+        steer_proj_shift_pos=shift_pos,
+        steer_proj_shift_neg=shift_neg,
+        steer_monotonic=steer_mono,
+        rank_steer_kl=int(r_st_kl),
+        p_steer_kl=float(p_st_kl),
+        p_steer_kl_holm=float(p_st_kl_h),
+        rank_steer_shift=int(r_st_sh),
+        p_steer_shift=float(p_st_sh),
+        p_steer_shift_holm=float(p_st_sh_h),
+        has_template_b=has_b,
+        template_b_train_sha256=tb_train_sha,
+        template_b_eval_sha256=tb_eval_sha,
+        cross_template_cosine=cross_cos,
+        transfer_auroc_a_to_b=auc_a2b,
+        transfer_auroc_b_to_a=auc_b2a,
+        p_transfer_a_to_b=p_a2b,
+        p_transfer_a_to_b_holm=p_a2b_h,
+        p_transfer_b_to_a=p_b2a,
+        p_transfer_b_to_a_holm=p_b2a_h,
+        verdict_matrix=verdict_matrix,
+        lrh_dissociation=dissociation,
+        n_controls=nc_i,
+        n_perm=np_i,
         seed=seed_i,
         warnings=warnings,
         caveat=caveat,

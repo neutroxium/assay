@@ -7,14 +7,19 @@ import json
 import struct
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 from safetensors.torch import save_file
 
 from assay.analysis.features import (
+    LRH_PRESETS,
+    LRHAuditResult,
     SAEFeatureAuditResult,
     SAEWeights,
+    audit_linear_representation,
     audit_sae_feature,
+    get_lrh_preset,
     load_sae,
     sae_ablate_residual,
     save_sae,
@@ -269,4 +274,162 @@ def test_audit_sae_feature_full_axes_planted_alignment_and_sibling_warning(layer
     d = res.to_dict()
     assert d["kind"] == "features"
     json.dumps(d, allow_nan=False)
+
+
+def _make_planted_lrh_model(*, causal_readout: bool = True):
+    """Build a tiny qwen3 model where 'P'/'N' separate linearly along e_0 across templates.
+
+    When ``causal_readout=True``, ``lm_head`` strongly reads ``e_0`` (all 4 LRH axes respond); when
+    ``causal_readout=False``, ``e_0`` sits in the unembedding nullspace (Read + Cross-Template pass while
+    Erase + Steer fail -> ``lrh_dissociation=True``).
+    """
+    h = tiny_model("qwen3", seed=21, n_layers=2, d_model=24, d_mlp=48, dtype="float64")
+    p_id = h.tokenizer.encode("P", add_special_tokens=False)[0]
+    n_id = h.tokenizer.encode("N", add_special_tokens=False)[0]
+
+    with torch.no_grad():
+        for p in h.model.parameters():
+            p.zero_()
+        emb = h.adapter.embed().weight
+        # Non-trivial orthogonal background on coordinates 1..d-1 so e_0 stays in RMSNorm's tangent (unsaturated) regime
+        g = torch.Generator().manual_seed(22)
+        emb[:, 1:] = torch.randn(emb.shape[0], emb.shape[1] - 1, generator=g, dtype=torch.float64) * 1.2
+        # Clean linear concept along e_0: 'P' and 'N' share orthogonal background and differ purely along e_0
+        emb[n_id, 1:] = emb[p_id, 1:]
+        emb[p_id, 0] = 2.0
+        emb[n_id, 0] = -2.0
+
+        h.adapter.final_norm().weight.fill_(1.0)
+        lm = h.adapter.lm_head()
+        if lm.weight.data_ptr() == emb.data_ptr():
+            lm.weight = torch.nn.Parameter(lm.weight.detach().clone())
+        lm.weight.zero_()
+        # Moderate random readout on orthogonal coordinates
+        lm.weight[:, 1:] = torch.randn(lm.weight.shape[0], lm.weight.shape[1] - 1, generator=g, dtype=torch.float64) * 0.2
+        if causal_readout:
+            # Strong causal readout on e_0 so erasing/steering e_0 dominates orthogonal controls
+            lm.weight[:10, 0] = 6.0
+            lm.weight[10:20, 0] = -6.0
+    return h
+
+
+def test_lrh_presets_and_audit_end_to_end():
+    assert set(LRH_PRESETS) == {"factual_vs_math", "formal_vs_casual", "sentiment"}
+    for name in LRH_PRESETS:
+        p = get_lrh_preset(name)
+        assert len(p["pos_a"]) == 10 and len(p["neg_a"]) == 10
+        assert len(p["pos_b"]) == 10 and len(p["neg_b"]) == 10
+        assert not (set(p["pos_a"] + p["neg_a"]) & set(p["pos_b"] + p["neg_b"]))
+
+    h = tiny_model("qwen3", seed=5, n_layers=2, d_model=32, d_mlp=64, dtype="float32")
+    hooks_before = count_hooks(h)
+    res = audit_linear_representation(
+        h,
+        layer=1,
+        preset="sentiment",
+        dose=0.5,
+        n_controls=5,
+        n_perm=19,
+        seed=0,
+    )
+    assert isinstance(res, LRHAuditResult)
+    assert count_hooks(h) == hooks_before
+    assert res.features_mode == "lrh" and res.preset == "sentiment"
+    assert res.has_template_b is True
+    assert res.cross_template_cosine is not None and -1.0 <= res.cross_template_cosine <= 1.0
+    assert res.transfer_auroc_a_to_b is not None and res.transfer_auroc_b_to_a is not None
+    assert set(res.verdict_matrix) == {"read_passes", "erase_passes", "steer_passes", "cross_template_passes"}
+    d = res.to_dict()
+    assert d["kind"] == "features"
+    json.dumps(d, allow_nan=False)
+
+
+def test_audit_linear_representation_planted_all_axes_and_dissociation_and_zero_leakage():
+    # Template A and Template B end on 'P' vs 'N' with completely distinct lexical prefixes
+    pos_a = [f"alpha prefix {i} P" for i in range(10)]
+    neg_a = [f"alpha prefix {i} N" for i in range(10)]
+    pos_b = [f"omega context {i} P" for i in range(10)]
+    neg_b = [f"omega context {i} N" for i in range(10)]
+    collateral = [f"unrelated text {i} Q" for i in range(6)]
+
+    # Case 1: Causal linear representation -> all 4 axes strongly respond!
+    h_causal = _make_planted_lrh_model(causal_readout=True)
+    hooks_before = count_hooks(h_causal)
+    r_all = audit_linear_representation(
+        h_causal,
+        layer=0,
+        pos_texts=pos_a,
+        neg_texts=neg_a,
+        pos_template_b=pos_b,
+        neg_template_b=neg_b,
+        collateral_texts=collateral,
+        dose=0.5,
+        n_controls=19,
+        n_perm=49,
+        alpha=0.35,  # Holm over 7 tests with 19 controls has min p_holm = 7/20 = 0.35
+        seed=0,
+    )
+    assert count_hooks(h_causal) == hooks_before
+    assert r_all.read_auroc == 1.0 and r_all.p_read == pytest.approx(1.0 / 50.0, abs=1e-12)
+    assert r_all.erase_proj_drop > 0.99 and r_all.p_erase_target == pytest.approx(1.0 / 20.0, abs=1e-12)
+    assert r_all.p_erase_selectivity == pytest.approx(1.0 / 20.0, abs=1e-12)
+    assert r_all.steer_monotonic is True
+    assert r_all.steer_proj_shift_pos > 0.0 and r_all.steer_proj_shift_neg < 0.0
+    assert r_all.p_steer_kl == pytest.approx(1.0 / 20.0, abs=1e-12)
+    assert r_all.p_steer_shift == pytest.approx(1.0 / 20.0, abs=1e-12)
+    assert r_all.cross_template_cosine is not None and r_all.cross_template_cosine > 0.99
+    assert r_all.transfer_auroc_a_to_b == 1.0 and r_all.transfer_auroc_b_to_a == 1.0
+    assert all(v is True for v in r_all.verdict_matrix.values())
+    assert r_all.lrh_dissociation is False
+    json.dumps(r_all.to_dict(), allow_nan=False)
+
+    # Case 2: Nullspace linear direction -> Read & Cross-Template PASS, Erase & Steer FAIL -> lrh_dissociation=True!
+    h_null = _make_planted_lrh_model(causal_readout=False)
+    r_dis = audit_linear_representation(
+        h_null,
+        layer=0,
+        pos_texts=pos_a,
+        neg_texts=neg_a,
+        pos_template_b=pos_b,
+        neg_template_b=neg_b,
+        collateral_texts=collateral,
+        dose=0.5,
+        n_controls=9,
+        n_perm=49,
+        alpha=0.2,
+        seed=0,
+    )
+    assert r_dis.read_auroc == 1.0 and r_dis.verdict_matrix["read_passes"] is True
+    assert r_dis.verdict_matrix["cross_template_passes"] is True
+    assert r_dis.verdict_matrix["erase_passes"] is False
+    assert r_dis.verdict_matrix["steer_passes"] is False
+    assert r_dis.lrh_dissociation is True
+
+    # Case 3: Zero eval leakage: mutating ONLY eval split leaves train_split_sha256, direction_norm, train_auroc identical
+    s_split_a = np.random.SeedSequence(0).spawn(7)[0]
+    rng = np.random.default_rng(s_split_a)
+    pos_ord = rng.permutation(len(pos_a)).tolist()
+    neg_ord = rng.permutation(len(neg_a)).tolist()
+    pos_eval_idx = set(pos_ord[5:])
+    neg_eval_idx = set(neg_ord[5:])
+    pos_a_mut = [f"mutated eval pos {i} Q" if i in pos_eval_idx else pos_a[i] for i in range(10)]
+    neg_a_mut = [f"mutated eval neg {i} Z" if i in neg_eval_idx else neg_a[i] for i in range(10)]
+
+    r_mut = audit_linear_representation(
+        h_causal,
+        layer=0,
+        pos_texts=pos_a_mut,
+        neg_texts=neg_a_mut,
+        collateral_texts=collateral,
+        dose=0.5,
+        n_controls=3,
+        n_perm=9,
+        seed=0,
+    )
+    assert r_mut.train_split_sha256 == r_all.train_split_sha256
+    assert r_mut.eval_split_sha256 != r_all.eval_split_sha256
+    assert r_mut.direction_norm == r_all.direction_norm
+    assert r_mut.train_auroc == r_all.train_auroc
+    assert r_mut.has_template_b is False and r_mut.verdict_matrix["cross_template_passes"] is None
+
 
