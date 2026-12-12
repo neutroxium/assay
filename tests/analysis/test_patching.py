@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
 import pytest
+import torch
 
 from assay.analysis.patching import (
     PATCHING_PRESETS,
     AtPResult,
+    CircuitResult,
     DLAResult,
     HeadEqualityResult,
     PatchingResult,
@@ -16,6 +19,7 @@ from assay.analysis.patching import (
     attribution_patching,
     compile_head_edit,
     direct_logit_attribution,
+    discover_and_verify_circuit,
     get_patching_preset,
     head_equality_check,
     resolve_target_foil_ids,
@@ -298,6 +302,131 @@ def test_attribution_patching_exact_final_layer_and_low_faithfulness_warning():
     assert res_deg.faithfulness_passed is False
     assert any("Low AtP causal faithfulness" in w for w in res_deg.warnings)
     json.dumps(res_deg.to_dict(), allow_nan=False)
+
+
+def _make_planted_head_model(target_layer: int = 1, target_head: int = 2):
+    """Construct a tiny qwen3 model where only ``(target_layer, target_head)`` carries the clean/corrupt signal."""
+    h = tiny_model("qwen3", seed=7, n_layers=2, d_model=32, d_mlp=64, dtype="float64")
+    with torch.no_grad():
+        for L in range(h.n_layers):
+            h.adapter.down_proj(L).weight.zero_()
+            wo = h.w_o(L)
+            if L != target_layer:
+                wo.zero_()
+            else:
+                hd = h.head_dim
+                saved_head = wo[:, target_head * hd : (target_head + 1) * hd].clone()
+                wo.zero_()
+                # Plant strong, clean signal exclusively in target_head
+                wo[:, target_head * hd : (target_head + 1) * hd].copy_(saved_head * 2.0)
+    return h
+
+
+@pytest.mark.parametrize("discovery", ("atp", "exact"))
+def test_discover_and_verify_circuit_planted_head_recovery_and_zero_eval_leakage(discovery: str):
+    h = _make_planted_head_model(target_layer=1, target_head=2)
+    clean = [f"item {i} X ->" for i in range(8)]
+    corrupt = [f"item {i} Y ->" for i in range(8)]
+    targets = ["A"] * 8
+    foils = ["B"] * 8
+
+    hooks_before = count_hooks(h)
+    sha_before = full_weights_sha256(h)
+    res = discover_and_verify_circuit(
+        h,
+        clean,
+        corrupt,
+        targets,
+        foils,
+        k_heads=1,
+        train_frac=0.5,
+        discovery=discovery,
+        n_controls=19,
+        seed=0,
+        compile_check=True,
+    )
+    assert isinstance(res, CircuitResult)
+    assert count_hooks(h) == hooks_before
+    assert full_weights_sha256(h) == sha_before
+    assert res.patch_mode == "circuit" and res.discovery == discovery
+    assert res.n_train == 4 and res.n_eval == 4
+    assert len(res.circuit_heads) == 1
+    assert (res.circuit_heads[0].layer, res.circuit_heads[0].head) == (1, 2)
+    assert res.circuit_heads[0].ref == "L1 H2"
+    assert res.layer_cardinality == {"L1": 1}
+
+    # Exact planted-circuit sufficiency, necessity, and matched-null significance
+    assert res.eval_sufficiency_recovery is not None and res.eval_sufficiency_recovery > 0.9
+    assert res.eval_necessity_drop is not None and res.eval_necessity_drop > 0.9
+    assert res.rank_sufficiency == 1
+    assert res.p_sufficiency == pytest.approx(1.0 / 20.0, abs=1e-12)
+    assert res.rank_necessity == 1
+    assert res.p_necessity == pytest.approx(1.0 / 20.0, abs=1e-12)
+    assert res.eval_sufficiency_ci_95[0] <= res.eval_sufficiency_ci_95[1]
+    assert res.eval_necessity_ci_95[0] <= res.eval_necessity_ci_95[1]
+
+    # Compiled o_proj zero-ablation check matches hooks bit-for-bit
+    assert res.compile_check is not None
+    assert res.compile_check.equal is True
+    assert res.compile_check.restored is True
+    assert res.compile_check.max_abs_diff < 1e-11
+    json.dumps(res.to_dict(), allow_nan=False)
+
+    # Zero eval leakage proof: mutating ONLY EVAL prompts leaves discovered circuit & TRAIN split bit-identical
+    perm = np.random.default_rng(np.random.SeedSequence(0).spawn(4)[0]).permutation(8).tolist()
+    eval_idx = set(perm[4:])
+    clean_mut = [f"completely different eval text {i} ZZZ ->" if i in eval_idx else clean[i] for i in range(8)]
+    corrupt_mut = [f"short {i} Q" if i in eval_idx else corrupt[i] for i in range(8)]
+    targets_mut = ["C" if i in eval_idx else targets[i] for i in range(8)]
+    foils_mut = ["D" if i in eval_idx else foils[i] for i in range(8)]
+
+    res_mut = discover_and_verify_circuit(
+        h,
+        clean_mut,
+        corrupt_mut,
+        targets_mut,
+        foils_mut,
+        k_heads=1,
+        train_frac=0.5,
+        discovery=discovery,
+        n_controls=5,
+        seed=0,
+    )
+    assert res_mut.train_split_sha256 == res.train_split_sha256
+    assert res_mut.eval_split_sha256 != res.eval_split_sha256
+    assert res_mut.circuit_heads == res.circuit_heads
+    assert res_mut.train_baseline_gap == res.train_baseline_gap
+
+
+def test_discover_and_verify_circuit_multilayer_compile_check_on_preset():
+    h = tiny_model("qwen3", n_layers=3, d_model=48, d_mlp=96, dtype="float64")
+    ioi = get_patching_preset("ioi")
+    hooks_before = count_hooks(h)
+    res = discover_and_verify_circuit(
+        h,
+        ioi["clean_prompts"][:6],
+        ioi["corrupt_prompts"][:6],
+        ioi["targets"][:6],
+        ioi["foils"][:6],
+        k_heads=3,
+        train_frac=0.5,
+        discovery="atp",
+        n_controls=5,
+        seed=2,
+        compile_check=True,
+        preset="ioi",
+    )
+    assert count_hooks(h) == hooks_before
+    assert sum(res.layer_cardinality.values()) == 3
+    assert len(res.control_sufficiency_scores) == 5
+    assert len(res.control_necessity_scores) == 5
+    assert res.compile_check is not None
+    assert res.compile_check.equal is True and res.compile_check.restored is True
+    assert res.compile_check.max_abs_diff < 1e-11
+    d = res.to_dict()
+    assert d["kind"] == "patch"
+    json.dumps(d, allow_nan=False)
+
 
 
 
