@@ -42,8 +42,9 @@ from assay.core.stats import auroc, bootstrap_ci, cohens_d, empirical_p_upper, h
 
 from .audit import EXPLORATORY, _capture, _check_finite, heldout_passages
 from .erasure import _capture_resid_vecs, _split_sha, causal_erasure_test
-from .interactions import _is_layernorm
+from .interactions import _is_layernorm, _vec_at
 from .oscilloscope import radial_unembed_stats, unembedding_gram
+from .scan import SCAN_PRESETS, get_scan_preset
 
 __all__ = [
     "SAE_ACTIVATIONS",
@@ -58,6 +59,11 @@ __all__ = [
     "get_lrh_preset",
     "LRHAuditResult",
     "audit_linear_representation",
+    "FastICAResult",
+    "fit_fastica",
+    "BasisScoreEntry",
+    "BasisShowdownResult",
+    "compare_concept_bases",
 ]
 
 SAE_ACTIVATIONS: tuple[str, ...] = ("relu", "topk", "jumprelu")
@@ -1910,6 +1916,538 @@ def audit_linear_representation(
         lrh_dissociation=dissociation,
         n_controls=nc_i,
         n_perm=np_i,
+        seed=seed_i,
+        warnings=warnings,
+        caveat=caveat,
+    )
+
+
+# ============================================================================ Pure-NumPy FastICA & 4-Way Basis Showdown
+@dataclass(frozen=True)
+class FastICAResult:
+    """Deterministic pure-NumPy float64 FastICA decomposition (``logcosh`` / ``tanh`` contrast)."""
+
+    components: np.ndarray  # [m, d] unit-norm mixing directions in original feature space
+    unmixing: np.ndarray  # [m, d] unmixing matrix W @ K mapping centered X -> unit-variance sources
+    unmixing_directions: np.ndarray  # [m, d] unit-norm rows of unmixing
+    mean: np.ndarray  # [d] training column mean
+    n_components: int
+    n_components_requested: int
+    effective_rank: int
+    n_iter: int
+    converged: bool
+    final_tol: float
+    seed: int
+
+    def transform(self, X: np.ndarray) -> np.ndarray:
+        """Project ``X[N, d]`` into the ``n_components`` independent source coordinates."""
+        arr = np.asarray(X, dtype=np.float64)
+        if arr.ndim != 2 or arr.shape[1] != self.mean.shape[0]:
+            raise ValueError(f"X must be 2-D with width {self.mean.shape[0]}, got shape {arr.shape}")
+        if not bool(np.isfinite(arr).all()):
+            raise FloatingPointError("X contains NaN or Inf values")
+        return (arr - self.mean[None, :]) @ self.unmixing.T
+
+
+def fit_fastica(
+    X: np.ndarray,
+    n_components: int,
+    *,
+    max_iter: int = 200,
+    tol: float = 1e-5,
+    seed: int = 0,
+) -> FastICAResult:
+    """Deterministic pure-NumPy float64 symmetric FastICA with SVD whitening (safe for ``N < d``).
+
+    Centers ``X[N, d]``, whitens via truncated thin SVD over active singular values (handling rank-deficient
+    ``N < d`` without NaN/Inf), and runs symmetric fixed-point FastICA with ``g(u) = tanh(u)``,
+    ``g'(u) = 1 - tanh^2(u)`` and exact SVD polar decorrelation.
+    """
+    arr = np.asarray(X, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[0] < 2 or arr.shape[1] < 1:
+        raise ValueError(f"fit_fastica expects a 2-D array with N >= 2 and d >= 1, got shape {arr.shape}")
+    if not bool(np.isfinite(arr).all()):
+        raise FloatingPointError("fit_fastica input X contains NaN or Inf values")
+    if isinstance(n_components, bool) or not isinstance(n_components, (int, np.integer)) or int(n_components) < 1:
+        raise ValueError(f"n_components must be an integer >= 1, got {n_components!r}")
+    if isinstance(max_iter, bool) or not isinstance(max_iter, (int, np.integer)) or int(max_iter) < 1:
+        raise ValueError(f"max_iter must be an integer >= 1, got {max_iter!r}")
+    if isinstance(tol, bool) or not (isinstance(tol, (int, float)) and math.isfinite(tol) and float(tol) > 0.0):
+        raise ValueError(f"tol must be a positive finite float, got {tol!r}")
+    if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+
+    n_samples, d = arr.shape
+    nc_req = int(n_components)
+    max_it = int(max_iter)
+    tol_f = float(tol)
+    seed_i = int(seed)
+
+    mean = arr.mean(axis=0)
+    xc = arr - mean[None, :]
+    u_svd, s_svd, vt_svd = np.linalg.svd(xc, full_matrices=False)
+    if s_svd.size == 0 or float(s_svd[0]) <= 1e-15:
+        raise ValueError("fit_fastica input X has near-zero variance")
+
+    eps = np.finfo(np.float64).eps
+    thresh = max(n_samples, d) * eps * float(s_svd[0])
+    eff_rank = int(np.sum(s_svd > thresh))
+    if eff_rank < 1:
+        raise ValueError("fit_fastica input X has zero effective rank")
+
+    m = min(nc_req, eff_rank)
+    sqrt_n = math.sqrt(float(n_samples))
+    u_m = u_svd[:, :m]  # [N, m]
+    s_m = s_svd[:m]  # [m]
+    vt_m = vt_svd[:m, :]  # [m, d]
+
+    # Exact unit-variance whitened matrix Z[N, m]: Z^T Z / N = I_m
+    Z = u_m * sqrt_n  # [N, m]
+    K = (sqrt_n / s_m)[:, None] * vt_m  # [m, d]
+    K_pinv = vt_m.T * (s_m / sqrt_n)[None, :]  # [d, m]
+
+    rng = np.random.default_rng(seed_i)
+    w_init = rng.standard_normal((m, m))
+    u0, _, vt0 = np.linalg.svd(w_init, full_matrices=False)
+    W = u0 @ vt0  # exact orthogonal [m, m]
+
+    converged = False
+    final_lim = math.inf
+    n_iter = 0
+    for it in range(1, max_it + 1):
+        n_iter = it
+        wx = W @ Z.T  # [m, N]
+        g_wx = np.tanh(wx)
+        gp_wx = 1.0 - g_wx * g_wx
+        W_new = (g_wx @ Z) / float(n_samples) - gp_wx.mean(axis=1, keepdims=True) * W
+        uw, _, vtw = np.linalg.svd(W_new, full_matrices=False)
+        W_orth = uw @ vtw
+        lim = float(np.max(np.abs(np.abs(np.sum(W_orth * W, axis=1)) - 1.0)))
+        W = W_orth
+        final_lim = lim
+        if lim < tol_f:
+            converged = True
+            break
+
+    # Mixing matrix A[d, m] = K_pinv @ W.T -> mixing directions are columns of A (rows of A.T)
+    unmixing = W @ K  # [m, d]
+    mixing_rows = (K_pinv @ W.T).T  # [m, d]
+
+    mix_norms = np.linalg.norm(mixing_rows, axis=1, keepdims=True)
+    mix_norms = np.where(mix_norms > 1e-12, mix_norms, 1.0)
+    components = mixing_rows / mix_norms
+
+    unmix_norms = np.linalg.norm(unmixing, axis=1, keepdims=True)
+    unmix_norms = np.where(unmix_norms > 1e-12, unmix_norms, 1.0)
+    unmix_dirs = unmixing / unmix_norms
+
+    if not (bool(np.isfinite(components).all()) and bool(np.isfinite(unmixing).all())):
+        raise FloatingPointError("fit_fastica produced non-finite components")
+
+    return FastICAResult(
+        components=components,
+        unmixing=unmixing,
+        unmixing_directions=unmix_dirs,
+        mean=mean,
+        n_components=m,
+        n_components_requested=nc_req,
+        effective_rank=eff_rank,
+        n_iter=n_iter,
+        converged=converged,
+        final_tol=float(final_lim),
+        seed=seed_i,
+    )
+
+
+def _capture_mlp_vecs(
+    h: ModelHandle,
+    texts: Sequence[str],
+    layer: int,
+    position: str,
+    batch_size: int = 16,
+) -> torch.Tensor:
+    """Hook-isolated MLP activations at ``layer`` reduced to ``[N, d_mlp]`` float64 CPU."""
+    chunks: list[torch.Tensor] = []
+    for s in range(0, len(texts), batch_size):
+        batch = h.model_inputs(list(texts[s : s + batch_size]))
+        cap = _capture(h, batch, layers=[layer], clean=True)
+        chunks.append(_vec_at(cap["acts"][layer], cap["mask"], position))
+    return torch.cat(chunks, dim=0)
+
+
+def _best_feature_by_train_d(
+    pos_scores: np.ndarray,
+    neg_scores: np.ndarray,
+    live_mask: np.ndarray,
+) -> tuple[int, float, int]:
+    """Select column ``j`` among ``live_mask`` maximizing ``|Cohen's d|`` on TRAIN; return ``(idx, d_signed, sign)``."""
+    n_p, n_n = pos_scores.shape[0], neg_scores.shape[0]
+    mu_p = pos_scores.mean(axis=0)
+    mu_n = neg_scores.mean(axis=0)
+    diff = mu_p - mu_n
+    df = max(n_p + n_n - 2, 1)
+    ss = np.sum((pos_scores - mu_p[None, :]) ** 2, axis=0) + np.sum((neg_scores - mu_n[None, :]) ** 2, axis=0)
+    sp = np.sqrt(ss / float(df))
+    ds = np.where(sp > 1e-12, diff / np.where(sp > 1e-12, sp, 1.0), np.where(np.abs(diff) > 1e-12, np.sign(diff) * 1e6, 0.0))
+    abs_ds = np.where(live_mask, np.abs(ds), -1.0)
+    best_j = int(np.argmax(abs_ds))
+    d_val = float(ds[best_j])
+    sign = 1 if d_val >= 0.0 else -1
+    return best_j, d_val, sign
+
+
+@dataclass(frozen=True)
+class BasisScoreEntry:
+    """Held-out evaluation of one concept basis (linear probe, native MLP neuron, FastICA, or SAE feature)."""
+
+    basis: str
+    selection_info: str
+    train_cohens_d: float
+    train_auroc: float
+    heldout_auroc: float
+    heldout_cohens_d: float
+    erasure_proj_drop: float
+    erasure_target_kl: float
+    erasure_collateral_kl: float
+    erasure_selectivity: float
+    p_erasure_target: float
+    p_erasure_selectivity: float
+    p_erasure_selectivity_holm: float
+    steering_kl: float
+    p_steering_kl: float
+    p_steering_kl_holm: float
+
+
+@dataclass(frozen=True)
+class BasisShowdownResult:
+    """Head-to-head comparison of Linear Probe vs Native MLP Neuron vs FastICA vs SAE on one shared TRAIN/EVAL split."""
+
+    model: str
+    family: str
+    dtype: str
+    features_mode: str
+    preset: str
+    layer: int
+    position: str
+    dose: float
+    train_frac: float
+    n_pos_train: int
+    n_neg_train: int
+    n_pos_eval: int
+    n_neg_eval: int
+    train_split_sha256: str
+    eval_split_sha256: str
+    n_ica_components: int
+    ica_converged: bool
+    has_sae: bool
+    sae_source: str | None
+    bases: list[BasisScoreEntry]
+    pairwise_cosines: dict[str, dict[str, float]]
+    best_by_heldout_auroc: str
+    best_by_erasure_selectivity: str
+    best_by_steering_kl: str
+    n_controls: int
+    seed: int
+    warnings: list[str]
+    caveat: str
+
+    def to_dict(self) -> dict[str, Any]:
+        d = json_safe(asdict(self))
+        d["kind"] = "features"
+        return d
+
+
+def compare_concept_bases(
+    h: ModelHandle,
+    layer: int,
+    *,
+    sae: SAEWeights | None = None,
+    preset: str | None = "factual_vs_math",
+    pos_texts: Sequence[str] | None = None,
+    neg_texts: Sequence[str] | None = None,
+    collateral_texts: Sequence[str] | None = None,
+    n_ica_components: int = 8,
+    n_controls: int = 19,
+    dose: float = 1.0,
+    train_frac: float = 0.5,
+    seed: int = 0,
+    position: str = "last",
+    chunk_rows: int = UNEMBED_ROW_CHUNK,
+) -> BasisShowdownResult:
+    """Compare Linear Probe, Native MLP Neuron, FastICA, and (optional) SAE on one shared zero-leakage TRAIN/EVAL split.
+
+    Every basis fits or selects its direction strictly on TRAIN activations and is scored identically on disjoint EVAL
+    prompts using held-out AUROC, Cohen's d, Haar-orthogonal causal erasure selectivity, and Haar-rotated steering KL,
+    plus the exact pairwise cosine matrix between all selected directions.
+    """
+    if isinstance(layer, bool) or not isinstance(layer, (int, np.integer)):
+        raise TypeError(f"layer must be an integer, got {type(layer).__name__}")
+    layer_i = int(layer)
+    if not 0 <= layer_i < h.n_layers:
+        raise IndexError(f"layer {layer_i} out of range [0, {h.n_layers})")
+    if position not in ("last", "mean"):
+        raise ValueError(f"position must be 'last' or 'mean', got {position!r}")
+    if isinstance(n_ica_components, bool) or not isinstance(n_ica_components, (int, np.integer)) or int(n_ica_components) < 1:
+        raise ValueError(f"n_ica_components must be an integer >= 1, got {n_ica_components!r}")
+    if isinstance(n_controls, bool) or not isinstance(n_controls, (int, np.integer)) or int(n_controls) < 1:
+        raise ValueError(f"n_controls must be an integer >= 1, got {n_controls!r}")
+    if isinstance(dose, bool) or not (isinstance(dose, (int, float, np.integer, np.floating)) and math.isfinite(dose) and float(dose) > 0.0):
+        raise ValueError(f"dose must be a positive finite float, got {dose!r}")
+    if isinstance(train_frac, bool) or not (isinstance(train_frac, (int, float)) and 0.0 < float(train_frac) < 1.0):
+        raise ValueError(f"train_frac must lie strictly in (0, 1), got {train_frac!r}")
+    if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+
+    if sae is not None:
+        if not isinstance(sae, SAEWeights):
+            raise TypeError(f"sae must be an SAEWeights instance, got {type(sae).__name__}")
+        if sae.d_model != h.d_model:
+            raise ValueError(f"SAE d_model={sae.d_model} does not match model d_model={h.d_model}")
+        if sae.layer != layer_i:
+            raise ValueError(f"SAE layer {sae.layer} does not match requested layer {layer_i}")
+
+    if pos_texts is not None or neg_texts is not None:
+        if pos_texts is None or neg_texts is None:
+            raise ValueError("give both pos_texts and neg_texts, or use preset=...")
+        pos_raw, neg_raw = list(pos_texts), list(neg_texts)
+        preset_name = "custom"
+    else:
+        if preset is None:
+            raise ValueError("give either preset or pos_texts/neg_texts")
+        key = preset.strip().lower()
+        if key in LRH_PRESETS:
+            p_info = get_lrh_preset(key)
+            pos_raw, neg_raw = p_info["pos_a"], p_info["neg_a"]
+            preset_name = key
+        elif key in SCAN_PRESETS:
+            pos_raw, neg_raw = get_scan_preset(key)
+            preset_name = key
+        else:
+            valid = tuple(sorted(set(LRH_PRESETS) | set(SCAN_PRESETS)))
+            raise ValueError(f"unknown preset {preset!r}; expected one of {valid}")
+
+    pos = [t for t in pos_raw if isinstance(t, str) and t.strip()]
+    neg = [t for t in neg_raw if isinstance(t, str) and t.strip()]
+    if len(pos) < 2 or len(neg) < 2:
+        raise ValueError("need at least 2 positive and 2 negative non-empty texts for a train/eval split")
+
+    nc_i = int(n_controls)
+    dose_f = float(dose)
+    seed_i = int(seed)
+    warnings: list[str] = []
+
+    ss = np.random.SeedSequence(seed_i)
+    s_split, s_ica, s_steer_haar, s_erase_root = ss.spawn(4)
+
+    # Shared zero-leakage TRAIN / EVAL split
+    pos_tr, pos_ev, neg_tr, neg_ev = _split_pos_neg(pos, neg, float(train_frac), np.random.default_rng(s_split))
+    train_sha = _split_sha(pos_tr, neg_tr)
+    eval_sha = _split_sha(pos_ev, neg_ev)
+
+    # ---- Stage 1: TRAIN-only fitting/selection (separate forwards, zero eval leakage)
+    r_pos_tr = _capture_resid_vecs(h, pos_tr, layer_i, position)
+    r_neg_tr = _capture_resid_vecs(h, neg_tr, layer_i, position)
+    a_pos_tr = _capture_mlp_vecs(h, pos_tr, layer_i, position)
+    a_neg_tr = _capture_mlp_vecs(h, neg_tr, layer_i, position)
+
+    selected: list[tuple[str, str, torch.Tensor, float, float]] = []
+
+    # 1. linear_probe
+    diff = r_pos_tr.mean(dim=0) - r_neg_tr.mean(dim=0)
+    dn = float(torch.linalg.vector_norm(diff))
+    if not math.isfinite(dn) or dn <= 1e-12:
+        raise ValueError(f"train mean-difference at layer {layer_i} has near-zero norm ({dn:.3e})")
+    u_probe = diff / dn
+    tr_p_pr = (r_pos_tr @ u_probe).numpy()
+    tr_n_pr = (r_neg_tr @ u_probe).numpy()
+    selected.append(("linear_probe", f"L{layer_i} mean-diff", u_probe, _safe_cohens_d_arr(tr_p_pr, tr_n_pr), float(auroc(tr_p_pr, tr_n_pr))))
+
+    # 2. native_mlp_neuron
+    W_down64 = h.w_out(layer_i).detach().double().cpu()  # [d_model, d_mlp]
+    mlp_norms = torch.linalg.vector_norm(W_down64, dim=0)
+    mlp_live = (mlp_norms > 1e-12).numpy()
+    if not bool(mlp_live.any()):
+        raise ValueError(f"layer {layer_i} has no non-zero W_out columns for native_mlp_neuron basis")
+    n_best, _, s_mlp = _best_feature_by_train_d(a_pos_tr.numpy(), a_neg_tr.numpy(), mlp_live)
+    u_mlp = (float(s_mlp) * W_down64[:, n_best]) / mlp_norms[n_best]
+    tr_p_m = (r_pos_tr @ u_mlp).numpy()
+    tr_n_m = (r_neg_tr @ u_mlp).numpy()
+    selected.append((
+        "native_mlp_neuron",
+        f"L{layer_i} N{n_best} {'+' if s_mlp > 0 else '-'}",
+        u_mlp,
+        _safe_cohens_d_arr(tr_p_m, tr_n_m),
+        float(auroc(tr_p_m, tr_n_m)),
+    ))
+
+    # 3. fastica
+    r_tr_all = torch.cat([r_pos_tr, r_neg_tr], dim=0).numpy()
+    ica_seed = int(s_ica.generate_state(1)[0])
+    ica = fit_fastica(r_tr_all, n_components=int(n_ica_components), seed=ica_seed)
+    if not ica.converged:
+        warnings.append(f"FastICA did not reach tol within {ica.n_iter} iterations (final_tol={ica.final_tol:.3e}).")
+    s_pos_tr = ica.transform(r_pos_tr.numpy())
+    s_neg_tr = ica.transform(r_neg_tr.numpy())
+    ica_live = np.ones(ica.n_components, dtype=bool)
+    c_best, _, s_ica_sign = _best_feature_by_train_d(s_pos_tr, s_neg_tr, ica_live)
+    u_ica_raw = torch.from_numpy(float(s_ica_sign) * ica.components[c_best])
+    u_ica = u_ica_raw / torch.linalg.vector_norm(u_ica_raw)
+    tr_p_i = (r_pos_tr @ u_ica).numpy()
+    tr_n_i = (r_neg_tr @ u_ica).numpy()
+    selected.append((
+        "fastica",
+        f"IC{c_best} ({'+' if s_ica_sign > 0 else '-'}, m={ica.n_components})",
+        u_ica,
+        _safe_cohens_d_arr(tr_p_i, tr_n_i),
+        float(auroc(tr_p_i, tr_n_i)),
+    ))
+
+    # 4. sae_feature (optional)
+    if sae is not None:
+        z_pos_tr = sae.encode(r_pos_tr).double().cpu().numpy()
+        z_neg_tr = sae.encode(r_neg_tr).double().cpu().numpy()
+        W_dec64 = sae.W_dec.detach().double().cpu()
+        dec_norms = torch.linalg.vector_norm(W_dec64, dim=0)
+        dec_live = (dec_norms > 1e-12).numpy()
+        if not bool(dec_live.any()):
+            raise ValueError("SAE has no non-zero decoder columns")
+        f_best, _, s_sae = _best_feature_by_train_d(z_pos_tr, z_neg_tr, dec_live)
+        u_sae = (float(s_sae) * W_dec64[:, f_best]) / dec_norms[f_best]
+        tr_p_s = (r_pos_tr @ u_sae).numpy()
+        tr_n_s = (r_neg_tr @ u_sae).numpy()
+        selected.append((
+            "sae_feature",
+            f"L{layer_i} F{f_best} ({'+' if s_sae > 0 else '-'}, {sae.activation})",
+            u_sae,
+            _safe_cohens_d_arr(tr_p_s, tr_n_s),
+            float(auroc(tr_p_s, tr_n_s)),
+        ))
+
+    # ---- Stage 2: Disjoint EVAL scoring for all bases on identical EVAL prompts & shared Haar steering controls
+    r_pos_ev = _capture_resid_vecs(h, pos_ev, layer_i, position)
+    r_neg_ev = _capture_resid_vecs(h, neg_ev, layer_i, position)
+    eval_all = pos_ev + neg_ev
+    ev_batch = h.model_inputs(eval_all)
+    ev_sel = last_token_sel(ev_batch["attention_mask"])
+    hs_clean = _hidden_with_resid_transform(h, ev_batch, ev_sel)
+
+    haar_dirs = _haar_unit_directions(h.d_model, nc_i, np.random.default_rng(s_steer_haar))
+    ctrl_steer_kls: list[float] = []
+    for w_dir in haar_dirs:
+        hs_wp = _hidden_with_resid_transform(h, ev_batch, ev_sel, ivs=[ResidAdd(layer_i, w_dir, scale=dose_f, units="resid")])
+        hs_wn = _hidden_with_resid_transform(h, ev_batch, ev_sel, ivs=[ResidAdd(layer_i, w_dir, scale=-dose_f, units="resid")])
+        kl_p = float(_chunked_kl_rows(h, hs_clean, hs_wp, chunk_rows=chunk_rows).mean())
+        kl_n = float(_chunked_kl_rows(h, hs_clean, hs_wn, chunk_rows=chunk_rows).mean())
+        ctrl_steer_kls.append(0.5 * (kl_p + kl_n))
+
+    erase_seeds = s_erase_root.spawn(len(selected))
+    raw_entries: list[dict[str, Any]] = []
+    for idx_b, (b_name, sel_info, u_b, tr_d, tr_auc) in enumerate(selected):
+        ev_p = (r_pos_ev @ u_b).numpy()
+        ev_n = (r_neg_ev @ u_b).numpy()
+        ho_auc = float(auroc(ev_p, ev_n))
+        ho_d = _safe_cohens_d_arr(ev_p, ev_n)
+
+        er = causal_erasure_test(
+            h,
+            u_b,
+            layer=layer_i,
+            target_texts=eval_all,
+            collateral_texts=collateral_texts,
+            n_controls=nc_i,
+            strength=1.0,
+            seed=int(erase_seeds[idx_b].generate_state(1)[0]),
+            position=position,
+            chunk_rows=chunk_rows,
+        )
+        for w in er.warnings:
+            if w not in warnings:
+                warnings.append(w)
+
+        hs_bp = _hidden_with_resid_transform(h, ev_batch, ev_sel, ivs=[ResidAdd(layer_i, u_b, scale=dose_f, units="resid")])
+        hs_bn = _hidden_with_resid_transform(h, ev_batch, ev_sel, ivs=[ResidAdd(layer_i, u_b, scale=-dose_f, units="resid")])
+        kl_bp = float(_chunked_kl_rows(h, hs_clean, hs_bp, chunk_rows=chunk_rows).mean())
+        kl_bn = float(_chunked_kl_rows(h, hs_clean, hs_bn, chunk_rows=chunk_rows).mean())
+        st_kl = 0.5 * (kl_bp + kl_bn)
+        _, p_st = empirical_p_upper(st_kl, ctrl_steer_kls)
+        _check_finite(ho_auc, ho_d, st_kl, p_st)
+
+        raw_entries.append({
+            "basis": b_name,
+            "selection_info": sel_info,
+            "train_cohens_d": tr_d,
+            "train_auroc": tr_auc,
+            "heldout_auroc": ho_auc,
+            "heldout_cohens_d": ho_d,
+            "erasure_proj_drop": float(er.projection_drop_fraction),
+            "erasure_target_kl": float(er.target_kl),
+            "erasure_collateral_kl": float(er.collateral_kl),
+            "erasure_selectivity": float(er.selectivity_ratio),
+            "p_erasure_target": float(er.p_target_kl),
+            "p_erasure_selectivity": float(er.p_selectivity),
+            "steering_kl": st_kl,
+            "p_steering_kl": float(p_st),
+        })
+
+    sel_holm = holm_bonferroni([e["p_erasure_selectivity"] for e in raw_entries])
+    st_holm = holm_bonferroni([e["p_steering_kl"] for e in raw_entries])
+    entries = [
+        BasisScoreEntry(
+            **e,
+            p_erasure_selectivity_holm=float(sel_holm[i]),
+            p_steering_kl_holm=float(st_holm[i]),
+        )
+        for i, e in enumerate(raw_entries)
+    ]
+
+    # Exact pairwise cosine matrix between all selected unit directions
+    pairwise_cos: dict[str, dict[str, float]] = {}
+    for name_i, _, u_i, _, _ in selected:
+        row: dict[str, float] = {}
+        for name_j, _, u_j, _, _ in selected:
+            row[name_j] = 1.0 if name_i == name_j else float(max(-1.0, min(1.0, float(u_i @ u_j))))
+        pairwise_cos[name_i] = row
+
+    best_auc = max(entries, key=lambda e: (e.heldout_auroc, e.heldout_cohens_d)).basis
+    best_er = max(entries, key=lambda e: (e.erasure_selectivity, e.erasure_target_kl)).basis
+    best_st = max(entries, key=lambda e: e.steering_kl).basis
+
+    summary_str = ", ".join(
+        f"{e.basis}(AUROC={e.heldout_auroc:.2f}, er_sel={e.erasure_selectivity:.2g}, st_KL={e.steering_kl:.3g})"
+        for e in entries
+    )
+    caveat = (
+        f"Concept-basis showdown at L{layer_i} ({preset_name}, {position}, dose={dose_f:g} resid) over shared split "
+        f"({len(pos_tr)}+{len(neg_tr)} TRAIN / {len(pos_ev)}+{len(neg_ev)} EVAL) on {h.name} ({h.dtype}). "
+        f"Results: {summary_str}. {EXPLORATORY}"
+    )
+
+    return BasisShowdownResult(
+        model=h.name,
+        family=h.family,
+        dtype=str(h.dtype).replace("torch.", ""),
+        features_mode="compare",
+        preset=preset_name,
+        layer=layer_i,
+        position=position,
+        dose=dose_f,
+        train_frac=float(train_frac),
+        n_pos_train=len(pos_tr),
+        n_neg_train=len(neg_tr),
+        n_pos_eval=len(pos_ev),
+        n_neg_eval=len(neg_ev),
+        train_split_sha256=train_sha,
+        eval_split_sha256=eval_sha,
+        n_ica_components=ica.n_components,
+        ica_converged=ica.converged,
+        has_sae=sae is not None,
+        sae_source=None if sae is None else sae.source,
+        bases=entries,
+        pairwise_cosines=pairwise_cos,
+        best_by_heldout_auroc=best_auc,
+        best_by_erasure_selectivity=best_er,
+        best_by_steering_kl=best_st,
+        n_controls=nc_i,
         seed=seed_i,
         warnings=warnings,
         caveat=caveat,

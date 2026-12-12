@@ -14,11 +14,16 @@ from safetensors.torch import save_file
 
 from assay.analysis.features import (
     LRH_PRESETS,
+    BasisScoreEntry,
+    BasisShowdownResult,
+    FastICAResult,
     LRHAuditResult,
     SAEFeatureAuditResult,
     SAEWeights,
     audit_linear_representation,
     audit_sae_feature,
+    compare_concept_bases,
+    fit_fastica,
     get_lrh_preset,
     load_sae,
     sae_ablate_residual,
@@ -431,5 +436,130 @@ def test_audit_linear_representation_planted_all_axes_and_dissociation_and_zero_
     assert r_mut.direction_norm == r_all.direction_norm
     assert r_mut.train_auroc == r_all.train_auroc
     assert r_mut.has_template_b is False and r_mut.verdict_matrix["cross_template_passes"] is None
+
+
+@pytest.mark.parametrize("mixing_kind", ("orthogonal", "invertible"))
+def test_fit_fastica_recovers_super_gaussian_sources_and_directions(mixing_kind: str):
+    rng = np.random.default_rng(42)
+    n, d = 2500, 5
+    # Independent super-Gaussian Laplace sources (unit scale)
+    S_true = rng.laplace(loc=0.0, scale=1.0, size=(n, d))
+    S_true = S_true - S_true.mean(axis=0, keepdims=True)
+
+    M = rng.standard_normal((d, d))
+    if mixing_kind == "orthogonal":
+        A_true, _ = np.linalg.qr(M)
+    else:
+        # Well-conditioned non-orthogonal invertible mixing matrix
+        A_true = M + 2.5 * np.eye(d)
+    X = S_true @ A_true.T
+
+    ica = fit_fastica(X, n_components=d, max_iter=300, tol=1e-6, seed=0)
+    assert isinstance(ica, FastICAResult)
+    assert ica.converged is True and ica.n_components == d
+    assert np.allclose(np.linalg.norm(ica.components, axis=1), np.ones(d), atol=1e-12)
+
+    # Check source recovery up to permutation & sign (mean |cos| > 0.98)
+    S_hat = ica.transform(X)
+    S_t_norm = S_true / np.linalg.norm(S_true, axis=0, keepdims=True)
+    S_h_norm = S_hat / np.linalg.norm(S_hat, axis=0, keepdims=True)
+    cos_src = np.abs(S_t_norm.T @ S_h_norm)
+    best_src = cos_src.max(axis=1)
+    assert float(best_src.mean()) > 0.98, best_src
+    # Distinct permutation match (bijection)
+    assert len(set(cos_src.argmax(axis=1).tolist())) == d
+
+    # Check mixing direction recovery up to permutation & sign (mean |cos| > 0.98)
+    A_t_unit = A_true / np.linalg.norm(A_true, axis=0, keepdims=True)  # [d, d] columns
+    cos_dir = np.abs(A_t_unit.T @ ica.components.T)
+    best_dir = cos_dir.max(axis=1)
+    assert float(best_dir.mean()) > 0.98, best_dir
+
+
+def test_fit_fastica_handles_rank_deficient_n_less_than_d():
+    rng = np.random.default_rng(7)
+    X = rng.laplace(size=(10, 64))
+    ica = fit_fastica(X, n_components=8, seed=3)
+    assert ica.n_components == 8 and ica.effective_rank == 9
+    assert np.isfinite(ica.components).all() and np.isfinite(ica.unmixing).all()
+    assert np.allclose(np.linalg.norm(ica.components, axis=1), np.ones(8), atol=1e-12)
+    # Deterministic across repeated calls
+    ica2 = fit_fastica(X, n_components=8, seed=3)
+    assert np.array_equal(ica.components, ica2.components)
+
+
+def test_compare_concept_bases_four_way_showdown_and_zero_eval_leakage():
+    h = tiny_model("qwen3", seed=9, n_layers=2, d_model=32, d_mlp=64, dtype="float64")
+    sae = tiny_sae(h, layer=1, n_features=40, activation="topk", k=6, seed=2)
+    hooks_before = count_hooks(h)
+
+    res = compare_concept_bases(
+        h,
+        layer=1,
+        sae=sae,
+        preset="factual_vs_math",
+        n_ica_components=6,
+        n_controls=5,
+        dose=0.5,
+        train_frac=0.5,
+        seed=1,
+    )
+    assert isinstance(res, BasisShowdownResult)
+    assert count_hooks(h) == hooks_before
+    assert res.features_mode == "compare" and res.has_sae is True
+    basis_names = [b.basis for b in res.bases]
+    assert basis_names == ["linear_probe", "native_mlp_neuron", "fastica", "sae_feature"]
+    for b in res.bases:
+        assert isinstance(b, BasisScoreEntry)
+        assert 0.0 <= b.heldout_auroc <= 1.0
+        assert 0.0 < b.p_erasure_selectivity <= b.p_erasure_selectivity_holm <= 1.0
+        assert 0.0 < b.p_steering_kl <= b.p_steering_kl_holm <= 1.0
+
+    # Pairwise cosine matrix is exact, symmetric, unit-diagonal
+    assert set(res.pairwise_cosines) == set(basis_names)
+    for bi in basis_names:
+        assert res.pairwise_cosines[bi][bi] == 1.0
+        for bj in basis_names:
+            c_ij = res.pairwise_cosines[bi][bj]
+            c_ji = res.pairwise_cosines[bj][bi]
+            assert -1.0 <= c_ij <= 1.0 and abs(c_ij - c_ji) < 1e-12
+    d = res.to_dict()
+    assert d["kind"] == "features"
+    json.dumps(d, allow_nan=False)
+
+    # Without SAE -> 3 bases cleanly
+    res3 = compare_concept_bases(h, layer=1, sae=None, preset="formal_vs_casual", n_ica_components=4, n_controls=3, seed=0)
+    assert res3.has_sae is False
+    assert [b.basis for b in res3.bases] == ["linear_probe", "native_mlp_neuron", "fastica"]
+    json.dumps(res3.to_dict(), allow_nan=False)
+
+    # Zero eval leakage: mutating ONLY eval prompts leaves TRAIN split, selections, and pairwise_cosines bit-identical
+    p_info = get_lrh_preset("factual_vs_math")
+    pos_a, neg_a = p_info["pos_a"], p_info["neg_a"]
+    s_split = np.random.SeedSequence(1).spawn(4)[0]
+    rng = np.random.default_rng(s_split)
+    pos_ev_idx = set(rng.permutation(len(pos_a)).tolist()[5:])
+    neg_ev_idx = set(rng.permutation(len(neg_a)).tolist()[5:])
+    pos_mut = [f"totally different eval positive text {i}" if i in pos_ev_idx else pos_a[i] for i in range(10)]
+    neg_mut = [f"totally different eval negative text {i}" if i in neg_ev_idx else neg_a[i] for i in range(10)]
+
+    res_mut = compare_concept_bases(
+        h,
+        layer=1,
+        sae=sae,
+        pos_texts=pos_mut,
+        neg_texts=neg_mut,
+        n_ica_components=6,
+        n_controls=3,
+        dose=0.5,
+        train_frac=0.5,
+        seed=1,
+    )
+    assert res_mut.train_split_sha256 == res.train_split_sha256
+    assert res_mut.eval_split_sha256 != res.eval_split_sha256
+    assert [b.selection_info for b in res_mut.bases] == [b.selection_info for b in res.bases]
+    assert [b.train_auroc for b in res_mut.bases] == [b.train_auroc for b in res.bases]
+    assert res_mut.pairwise_cosines == res.pairwise_cosines
+
 
 
