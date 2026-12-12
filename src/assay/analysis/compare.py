@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -327,15 +328,30 @@ def _put_unique(out: dict[str, Any], key: str, val: Any) -> None:
     out[f"{key}#{n}"] = val
 
 
+def _escape_key_segment(seg: str) -> str:
+    """Bijective segment escaping so literal '.', '[', ']', '#', and '~' never collide with structural separators."""
+    return (
+        seg.replace("~", "~0")
+        .replace(".", "~1")
+        .replace("[", "~2")
+        .replace("]", "~3")
+        .replace("#", "~4")
+    )
+
+
 def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
-    """Flatten nested dicts (and keyed lists of dicts) into dotted paths without overwriting colliding keys."""
+    """Flatten nested dicts (and keyed lists of dicts) into unambiguous structural paths."""
     out: dict[str, Any] = {}
     if isinstance(obj, Mapping):
         for k, v in obj.items():
-            path = f"{prefix}.{k}" if prefix else str(k)
+            seg = _escape_key_segment(str(k))
+            path = f"{prefix}.{seg}" if prefix else seg
             if isinstance(v, Mapping):
-                for sk, sv in _flatten(v, path).items():
-                    _put_unique(out, sk, sv)
+                if v:
+                    for sk, sv in _flatten(v, path).items():
+                        _put_unique(out, sk, sv)
+                else:
+                    _put_unique(out, path, {})
             elif isinstance(v, list) and v and all(isinstance(it, Mapping) for it in v):
                 seen_list_keys: dict[str, int] = {}
                 for idx, it in enumerate(v):
@@ -357,9 +373,10 @@ def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
                         base_key = f"frac={it['frac']}"
                     else:
                         base_key = str(idx)
-                    cnt = seen_list_keys.get(base_key, 0) + 1
-                    seen_list_keys[base_key] = cnt
-                    key = base_key if cnt == 1 else f"{base_key}#{cnt}"
+                    esc_base = _escape_key_segment(base_key)
+                    cnt = seen_list_keys.get(esc_base, 0) + 1
+                    seen_list_keys[esc_base] = cnt
+                    key = esc_base if cnt == 1 else f"{esc_base}#{cnt}"
                     for sk, sv in _flatten(it, f"{path}[{key}]").items():
                         _put_unique(out, sk, sv)
             else:
@@ -368,13 +385,25 @@ def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
 
 
 def _strict_equal(a: Any, b: Any) -> bool:
-    """Exact structural equality distinguishing ``bool`` from ``int`` (e.g. ``[1]`` vs ``[True]``) and huge ``int``s."""
+    """Exact structural equality distinguishing ``bool`` from ``int`` and exact > 2**53 mixed ``int``/``float``."""
     if isinstance(a, bool) != isinstance(b, bool):
         return False
     if isinstance(a, list) and isinstance(b, list):
         return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b))
     if isinstance(a, Mapping) and isinstance(b, Mapping):
         return set(a.keys()) == set(b.keys()) and all(_strict_equal(a[k], b[k]) for k in a)
+    if (
+        not isinstance(a, bool)
+        and not isinstance(b, bool)
+        and isinstance(a, (int, float))
+        and isinstance(b, (int, float))
+    ):
+        if isinstance(a, int) and isinstance(b, int):
+            return a == b
+        if (isinstance(a, int) and abs(a) > (1 << 53)) or (isinstance(b, int) and abs(b) > (1 << 53)):
+            if not (math.isfinite(float(a)) and math.isfinite(float(b))):
+                return False
+            return Fraction(a) == Fraction(b)
     return bool(a == b)
 
 
@@ -471,16 +500,20 @@ def compare_runs(
             return
         a_f = _strict_finite_float(a_val, name)
         b_f = _strict_finite_float(b_val, name)
-        if isinstance(a_val, int) and isinstance(b_val, int) and (abs(a_val) > (1 << 53) or abs(b_val) > (1 << 53)):
-            int_diff = b_val - a_val
-            delta = _strict_finite_float(int_diff, name)
+        if (isinstance(a_val, int) or isinstance(b_val, int)) and (
+            abs(a_val) > (1 << 53) or abs(b_val) > (1 << 53)
+        ):
+            frac_a = Fraction(a_val)
+            frac_b = Fraction(b_val)
+            diff_frac = frac_b - frac_a
+            delta = _strict_finite_float(diff_frac, name)
             abs_d = abs(delta)
             denom = max(abs(a_f), abs(b_f), 1e-12)
-            rel_d = 0.0 if int_diff == 0 else abs_d / denom
+            rel_d = 0.0 if diff_frac == 0 else abs_d / denom
             if not (math.isfinite(delta) and math.isfinite(rel_d)):
                 raise ValueError(f"metric {name!r} difference overflows float64 ({a_val!r} vs {b_val!r})")
-            within = int_diff == 0
-            sign_flip = bool((a_val > 0 and b_val < 0) or (a_val < 0 and b_val > 0))
+            within = diff_frac == 0
+            sign_flip = bool((frac_a > 0 and frac_b < 0) or (frac_a < 0 and frac_b > 0))
         else:
             delta = b_f - a_f
             abs_d = abs(delta)

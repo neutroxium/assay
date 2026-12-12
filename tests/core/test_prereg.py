@@ -597,7 +597,98 @@ def test_prereg_mode_binding_trajectory_tuned_lens_extract_prompts_and_default_n
         ("geometry", ["--mode", "align"], 19),
         ("geometry", ["--mode", "tuned-lens"], 19),
         ("geometry", ["--mode", "spectrum"], 0),
+        ("trajectory", [], 0),
+        ("trajectory", ["--mode", "tuned_lens"], 19),
+        ("trajectory", ["--mode", "tuned-lens"], 19),
     ):
         assert cli.main(["prereg", "create", "--verb", verb, "--model", "tiny-qwen3-s0", *mode_arg, "--json"]) == 0
         created = json.loads(capsys.readouterr().out)
         assert created["n_controls"] == expected_nc, (verb, mode_arg, created)
+        if mode_arg == ["--mode", "tuned-lens"]:
+            assert created["mode"] == "tuned_lens"
+
+
+def test_prereg_strict_value_equal_stochastic_seed_and_lrh_cli_defaults(capsys, tmp_path: Path):
+    from assay import cli
+    from assay.core.prereg import _strict_value_equal
+
+    # 1. Recursive _strict_value_equal: bool != int, huge int != huge int + 1, huge int + 1 != float(huge int)
+    assert _strict_value_equal(True, 1) is False
+    assert _strict_value_equal(False, 0) is False
+    assert _strict_value_equal([True], [1]) is False
+    assert _strict_value_equal({"flag": True}, {"flag": 1}) is False
+    assert _strict_value_equal(2**53, 2**53 + 1) is False
+    assert _strict_value_equal(2**53 + 1, float(2**53)) is False
+    assert _strict_value_equal(float(2**53), 2**53 + 1) is False
+    assert _strict_value_equal(2**53, float(2**53)) is True
+    assert _strict_value_equal([0.05, 1], [0.05, 1.0]) is True
+
+    spec_thr = PreregSpec(
+        verb="erasure",
+        model="tiny-qwen3-s0",
+        n_controls=2,
+        seed=0,
+        thresholds={"flag": True, "nested": [1], "big": 2**53 + 1},
+    )
+    base_res = {
+        "kind": "erasure",
+        "model": "tiny-qwen3-s0",
+        "target_kl": 0.2,
+        "control_target_kls": [0.1, 0.1],
+        "n_controls": 2,
+        "seed": 0,
+        "flag": True,
+        "nested": [1],
+        "big": 2**53 + 1,
+    }
+    assert verify_result_against_prereg(base_res, spec_thr).passed is True
+    for bad_patch in (
+        {"flag": 1},
+        {"nested": [True]},
+        {"big": 2**53},
+        {"big": float(2**53)},
+    ):
+        assert verify_result_against_prereg({**base_res, **bad_patch}, spec_thr).passed is False, bad_patch
+
+    # 2. Stochastic modes must ALWAYS record seed (even when spec.seed is None or n_perm == 0) and n_perm/n_controls
+    stochastic_payloads = [
+        ("trajectory", "tuned_lens", {"kind": "trajectory", "trajectory_mode": "tuned_lens", "model": "m", "n_perm": 5}),
+        ("features", "lrh", {"kind": "features", "features_mode": "lrh", "model": "m", "n_controls": 5, "n_perm": 5}),
+        ("features", "compare", {"kind": "features", "features_mode": "compare", "model": "m", "n_controls": 5}),
+        ("patch", "circuit", {"kind": "patch", "patch_mode": "circuit", "model": "m", "n_controls": 5}),
+        ("patch", "mediators", {"kind": "patch", "patch_mode": "mediators", "model": "m", "n_controls": 5}),
+        ("patch", "denoise", {"kind": "patch", "patch_mode": "denoise", "model": "m", "n_controls": 5}),
+        ("patch", "noise", {"kind": "patch", "patch_mode": "noise", "model": "m", "n_controls": 5}),
+        ("patch", "atp", {"kind": "patch", "patch_mode": "atp", "model": "m", "n_controls": 5}),
+        ("geometry", "align", {"kind": "geometry", "geometry_mode": "align", "model_base": "m", "n_perm": 5}),
+    ]
+    for verb, mode, payload_no_seed in stochastic_payloads:
+        sp = PreregSpec(verb=verb, mode=mode, model="m", n_controls=5, seed=None)
+        v_no_seed = verify_result_against_prereg(payload_no_seed, sp)
+        assert v_no_seed.passed is False and v_no_seed.checks["seed"] is False, (verb, mode)
+        v_with_seed = verify_result_against_prereg({**payload_no_seed, "seed": 0}, sp)
+        assert v_with_seed.passed is True, (verb, mode, v_with_seed.deviations)
+
+    # LRH missing n_perm or trajectory tuned_lens missing n_perm fails n_controls check
+    sp_lrh = PreregSpec(verb="features", mode="lrh", model="m", n_controls=5, seed=0)
+    assert verify_result_against_prereg(
+        {"kind": "features", "features_mode": "lrh", "model": "m", "n_controls": 5, "seed": 0},
+        sp_lrh,
+    ).passed is False
+    sp_tl = PreregSpec(verb="trajectory", mode="tuned_lens", model="m", n_controls=5, seed=0)
+    assert verify_result_against_prereg(
+        {"kind": "trajectory", "trajectory_mode": "tuned_lens", "model": "m", "seed": 0},
+        sp_tl,
+    ).passed is False
+
+    # 3. CLI default LRH budgets: omitting --n-controls and --n-perm runs 79 / 99 -> power_sufficient == True!
+    assert cli.main(["features", "--tiny", "--mode", "lrh", "--preset", "factual_vs_math", "--layer", "1", "--json"]) == 0
+    lrh_out = json.loads(capsys.readouterr().out)
+    assert lrh_out["n_controls"] == 79 and lrh_out["n_perm"] == 99
+    assert lrh_out["power_sufficient"] is True
+
+    # Duplicate JSON key in prereg file is rejected cleanly
+    dup_pre = tmp_path / "dup_prereg.json"
+    dup_pre.write_text('{"verb": "steer", "verb": "audit", "model": "m"}', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        load_prereg(dup_pre)

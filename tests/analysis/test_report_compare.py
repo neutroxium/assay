@@ -398,3 +398,56 @@ def test_compare_runs_exact_large_ints_bool_vs_int_lists_duplicate_keys_and_stri
         assert cmp_v.n_verdict_changes == 1
         assert cmp_v.verdict_changes[0].field == vkey
         assert cmp_v.verdict_changes[0].a == val_a and cmp_v.verdict_changes[0].b == val_b
+
+
+def test_compare_runs_structural_path_escaping_mixed_int_float_and_duplicate_json_keys(tmp_path: Path):
+    import pytest
+
+    from assay.analysis.report import load_result_json
+
+    # 1. Nested {"x": {"y": 1}, "x.y": 2} vs {"x.y": 1, "x": {"y": 2}} must NEVER collide or match!
+    run_nested_a = {
+        "target_kl": 0.4,
+        "control_target_kls": [0.1, 0.2],
+        "n_controls": 2,
+        "x": {"y": 1},
+        "x.y": 2,
+    }
+    run_nested_b = {
+        "target_kl": 0.4,
+        "control_target_kls": [0.1, 0.2],
+        "n_controls": 2,
+        "x.y": 1,
+        "x": {"y": 2},
+    }
+    cmp_struct = compare_runs(run_nested_a, run_nested_b)
+    assert cmp_struct.exact_match is False and cmp_struct.numeric_match is False
+    names_struct = {m.name for m in cmp_struct.metric_diffs if not m.within_tol}
+    assert {"x.y", "x~1y"} <= names_struct
+
+    # 2. Mixed int and float beyond 2**53: 2**53 + 1 vs float(2**53) -> exact_match=False!
+    mix_a = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "n_controls": 2, "big": 2**53 + 1}
+    mix_b = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "n_controls": 2, "big": float(2**53)}
+    cmp_mix = compare_runs(mix_a, mix_b)
+    assert cmp_mix.exact_match is False and cmp_mix.numeric_match is False
+    assert any(m.name == "big" and m.delta == -1.0 and not m.within_tol for m in cmp_mix.metric_diffs)
+
+    # Exact power of two 2**53 == float(2**53) matches exactly
+    mix_eq = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "n_controls": 2, "big": 2**53}
+    assert compare_runs(mix_eq, mix_b).exact_match is True
+
+    # Mixed int and float beyond 2**53 in a setting key is also caught
+    set_a = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "n_controls": 2, "settings": {"big_id": 2**53 + 1}}
+    set_b = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "n_controls": 2, "settings": {"big_id": float(2**53)}}
+    assert compare_runs(set_a, set_b).exact_match is False
+
+    # 3. Duplicate raw JSON keys in load_result_json raise ValueError (both top-level and nested)
+    dup_top = tmp_path / "dup_top.json"
+    dup_top.write_text('{"kind": "erasure", "target_kl": 0.1, "target_kl": 0.9}', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate JSON key: 'target_kl'"):
+        load_result_json(dup_top)
+
+    dup_nested = tmp_path / "dup_nested.json"
+    dup_nested.write_text('{"kind": "erasure", "settings": {"a": 1, "a": 2}}', encoding="utf-8")
+    with pytest.raises(ValueError, match="duplicate JSON key: 'a'"):
+        load_result_json(dup_nested)

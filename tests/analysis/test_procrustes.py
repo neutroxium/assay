@@ -332,3 +332,37 @@ def test_subspace_accelerated_procrustes_matches_bruteforce_under_1e11(regime: s
     max_diff_c = max(abs(a - b) for a, b in zip(fast.null_heldout_centered_r_rot, ref.null_heldout_centered_r_rot))
     assert max_diff_u < 1e-11, max_diff_u
     assert max_diff_c < 1e-11, max_diff_c
+
+
+def test_procrustes_bos_free_tokenizer_token_count_matches_geometry():
+    from assay.analysis.geometry import layer_spectral_profile, representation_alignment_matrix
+    from assay.core.testing import ByteTokenizer, tiny_transplant_pair
+
+    tr = ["Alpha beta", "Gamma delta"]
+    te = ["Epsilon zeta", "Eta theta"]
+    expected_tr = sum(len(t.encode("utf-8")) for t in tr)
+    expected_te = sum(len(t.encode("utf-8")) for t in te)
+
+    # 1. BOS-prepending tokenizer (bos_token_id=1, add_bos=True): both geometry and procrustes drop real BOS
+    hb_bos, ht_bos = tiny_transplant_pair("qwen3", seed=3, n_layers=2, d_model=16, d_mlp=32, dtype="float64")
+    prof_bos = layerwise_procrustes_profile(hb_bos, ht_bos, train_texts=tr, test_texts=te, n_permutations=3, skip_bos=True)
+    spec_bos = layer_spectral_profile(hb_bos, texts=tr, skip_bos=True)
+    align_bos = representation_alignment_matrix(hb_bos, ht_bos, texts=tr, n_perm=3, skip_bos=True)
+    assert prof_bos.n_train_tokens == spec_bos.n_tokens == align_bos.n_tokens == expected_tr
+    assert prof_bos.n_test_tokens == expected_te
+
+    # 2. BOS-free tokenizer (bos_token_id=None, add_bos=False, like Qwen3): BOTH preserve token 0 identically!
+    hb_nb, ht_nb = tiny_transplant_pair("qwen3", seed=3, n_layers=2, d_model=16, d_mlp=32, dtype="float64")
+    tok_nb = ByteTokenizer(add_bos=False)
+    tok_nb.bos_token_id = None  # type: ignore[assignment]
+    hb_nb.tokenizer = tok_nb
+    ht_nb.tokenizer = tok_nb
+
+    prof_nb = layerwise_procrustes_profile(hb_nb, ht_nb, train_texts=tr, test_texts=te, n_permutations=3, skip_bos=True)
+    prof_nb_keep = layerwise_procrustes_profile(hb_nb, ht_nb, train_texts=tr, test_texts=te, n_permutations=3, skip_bos=False)
+    spec_nb = layer_spectral_profile(hb_nb, texts=tr, skip_bos=True)
+    align_nb = representation_alignment_matrix(hb_nb, ht_nb, texts=tr, n_perm=3, skip_bos=True)
+
+    assert prof_nb.n_train_tokens == prof_nb_keep.n_train_tokens == expected_tr
+    assert prof_nb.n_train_tokens == spec_nb.n_tokens == align_nb.n_tokens == expected_tr
+    assert prof_nb.n_test_tokens == prof_nb_keep.n_test_tokens == expected_te

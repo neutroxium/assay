@@ -1355,7 +1355,7 @@ def _cmd_patch(args: argparse.Namespace) -> int:
             f"  joint effect:   {r.joint_effect:+.4g} (95% CI [{r.joint_effect_ci_95[0]:+.4g}, {r.joint_effect_ci_95[1]:+.4g}])",
             f"  sum marginals:  {r.sum_of_marginals:+.4g}  surplus {r.interaction_surplus:+.4g}  "
             f"ratio {_f(r.additivity_ratio, '.3f')}  regime={r.interaction_regime}",
-            f"  |surplus| null: rank {r.rank_interaction}/{r.n_controls + 1}, p={r.p_interaction:.3g}; "
+            f"  |surplus| null: rank {r.rank_interaction}/{r.n_controls + 1}, p={_f(r.p_interaction, '.3g')}; "
             f"backup pairs={r.n_backup_pairs}/{len(r.pair_matrix)}",
         ]
         for pair in r.pair_matrix[:12]:
@@ -1392,10 +1392,10 @@ def _cmd_patch(args: argparse.Namespace) -> int:
         f"  discovered circuit: {heads_s} (cardinality {r.layer_cardinality})",
         f"  EVAL sufficiency:   recovery {_f(r.eval_sufficiency_recovery, '+.3f')} "
         f"(95% CI [{r.eval_sufficiency_ci_95[0]:+.3f}, {r.eval_sufficiency_ci_95[1]:+.3f}], "
-        f"rank {r.rank_sufficiency}/{r.n_controls + 1}, p={r.p_sufficiency:.3g})",
+        f"rank {r.rank_sufficiency}/{r.n_controls + 1}, p={_f(r.p_sufficiency, '.3g')})",
         f"  EVAL necessity:     drop {_f(r.eval_necessity_drop, '+.3f')} "
         f"(95% CI [{r.eval_necessity_ci_95[0]:+.3f}, {r.eval_necessity_ci_95[1]:+.3f}], "
-        f"rank {r.rank_necessity}/{r.n_controls + 1}, p={r.p_necessity:.3g})",
+        f"rank {r.rank_necessity}/{r.n_controls + 1}, p={_f(r.p_necessity, '.3g')})",
     ]
     if r.compile_check is not None:
         cc = r.compile_check
@@ -1429,6 +1429,8 @@ def _cmd_features(args: argparse.Namespace) -> int:
     if bool(args.pos_file) != bool(args.neg_file):
         raise CLIError("--pos-file and --neg-file go together")
 
+    n_controls = (79 if args.mode == "lrh" else 19) if args.n_controls is None else args.n_controls
+    n_perm = 99 if args.n_perm is None else args.n_perm
     h = _load(args)
 
     if args.mode == "sae":
@@ -1449,7 +1451,7 @@ def _cmd_features(args: argparse.Namespace) -> int:
             feature_idx=args.feature_idx,
             target_texts=target_texts,
             dose=args.dose,
-            n_controls=args.n_controls,
+            n_controls=n_controls,
             n_mixtures=args.n_mixtures,
             seed=args.seed,
             position=sae_pos,
@@ -1484,8 +1486,8 @@ def _cmd_features(args: argparse.Namespace) -> int:
                 pos_texts=pos_t,
                 neg_texts=neg_t,
                 dose=args.dose,
-                n_controls=args.n_controls,
-                n_perm=args.n_perm,
+                n_controls=n_controls,
+                n_perm=n_perm,
                 train_frac=args.train_frac,
                 seed=args.seed,
                 position=lrh_pos,
@@ -1499,8 +1501,8 @@ def _cmd_features(args: argparse.Namespace) -> int:
                 layer_i,
                 preset=preset_key,
                 dose=args.dose,
-                n_controls=args.n_controls,
-                n_perm=args.n_perm,
+                n_controls=n_controls,
+                n_perm=n_perm,
                 train_frac=args.train_frac,
                 seed=args.seed,
                 position=lrh_pos,
@@ -1541,7 +1543,7 @@ def _cmd_features(args: argparse.Namespace) -> int:
             pos_texts=pos_t,
             neg_texts=neg_t,
             n_ica_components=args.n_ica,
-            n_controls=args.n_controls,
+            n_controls=n_controls,
             dose=args.dose,
             train_frac=args.train_frac,
             seed=args.seed,
@@ -1554,7 +1556,7 @@ def _cmd_features(args: argparse.Namespace) -> int:
             sae=sae_obj,
             preset=args.preset or "factual_vs_math",
             n_ica_components=args.n_ica,
-            n_controls=args.n_controls,
+            n_controls=n_controls,
             dose=args.dose,
             train_frac=args.train_frac,
             seed=args.seed,
@@ -2098,7 +2100,7 @@ def _cmd_prereg(args: argparse.Namespace) -> int:
             raise CLIError(str(e)) from None
         default_zero_verbs = DETERMINISTIC_VERBS | {"scan"}
         is_zero_mode = (
-            (norm_verb in default_zero_verbs and norm_mode != "contrastive")
+            (norm_verb in default_zero_verbs and norm_mode not in ("contrastive", "tuned_lens"))
             or (norm_verb == "patch" and norm_mode == "dla")
             or (norm_verb == "geometry" and norm_mode == "spectrum")
         )
@@ -2561,9 +2563,11 @@ def build_parser() -> argparse.ArgumentParser:
     ft.add_argument("--text", action="append", help="target passage for --mode sae (repeatable)")
     ft.add_argument("--position", choices=["last", "mean", "all"], default="last")
     ft.add_argument("--dose", type=_positive_float, default=1.0, help="steering dose in residual-norm units (default 1.0)")
-    ft.add_argument("--n-controls", type=_int_in(1, 10_000), default=19, help="matched random/Haar controls (default 19)")
+    ft.add_argument("--n-controls", type=_int_in(1, 10_000), default=None,
+                    help="matched random/Haar controls (default: 79 for --mode lrh, 19 for sae/compare)")
     ft.add_argument("--n-mixtures", type=_int_in(1, 10_000), default=19, help="Haar-rotated steering nulls for --mode sae")
-    ft.add_argument("--n-perm", type=_int_in(1, 10_000), default=49, help="label permutations for --mode lrh (default 49)")
+    ft.add_argument("--n-perm", type=_int_in(1, 10_000), default=None,
+                    help="label permutations for --mode lrh (default: 99)")
     ft.add_argument("--n-ica", type=_int_in(1, 1024), default=8, help="FastICA components for --mode compare (default 8)")
     ft.add_argument("--train-frac", type=_finite_float, default=0.5, help="TRAIN split fraction (default 0.5)")
     ft.add_argument("--seed", type=int, default=0)

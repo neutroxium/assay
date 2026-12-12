@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from assay.core.prereg import MAX_PREREG_BYTES, _reject_constant, infer_result_kind
+from assay.core.prereg import MAX_PREREG_BYTES, _no_duplicate_object_pairs, _reject_constant, infer_result_kind
 from assay.core.stats import json_safe
 
 __all__ = [
@@ -71,7 +71,11 @@ def load_result_json(source: Mapping[str, Any] | str | Path | Any) -> dict[str, 
         except UnicodeDecodeError as e:
             raise ValueError("result file is not valid UTF-8") from e
         try:
-            data = json.loads(text, parse_constant=_reject_constant)
+            data = json.loads(
+                text,
+                parse_constant=_reject_constant,
+                object_pairs_hook=_no_duplicate_object_pairs,
+            )
         except json.JSONDecodeError as e:
             raise ValueError(f"result file is not valid JSON: {e}") from e
         if not isinstance(data, dict):

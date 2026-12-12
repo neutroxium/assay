@@ -543,12 +543,32 @@ def layerwise_procrustes_profile(
     # Tokenize once with Base tokenizer so both models see exact same token sequences
     tr_batch = h_base.model_inputs(tr_txts)
     te_batch = h_base.model_inputs(te_txts)
-    rec_kw = dict(layers=layer_list, skip_bos=skip_bos, batch_size=batch_size, ut_step=ut_step)
+    rec_kw = dict(layers=layer_list, skip_bos=False, batch_size=batch_size, ut_step=ut_step)
     rb_tr = record_residual(h_base, tr_batch, **rec_kw)
     rt_tr = record_residual(h_target, tr_batch, **rec_kw)
     rb_te = record_residual(h_base, te_batch, **rec_kw)
     rt_te = record_residual(h_target, te_batch, **rec_kw)
-    m_tr, m_te = rb_tr["mask"], rb_te["mask"]
+
+    raw_bos = getattr(h_base.tokenizer, "bos_token_id", None)
+    bos_id = (
+        int(raw_bos)
+        if (raw_bos is not None and not isinstance(raw_bos, bool) and isinstance(raw_bos, (int, np.integer)))
+        else None
+    )
+
+    def _apply_bos_mask(batch_inputs: dict[str, torch.Tensor], mask_raw: torch.Tensor) -> torch.Tensor:
+        m = mask_raw.bool().clone()
+        if not skip_bos or bos_id is None:
+            return m
+        ids = batch_inputs["input_ids"].detach().cpu()
+        for b in range(m.shape[0]):
+            real_idx = torch.nonzero(m[b], as_tuple=False).reshape(-1)
+            if real_idx.numel() > 1 and int(ids[b, int(real_idx[0])]) == bos_id:
+                m[b, int(real_idx[0])] = False
+        return m
+
+    m_tr = _apply_bos_mask(tr_batch, rb_tr["mask"])
+    m_te = _apply_bos_mask(te_batch, rb_te["mask"])
     if not bool(m_tr.any()) or not bool(m_te.any()):
         raise ValueError("no non-masked tokens remain after skip_bos; supply longer passages or set skip_bos=False")
 

@@ -19,6 +19,7 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -454,7 +455,7 @@ class PreregSpec:
         except UnicodeDecodeError as e:
             raise ValueError("pre-registration file is not valid UTF-8") from e
         try:
-            data = json.loads(text, parse_constant=_reject_constant)
+            data = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_object_pairs)
         except json.JSONDecodeError as e:
             raise ValueError(f"pre-registration file is not valid JSON: {e}") from e
         return cls.from_dict(data)
@@ -497,6 +498,15 @@ class PreregVerification:
         )
 
 
+def _no_duplicate_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate JSON key: {k!r}")
+        out[k] = v
+    return out
+
+
 def _load_json_dict(source: Mapping[str, Any] | str | Path, what: str) -> dict[str, Any]:
     if isinstance(source, Mapping):
         return dict(source)
@@ -511,7 +521,7 @@ def _load_json_dict(source: Mapping[str, Any] | str | Path, what: str) -> dict[s
     except UnicodeDecodeError as e:
         raise ValueError(f"{what} file is not valid UTF-8") from e
     try:
-        data = json.loads(text, parse_constant=_reject_constant)
+        data = json.loads(text, parse_constant=_reject_constant, object_pairs_hook=_no_duplicate_object_pairs)
     except json.JSONDecodeError as e:
         raise ValueError(f"{what} file is not valid JSON: {e}") from e
     if not isinstance(data, dict):
@@ -574,15 +584,33 @@ def infer_result_kind(result: Mapping[str, Any]) -> str | None:
     return None
 
 
-def _is_deterministic_result(verb: str, result: Mapping[str, Any]) -> bool:
+_STOCHASTIC_MODES: frozenset[str] = frozenset({
+    "tuned_lens",
+    "lrh",
+    "compare",
+    "sae",
+    "circuit",
+    "mediators",
+    "denoise",
+    "noise",
+    "atp",
+    "align",
+    "contrastive",
+})
+
+
+def _is_deterministic_result(verb: str, result: Mapping[str, Any], spec_mode: str | None = None) -> bool:
+    eff_mode = _extract_mode(result, verb) or spec_mode
+    if eff_mode in _STOCHASTIC_MODES:
+        return False
     if verb == "trajectory":
-        return result.get("trajectory_mode") != "tuned_lens" or result.get("n_perm", 0) == 0
+        return eff_mode != "tuned_lens"
     if verb in DETERMINISTIC_VERBS:
         return True
     return (
-        (verb == "scan" and result.get("scan_mode") in ("weight", "outliers"))
-        or (verb == "patch" and result.get("patch_mode") == "dla")
-        or (verb == "geometry" and result.get("geometry_mode") == "spectrum")
+        (verb == "scan" and eff_mode in ("weight", "outliers"))
+        or (verb == "patch" and eff_mode == "dla")
+        or (verb == "geometry" and eff_mode == "spectrum")
     )
 
 
@@ -700,20 +728,34 @@ def _extract_n_controls(result: Mapping[str, Any], verb: str) -> int | None:
         v = result.get("n_perm")
         if isinstance(v, int) and not isinstance(v, bool):
             return int(v)
-    if verb == "features" and result.get("features_mode") == "sae":
-        counts_f: list[int] = []
-        for k_f in ("n_controls", "n_mixtures"):
-            v = result.get(k_f)
-            if isinstance(v, int) and not isinstance(v, bool):
-                counts_f.append(int(v))
-        if counts_f:
-            return min(counts_f)
+    eff_mode = _extract_mode(result, verb)
+    if verb == "trajectory" and eff_mode == "tuned_lens":
+        v = result.get("n_perm")
+        return int(v) if isinstance(v, int) and not isinstance(v, bool) else None
+    if verb == "features":
+        if eff_mode == "sae":
+            counts_f: list[int] = []
+            for k_f in ("n_controls", "n_mixtures"):
+                v = result.get(k_f)
+                if isinstance(v, int) and not isinstance(v, bool):
+                    counts_f.append(int(v))
+                else:
+                    return None
+            return min(counts_f) if counts_f else None
+        if eff_mode == "lrh":
+            vc = result.get("n_controls")
+            vp = result.get("n_perm")
+            if isinstance(vc, int) and not isinstance(vc, bool) and isinstance(vp, int) and not isinstance(vp, bool):
+                return min(int(vc), int(vp))
+            return None
+        if eff_mode == "compare":
+            vc = result.get("n_controls")
+            return int(vc) if isinstance(vc, int) and not isinstance(vc, bool) else None
     if verb == "geometry":
-        if result.get("geometry_mode") == "spectrum":
+        if eff_mode == "spectrum":
             return 0
         v = result.get("n_perm")
-        if isinstance(v, int) and not isinstance(v, bool):
-            return int(v)
+        return int(v) if isinstance(v, int) and not isinstance(v, bool) else None
     for key in ("n_controls", "n_mixtures", "n_perm"):
         v = result.get(key)
         if isinstance(v, int) and not isinstance(v, bool):
@@ -732,6 +774,36 @@ def _extract_n_controls(result: Mapping[str, Any], verb: str) -> int | None:
     if _is_deterministic_result(verb, result):
         return 0
     return None
+
+
+def _strict_value_equal(actual: Any, expected: Any) -> bool:
+    """Recursive type-aware value comparator (``True != 1``, exact ``> 2**53`` ints & mixed int/float)."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return isinstance(actual, bool) and isinstance(expected, bool) and (actual is expected)
+    if isinstance(actual, (list, tuple)) and isinstance(expected, (list, tuple)):
+        return len(actual) == len(expected) and all(_strict_value_equal(x, y) for x, y in zip(actual, expected))
+    if isinstance(actual, Mapping) and isinstance(expected, Mapping):
+        return set(actual.keys()) == set(expected.keys()) and all(
+            _strict_value_equal(actual[k], expected[k]) for k in expected
+        )
+    if isinstance(actual, (int, float)) and isinstance(expected, (int, float)):
+        if isinstance(actual, int) and isinstance(expected, int):
+            return actual == expected
+        try:
+            a_f = float(actual)
+            e_f = float(expected)
+        except OverflowError:
+            return False
+        if not (math.isfinite(a_f) and math.isfinite(e_f)):
+            return False
+        if (isinstance(actual, int) and abs(actual) > (1 << 53)) or (
+            isinstance(expected, int) and abs(expected) > (1 << 53)
+        ):
+            return Fraction(actual) == Fraction(expected)
+        return abs(a_f - e_f) <= 1e-12
+    if type(actual) is not type(expected):
+        return False
+    return bool(actual == expected)
 
 
 def _is_clean_int(v: Any) -> bool:
@@ -1033,17 +1105,22 @@ def verify_result_against_prereg(
                             f"recipe/ref mismatch: result has {raw_ref!r}, pre-registration froze {spec.recipe!r}"
                         )
 
-    # 4. Seed match (deterministic verbs have no RNG; stochastic verbs must record and match seed)
+    # 4. Seed match (deterministic verbs have no RNG; stochastic verbs/modes must record seed)
+    eff_mode_for_seed = _extract_mode(res, inferred or spec.verb) or spec.mode
     actual_seed = _extract_seed(res)
-    if spec.seed is None:
-        checks["seed"] = True
-    elif actual_seed is not None:
-        if actual_seed != spec.seed:
+    if actual_seed is not None:
+        if spec.seed is not None and actual_seed != spec.seed:
             checks["seed"] = False
             deviations.append(f"seed mismatch: result used {actual_seed}, pre-registration froze {spec.seed}")
         else:
             checks["seed"] = True
-    elif _is_deterministic_result(spec.verb, res):
+    elif eff_mode_for_seed in _STOCHASTIC_MODES:
+        checks["seed"] = False
+        deviations.append(
+            f"result JSON for stochastic mode {eff_mode_for_seed!r} does not record seed"
+            + (f" (pre-registration froze {spec.seed})" if spec.seed is not None else "")
+        )
+    elif spec.seed is None or _is_deterministic_result(spec.verb, res, spec.mode):
         checks["seed"] = True
     else:
         checks["seed"] = False
@@ -1111,21 +1188,7 @@ def verify_result_against_prereg(
                     f"threshold {k!r} missing from result JSON (pre-registration froze {expected_val!r})"
                 )
                 continue
-            if isinstance(expected_val, (int, float)) and not isinstance(expected_val, bool):
-                num_ok = False
-                if not isinstance(actual_val, bool) and isinstance(actual_val, (int, float)):
-                    try:
-                        a_f = float(actual_val)
-                        e_f = float(expected_val)
-                        num_ok = math.isfinite(a_f) and math.isfinite(e_f) and abs(a_f - e_f) <= 1e-12
-                    except OverflowError:
-                        num_ok = False
-                if not num_ok:
-                    thresh_ok = False
-                    deviations.append(
-                        f"threshold {k!r} mismatch: result used {actual_val!r}, pre-registration froze {expected_val!r}"
-                    )
-            elif actual_val != expected_val:
+            if not _strict_value_equal(actual_val, expected_val):
                 thresh_ok = False
                 deviations.append(
                     f"threshold {k!r} mismatch: result used {actual_val!r}, pre-registration froze {expected_val!r}"
