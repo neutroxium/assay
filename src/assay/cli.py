@@ -1272,13 +1272,14 @@ def _cmd_patch(args: argparse.Namespace) -> int:
             seed=args.seed,
             preset=preset_name,
         )
+        rank_s = "n/a" if r.max_stat_rank is None else f"{r.max_stat_rank}/{r.n_controls + 1}"
         lines = [
-            f"Activation patching ({r.patch_mode}, {r.granularity}, pos={r.effective_positions}) on "
-            f"{_model_label(args, h)} ({r.n_prompts} pair(s), preset={r.preset}):",
+            f"Activation patching ({r.patch_mode}, {r.granularity}, pos={r.effective_positions}, "
+            f"inference={r.inference_mode}) on {_model_label(args, h)} ({r.n_prompts} pair(s), preset={r.preset}):",
             f"  baseline: clean {r.clean_logit_diff:+.4g}, corrupt {r.corrupt_logit_diff:+.4g}, "
             f"gap {r.baseline_gap:+.4g}, KL {r.baseline_kl:.4g}",
             f"  top unit: {r.max_stat_ref} effect={r.max_stat_score:+.4g} "
-            f"(rank {r.max_stat_rank}/{r.n_controls + 1}, p={r.max_stat_p:.3g}, p_holm={r.max_stat_p_holm:.3g}, "
+            f"(rank {rank_s}, p={_f(r.max_stat_p, '.3g')}, p_holm={_f(r.max_stat_p_holm, '.3g')}, "
             f"null={r.null_scope})",
         ]
         for c in r.top_components[:6]:

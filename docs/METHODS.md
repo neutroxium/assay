@@ -408,8 +408,16 @@ rotation from genuine late computation.
   through the exact final-norm linear operator (checking `reconstruction_max_abs_err` against the full forward pass).
 - **Null-calibrated activation patching (`activation_patching`, `--mode denoise | noise`):** runs counterfactual
   denoising (patching clean into corrupt) or noising (corrupt into clean) across attention heads, MLPs, or residual
-  streams (`--granularity head | mlp | resid`), scoring logit-diff recovery and KL recovery with prompt-level 95%
-  bootstrap CIs, matched random-unit nulls via `empirical_p_upper`, and step-down `holm_bonferroni` FWER adjustment.
+  streams (`--granularity head | mlp | resid`) with a single frozen patch-position policy (`positions="auto"` resolved
+  once before any split). When `split_inference=True` (default), `len(prompts) >= 4`, and `n_controls > 0`, prompt pairs
+  are split 50/50 deterministically via `SeedSequence(seed)` into disjoint TRAIN (component discovery/ranking) and EVAL
+  (non-circular evaluation of the `top_k` pre-selected components against `n_controls` matched-layer unselected
+  controls, falling back to cross-layer unselected controls with an explicit warning when the same-layer pool is
+  smaller), reporting `train_effect`, `eval_effect`, prompt-level 95% bootstrap CIs, `empirical_p_upper` `p_raw`, and
+  step-down `holm_bonferroni` `p_holm` across the `top_k` pre-selected hypotheses (`inference_mode="split_train_eval"`).
+  When `split_inference=False`, `len(prompts) < 4`, or `n_controls == 0`, runs in `exploratory_no_split` mode and omits
+  empirical p-values (`p_raw=None`, `p_holm=None`, `significant=False`) with an explicit warning rather than emitting
+  circular in-sample p-values.
 - **Attribution Patching with faithfulness verification (`attribution_patching`, `--mode atp`):** computes first-order
   linearized head and MLP attributions in O(2) forwards + O(1) backward using zero-parameter-grad `torch.autograd.grad`,
   then verifies the top-`k` heads plus matched random controls against exact causal patching and reports empirical

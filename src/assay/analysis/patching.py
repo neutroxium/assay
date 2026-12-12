@@ -23,7 +23,7 @@ import math
 from collections import Counter
 from collections.abc import Iterator, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -1266,6 +1266,9 @@ class PatchingComponent:
     rank: int | None = None
     p_raw: float | None = None
     p_holm: float | None = None
+    train_effect: float | None = None
+    eval_effect: float | None = None
+    significant: bool = False
 
 
 @dataclass(frozen=True)
@@ -1297,9 +1300,9 @@ class PatchingResult:
     top_components: list[PatchingComponent]
     max_stat_ref: str
     max_stat_score: float
-    max_stat_rank: int
-    max_stat_p: float
-    max_stat_p_holm: float
+    max_stat_rank: int | None
+    max_stat_p: float | None
+    max_stat_p_holm: float | None
     null_scope: str
     n_controls: int
     n_controls_requested: int
@@ -1307,11 +1310,94 @@ class PatchingResult:
     warnings: list[str]
     caveat: str
     preset: str = "custom"
+    inference_mode: str = "exploratory_no_split"
+    train_indices: list[int] = field(default_factory=list)
+    eval_indices: list[int] = field(default_factory=list)
+    train_effect: float | None = None
+    eval_effect: float | None = None
+    significant: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
         d["kind"] = "patch"
         return d
+
+
+def _score_unit_on_run(
+    h: ModelHandle,
+    *,
+    clean_run: _CachedRun,
+    corrupt_run: _CachedRun,
+    mode: str,
+    granularity: str,
+    unit: tuple[int, int] | int,
+    effective_positions: str,
+    target_ids: Sequence[int],
+    foil_ids: Sequence[int],
+    clean_ld: float,
+    corrupt_ld: float,
+    baseline_gap: float,
+    baseline_kl: float,
+    gap_valid: bool,
+    kl_valid: bool,
+) -> tuple[PatchingComponent, np.ndarray]:
+    dst_run, src_run = (corrupt_run, clean_run) if mode == "denoise" else (clean_run, corrupt_run)
+    per_ld, per_kl = _eval_patched_units(
+        h,
+        dst_run,
+        src_run,
+        granularity=granularity,
+        units=[unit],
+        effective_positions=effective_positions,
+        target_ids=target_ids,
+        foil_ids=foil_ids,
+        lp_clean=clean_run.logprobs_last,
+    )
+    patched_ld = float(per_ld.mean())
+    kl_to_clean = float(per_kl.mean())
+    if mode == "denoise":
+        per_delta = per_ld - corrupt_run.per_prompt_ld
+        delta_ld = patched_ld - corrupt_ld
+        ld_rec = (delta_ld / baseline_gap) if gap_valid else None
+        kl_rec = ((baseline_kl - kl_to_clean) / baseline_kl) if kl_valid else None
+    else:
+        per_delta = clean_run.per_prompt_ld - per_ld
+        delta_ld = clean_ld - patched_ld
+        ld_rec = (delta_ld / baseline_gap) if gap_valid else None
+        kl_rec = (kl_to_clean / baseline_kl) if kl_valid else None
+
+    eff_score = float(ld_rec) if ld_rec is not None else float(delta_ld)
+    per_eff = (per_delta / baseline_gap) if gap_valid else per_delta
+    _check_finite(patched_ld, delta_ld, kl_to_clean, eff_score)
+
+    if granularity == "head":
+        assert isinstance(unit, tuple)
+        L, hd = unit
+        comp = PatchingComponent(
+            layer=L,
+            head=hd,
+            ref=f"L{L} H{hd}",
+            patched_logit_diff=patched_ld,
+            delta_logit_diff=delta_ld,
+            logit_diff_recovery=ld_rec,
+            kl_to_clean=kl_to_clean,
+            kl_recovery=kl_rec,
+            effect_score=eff_score,
+        )
+    else:
+        L = int(unit)  # type: ignore[arg-type]
+        comp = PatchingComponent(
+            layer=L,
+            head=None,
+            ref=f"L{L} {'MLP' if granularity == 'mlp' else 'resid'}",
+            patched_logit_diff=patched_ld,
+            delta_logit_diff=delta_ld,
+            logit_diff_recovery=ld_rec,
+            kl_to_clean=kl_to_clean,
+            kl_recovery=kl_rec,
+            effect_score=eff_score,
+        )
+    return comp, per_eff
 
 
 def activation_patching(
@@ -1329,12 +1415,17 @@ def activation_patching(
     n_controls: int = 19,
     seed: int = 0,
     preset: str = "custom",
+    split_inference: bool = True,
+    alpha: float = 0.05,
 ) -> PatchingResult:
-    """Run null-calibrated counterfactual activation patching (``denoise`` or ``noise``) over heads, MLPs, or resid.
+    """Run counterfactual activation patching (``denoise`` or ``noise``) over heads, MLPs, or resid.
 
-    Computes ``logit_diff_recovery`` (``None`` when ``|baseline_gap| < 1e-9``), ``kl_to_clean``, ``kl_recovery``,
-    prompt-level 95% bootstrap CIs for top components, and empirical p-values against matched random same-layer (or
-    cross-layer when ``n_heads`` is small) controls with Holm-Bonferroni FWER adjustment.
+    When ``split_inference=True``, ``len(clean_prompts) >= 4``, and ``n_controls > 0``, splits prompt pairs 50/50
+    deterministically via ``SeedSequence(seed)`` into strictly disjoint TRAIN (component discovery/ranking) and EVAL
+    (null-calibrated evaluation of the pre-selected ``top_k`` hypotheses vs. matched-layer unselected controls) sets,
+    preventing circular post-selection p-values. When ``split_inference=False``, ``len(clean_prompts) < 4``, or
+    ``n_controls == 0``, runs in ``exploratory_no_split`` mode and omits empirical p-values (``p_raw=None``,
+    ``p_holm=None``, ``significant=False``).
     """
     if mode not in ("denoise", "noise"):
         raise ValueError(f"mode must be 'denoise' or 'noise', got {mode!r}")
@@ -1346,9 +1437,16 @@ def activation_patching(
         raise ValueError(f"seed must be an integer, got {seed!r}")
     if isinstance(top_k, bool) or not isinstance(top_k, (int, np.integer)) or int(top_k) < 1:
         raise ValueError(f"top_k must be an integer >= 1, got {top_k!r}")
+    if not isinstance(split_inference, bool):
+        raise TypeError(f"split_inference must be a bool, got {type(split_inference).__name__}")
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not (0.0 < float(alpha) < 1.0):
+        raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}")
 
     n_ctl_req = int(n_controls)
     seed_i = int(seed)
+    alpha_f = float(alpha)
+
+    # Freeze effective_positions ONCE on the full prompt pair list before any TRAIN/EVAL split.
     clean, corrupt, resolved, eff_pos, warnings = _validate_pair_prompts(
         h, clean_prompts, corrupt_prompts, target_tokens, foil_tokens, positions=positions
     )
@@ -1356,15 +1454,356 @@ def activation_patching(
     if granularity == "head" and not layer_list:
         raise ValueError(f"family {h.family!r} has no standard attention layers for head patching")
 
-    force_single = _needs_unpadded_single_batches(h, clean) or _needs_unpadded_single_batches(h, corrupt)
-    clean_chunks = _build_chunks(h, clean, force_single=force_single)
-    corrupt_chunks = _build_chunks(h, corrupt, force_single=force_single)
-
     cap_kw = dict(
         head_layers=layer_list if granularity == "head" else (),
         mlp_layers=layer_list if granularity == "mlp" else (),
         resid_layers=layer_list if granularity == "resid" else (),
     )
+    n_total = len(clean)
+    n_heads = h.n_heads if h.adapter.attn_layers() else 0
+    unit_list: list[tuple[int, int] | int]
+    if granularity == "head":
+        unit_list = [(L, hd) for L in layer_list for hd in range(h.adapter.n_heads(L))]
+    else:
+        unit_list = list(layer_list)
+
+    scores_grid: Any = (
+        np.zeros((h.n_layers, n_heads), dtype=np.float64)
+        if granularity == "head"
+        else np.zeros(h.n_layers, dtype=np.float64)
+    )
+
+    use_split = bool(split_inference and n_total >= 4 and n_ctl_req > 0)
+
+    if use_split:
+        ss = np.random.SeedSequence(seed_i)
+        s_split, s_null, s_boot = ss.spawn(3)
+        rng_split = np.random.default_rng(s_split)
+        perm = rng_split.permutation(n_total).tolist()
+        n_train = n_total // 2
+        train_indices = sorted(perm[:n_train])
+        eval_indices = sorted(perm[n_train:])
+
+        tr_clean = [clean[i] for i in train_indices]
+        tr_corrupt = [corrupt[i] for i in train_indices]
+        tr_tids = [resolved.target_ids[i] for i in train_indices]
+        tr_fids = [resolved.foil_ids[i] for i in train_indices]
+
+        ev_clean = [clean[i] for i in eval_indices]
+        ev_corrupt = [corrupt[i] for i in eval_indices]
+        ev_tids = [resolved.target_ids[i] for i in eval_indices]
+        ev_fids = [resolved.foil_ids[i] for i in eval_indices]
+
+        tr_single = _needs_unpadded_single_batches(h, tr_clean) or _needs_unpadded_single_batches(h, tr_corrupt)
+        tr_clean_run = _capture_cached_run(
+            h, _build_chunks(h, tr_clean, force_single=tr_single), tr_tids, tr_fids, **cap_kw
+        )
+        tr_corrupt_run = _capture_cached_run(
+            h, _build_chunks(h, tr_corrupt, force_single=tr_single), tr_tids, tr_fids, **cap_kw
+        )
+
+        ev_single = _needs_unpadded_single_batches(h, ev_clean) or _needs_unpadded_single_batches(h, ev_corrupt)
+        ev_clean_run = _capture_cached_run(
+            h, _build_chunks(h, ev_clean, force_single=ev_single), ev_tids, ev_fids, **cap_kw
+        )
+        ev_corrupt_run = _capture_cached_run(
+            h, _build_chunks(h, ev_corrupt, force_single=ev_single), ev_tids, ev_fids, **cap_kw
+        )
+
+        tr_clean_ld = float(tr_clean_run.per_prompt_ld.mean())
+        tr_corrupt_ld = float(tr_corrupt_run.per_prompt_ld.mean())
+        tr_gap = tr_clean_ld - tr_corrupt_ld
+        tr_base_kl = float(kl_rows(tr_clean_run.logprobs_last, tr_corrupt_run.logprobs_last).mean())
+        tr_gap_valid = abs(tr_gap) >= 1e-9
+        tr_kl_valid = tr_base_kl >= 1e-12
+
+        ev_clean_ld = float(ev_clean_run.per_prompt_ld.mean())
+        ev_corrupt_ld = float(ev_corrupt_run.per_prompt_ld.mean())
+        ev_gap = ev_clean_ld - ev_corrupt_ld
+        ev_base_kl = float(kl_rows(ev_clean_run.logprobs_last, ev_corrupt_run.logprobs_last).mean())
+        ev_gap_valid = abs(ev_gap) >= 1e-9
+        ev_kl_valid = ev_base_kl >= 1e-12
+
+        clean_ld = float(np.concatenate([tr_clean_run.per_prompt_ld, ev_clean_run.per_prompt_ld]).mean())
+        corrupt_ld = float(np.concatenate([tr_corrupt_run.per_prompt_ld, ev_corrupt_run.per_prompt_ld]).mean())
+        baseline_gap = clean_ld - corrupt_ld
+        baseline_kl = float(
+            np.concatenate([
+                kl_rows(tr_clean_run.logprobs_last, tr_corrupt_run.logprobs_last).numpy(),
+                kl_rows(ev_clean_run.logprobs_last, ev_corrupt_run.logprobs_last).numpy(),
+            ]).mean()
+        )
+        _check_finite(
+            clean_ld, corrupt_ld, baseline_gap, baseline_kl,
+            tr_clean_ld, tr_corrupt_ld, tr_gap, tr_base_kl,
+            ev_clean_ld, ev_corrupt_ld, ev_gap, ev_base_kl,
+        )
+        if not tr_gap_valid or not ev_gap_valid:
+            warnings.append(
+                f"|baseline_gap| < 1e-9 on TRAIN ({abs(tr_gap):.3e}) or EVAL ({abs(ev_gap):.3e}); "
+                "logit_diff_recovery is set to None on affected split(s) and ranking falls back to signed "
+                "delta_logit_diff."
+            )
+
+        # Stage 1: Discovery strictly on TRAIN
+        train_components: list[PatchingComponent] = []
+        for u in unit_list:
+            comp_tr, _ = _score_unit_on_run(
+                h,
+                clean_run=tr_clean_run,
+                corrupt_run=tr_corrupt_run,
+                mode=mode,
+                granularity=granularity,
+                unit=u,
+                effective_positions=eff_pos,
+                target_ids=tr_tids,
+                foil_ids=tr_fids,
+                clean_ld=tr_clean_ld,
+                corrupt_ld=tr_corrupt_ld,
+                baseline_gap=tr_gap,
+                baseline_kl=tr_base_kl,
+                gap_valid=tr_gap_valid,
+                kl_valid=tr_kl_valid,
+            )
+            comp_tr = replace(comp_tr, train_effect=comp_tr.effect_score)
+            train_components.append(comp_tr)
+            if granularity == "head":
+                assert comp_tr.head is not None
+                scores_grid[comp_tr.layer, comp_tr.head] = comp_tr.effect_score
+            else:
+                scores_grid[comp_tr.layer] = comp_tr.effect_score
+
+        ranked_train = sorted(
+            train_components, key=lambda c: (-c.effect_score, c.layer, -1 if c.head is None else c.head)
+        )
+        k_eff = min(int(top_k), len(ranked_train))
+        top_train = ranked_train[:k_eff]
+
+        def _unit_of(c: PatchingComponent) -> tuple[int, int] | int:
+            return (c.layer, int(c.head)) if granularity == "head" else c.layer
+
+        selected_units: set[tuple[int, int] | int] = {_unit_of(c) for c in top_train}
+
+        # Stage 2: Choose matched-layer unselected controls before running EVAL
+        rng_null = np.random.default_rng(s_null)
+        chosen_controls_per_top: list[list[tuple[int, int] | int]] = []
+        scopes_used: set[str] = set()
+        layer_fallback_warned: set[int] = set()
+        zero_unselected_warned = False
+
+        for comp in top_train:
+            comp_u = _unit_of(comp)
+            if granularity == "head":
+                same_pool = [u for u in unit_list if u not in selected_units and isinstance(u, tuple) and u[0] == comp.layer]
+                other_pool = [u for u in unit_list if u not in selected_units and isinstance(u, tuple) and u[0] != comp.layer]
+                cross_pool = same_pool + other_pool
+            else:
+                same_pool = []
+                other_pool = [u for u in unit_list if u not in selected_units]
+                cross_pool = other_pool
+
+            if granularity == "head" and len(same_pool) >= n_ctl_req:
+                pick_idx = rng_null.choice(len(same_pool), size=n_ctl_req, replace=False)
+                chosen_u = [same_pool[int(i)] for i in pick_idx]
+                scopes_used.add("same_layer")
+            elif len(cross_pool) >= n_ctl_req:
+                if granularity == "head" and comp.layer not in layer_fallback_warned:
+                    layer_fallback_warned.add(comp.layer)
+                    warnings.append(
+                        f"Layer {comp.layer} has only {len(same_pool)} unselected same-layer head(s) "
+                        f"(< n_controls={n_ctl_req}); falling back to cross-layer unselected controls."
+                    )
+                if granularity == "head" and same_pool:
+                    need_other = n_ctl_req - len(same_pool)
+                    pick_idx = rng_null.choice(len(other_pool), size=need_other, replace=False)
+                    chosen_u = list(same_pool) + [other_pool[int(i)] for i in pick_idx]
+                else:
+                    pick_idx = rng_null.choice(len(cross_pool), size=n_ctl_req, replace=False)
+                    chosen_u = [cross_pool[int(i)] for i in pick_idx]
+                scopes_used.add("cross_layer")
+            elif cross_pool:
+                if granularity == "head" and comp.layer not in layer_fallback_warned:
+                    layer_fallback_warned.add(comp.layer)
+                    warnings.append(
+                        f"Layer {comp.layer} has only {len(same_pool)} unselected same-layer head(s) "
+                        f"(< n_controls={n_ctl_req}); falling back to all {len(cross_pool)} cross-layer "
+                        "unselected controls."
+                    )
+                chosen_u = list(cross_pool)
+                scopes_used.add("cross_layer_exhaustive")
+            else:
+                # top_k >= len(unit_list) left 0 unselected units; non-self units on disjoint EVAL remain valid controls
+                if not zero_unselected_warned:
+                    zero_unselected_warned = True
+                    warnings.append(
+                        f"top_k={top_k} selected all {len(unit_list)} available {granularity} unit(s), leaving 0 "
+                        "unselected controls; falling back to non-self units on disjoint EVAL."
+                    )
+                fallback_pool = [u for u in unit_list if u != comp_u]
+                if len(fallback_pool) >= n_ctl_req:
+                    pick_idx = rng_null.choice(len(fallback_pool), size=n_ctl_req, replace=False)
+                    chosen_u = [fallback_pool[int(i)] for i in pick_idx]
+                else:
+                    chosen_u = list(fallback_pool)
+                scopes_used.add("cross_layer_exhaustive")
+            chosen_controls_per_top.append(chosen_u)
+
+        # Stage 3: Evaluate ONLY selected top_k units + chosen unselected controls on disjoint EVAL
+        eval_units_needed: list[tuple[int, int] | int] = list(
+            dict.fromkeys([_unit_of(c) for c in top_train] + [u for grp in chosen_controls_per_top for u in grp])
+        )
+        eval_cache: dict[tuple[int, int] | int, tuple[PatchingComponent, np.ndarray]] = {}
+        for u in eval_units_needed:
+            eval_cache[u] = _score_unit_on_run(
+                h,
+                clean_run=ev_clean_run,
+                corrupt_run=ev_corrupt_run,
+                mode=mode,
+                granularity=granularity,
+                unit=u,
+                effective_positions=eff_pos,
+                target_ids=ev_tids,
+                foil_ids=ev_fids,
+                clean_ld=ev_clean_ld,
+                corrupt_ld=ev_corrupt_ld,
+                baseline_gap=ev_gap,
+                baseline_kl=ev_base_kl,
+                gap_valid=ev_gap_valid,
+                kl_valid=ev_kl_valid,
+            )
+
+        boot_seeds = s_boot.spawn(k_eff)
+        actual_n_controls_list: list[int] = []
+        raw_ps: list[float] = []
+        ranks: list[int] = []
+        cis: list[tuple[float, float]] = []
+        eval_top_comps: list[PatchingComponent] = []
+
+        for idx_t, comp_tr in enumerate(top_train):
+            u = _unit_of(comp_tr)
+            comp_ev, per_ev = eval_cache[u]
+            ci = bootstrap_ci(per_ev, seed=int(boot_seeds[idx_t].generate_state(1)[0]))
+            cis.append(ci)
+            ctrl_scores = np.array(
+                [eval_cache[cu][0].effect_score for cu in chosen_controls_per_top[idx_t]], dtype=np.float64
+            )
+            actual_n_controls_list.append(int(ctrl_scores.size))
+            r_i, p_i = empirical_p_upper(comp_ev.effect_score, ctrl_scores)
+            ranks.append(r_i)
+            raw_ps.append(p_i)
+            eval_top_comps.append(comp_ev)
+
+        holm_ps = holm_bonferroni(raw_ps) if raw_ps else []
+        top_calibrated = [
+            replace(
+                eval_top_comps[i],
+                ci_95=cis[i],
+                rank=ranks[i],
+                p_raw=raw_ps[i],
+                p_holm=holm_ps[i],
+                train_effect=top_train[i].effect_score,
+                eval_effect=eval_top_comps[i].effect_score,
+                significant=bool(holm_ps[i] <= alpha_f),
+            )
+            for i in range(k_eff)
+        ]
+
+        # Attach eval_effect onto components that were evaluated on EVAL
+        components = [
+            replace(c, eval_effect=eval_cache[_unit_of(c)][0].effect_score) if _unit_of(c) in eval_cache else c
+            for c in train_components
+        ]
+
+        actual_nc = min(actual_n_controls_list) if actual_n_controls_list else 0
+        if actual_nc < n_ctl_req:
+            warnings.append(
+                f"Only {actual_nc} distinct unselected {granularity} control(s) exist (requested n_controls={n_ctl_req}); "
+                f"smallest attainable empirical p is {1.0 / (actual_nc + 1):.3g}."
+            )
+        if "same_layer" in scopes_used and len(scopes_used) == 1:
+            null_scope = "same_layer"
+        elif "cross_layer_exhaustive" in scopes_used:
+            null_scope = "cross_layer_exhaustive"
+        elif "cross_layer" in scopes_used:
+            null_scope = "cross_layer"
+        else:
+            null_scope = "none"
+
+        best = top_calibrated[0]
+        any_sig = any(c.significant for c in top_calibrated)
+        caveat = (
+            f"Split train/eval activation patching ({mode}, granularity={granularity}, positions={eff_pos}) over "
+            f"{n_total} prompt pair(s) ({len(train_indices)} TRAIN / {len(eval_indices)} EVAL) on {h.name} ({h.dtype}). "
+            f"TRAIN-top unit {best.ref} achieved train_effect={best.train_effect:+.4g}, eval_effect="
+            f"{best.eval_effect:+.4g} on disjoint EVAL (rank {best.rank} of {actual_nc + 1}, p_raw={best.p_raw:.3g}, "
+            f"p_holm={best.p_holm:.3g} across {len(top_calibrated)} pre-selected unit(s); null_scope={null_scope}). "
+            f"Single-component patching can miss redundant backup heads or nonlinear interactions. {EXPLORATORY}"
+        )
+
+        return PatchingResult(
+            model=h.name,
+            family=h.family,
+            dtype=str(h.dtype),
+            patch_mode=mode,
+            granularity=granularity,
+            effective_positions=eff_pos,
+            n_prompts=n_total,
+            n_layers=h.n_layers,
+            n_heads=n_heads,
+            layers=layer_list,
+            prompts=list(clean),
+            corrupt_prompts=list(corrupt),
+            target_ids=resolved.target_ids,
+            foil_ids=resolved.foil_ids,
+            target_tokens=resolved.target_tokens,
+            foil_tokens=resolved.foil_tokens,
+            clean_logit_diff=clean_ld,
+            corrupt_logit_diff=corrupt_ld,
+            baseline_gap=baseline_gap,
+            baseline_kl=baseline_kl,
+            scores=scores_grid.tolist(),
+            components=components,
+            top_components=top_calibrated,
+            max_stat_ref=best.ref,
+            max_stat_score=best.effect_score,
+            max_stat_rank=best.rank,
+            max_stat_p=best.p_raw,
+            max_stat_p_holm=best.p_holm,
+            null_scope=null_scope,
+            n_controls=actual_nc,
+            n_controls_requested=n_ctl_req,
+            seed=seed_i,
+            warnings=warnings,
+            caveat=caveat,
+            preset=preset,
+            inference_mode="split_train_eval",
+            train_indices=train_indices,
+            eval_indices=eval_indices,
+            train_effect=best.train_effect,
+            eval_effect=best.eval_effect,
+            significant=any_sig,
+        )
+
+    # Exploratory no-split path: never emit circular in-sample p-values.
+    if not split_inference:
+        warnings.append(
+            "split_inference=False: discovery and evaluation share prompts; empirical p-values are omitted "
+            "(p_raw=None, p_holm=None, significant=False) to prevent circular post-selection inference."
+        )
+    elif n_total < 4:
+        warnings.append(
+            f"Only {n_total} prompt pair(s) provided (< 4 required for disjoint TRAIN/EVAL split inference); "
+            "discovery and evaluation share prompts, so empirical p-values are omitted "
+            "(p_raw=None, p_holm=None, significant=False)."
+        )
+    else:
+        warnings.append(
+            "n_controls=0: empirical p-values are omitted (p_raw=None, p_holm=None, significant=False)."
+        )
+
+    force_single = _needs_unpadded_single_batches(h, clean) or _needs_unpadded_single_batches(h, corrupt)
+    clean_chunks = _build_chunks(h, clean, force_single=force_single)
+    corrupt_chunks = _build_chunks(h, corrupt, force_single=force_single)
     clean_run = _capture_cached_run(h, clean_chunks, resolved.target_ids, resolved.foil_ids, **cap_kw)
     corrupt_run = _capture_cached_run(h, corrupt_chunks, resolved.target_ids, resolved.foil_ids, **cap_kw)
 
@@ -1382,160 +1821,59 @@ def activation_patching(
             "back to signed delta_logit_diff."
         )
 
-    dst_run, src_run = (corrupt_run, clean_run) if mode == "denoise" else (clean_run, corrupt_run)
-    n_heads = h.n_heads if h.adapter.attn_layers() else 0
-
-    unit_list: list[tuple[int, int] | int]
-    if granularity == "head":
-        unit_list = [(L, hd) for L in layer_list for hd in range(h.adapter.n_heads(L))]
-    else:
-        unit_list = list(layer_list)
-
-    components: list[PatchingComponent] = []
+    components = []
     per_prompt_scores_map: dict[str, np.ndarray] = {}
-    scores_grid: Any = (
-        np.zeros((h.n_layers, n_heads), dtype=np.float64)
-        if granularity == "head"
-        else np.zeros(h.n_layers, dtype=np.float64)
-    )
-
     for u in unit_list:
-        per_ld, per_kl = _eval_patched_units(
+        comp, per_eff = _score_unit_on_run(
             h,
-            dst_run,
-            src_run,
+            clean_run=clean_run,
+            corrupt_run=corrupt_run,
+            mode=mode,
             granularity=granularity,
-            units=[u],
+            unit=u,
             effective_positions=eff_pos,
             target_ids=resolved.target_ids,
             foil_ids=resolved.foil_ids,
-            lp_clean=clean_run.logprobs_last,
+            clean_ld=clean_ld,
+            corrupt_ld=corrupt_ld,
+            baseline_gap=baseline_gap,
+            baseline_kl=baseline_kl,
+            gap_valid=gap_valid,
+            kl_valid=kl_valid,
         )
-        patched_ld = float(per_ld.mean())
-        kl_to_clean = float(per_kl.mean())
-        if mode == "denoise":
-            per_delta = per_ld - corrupt_run.per_prompt_ld
-            delta_ld = patched_ld - corrupt_ld
-            ld_rec = (delta_ld / baseline_gap) if gap_valid else None
-            kl_rec = ((baseline_kl - kl_to_clean) / baseline_kl) if kl_valid else None
-        else:
-            per_delta = clean_run.per_prompt_ld - per_ld
-            delta_ld = clean_ld - patched_ld
-            ld_rec = (delta_ld / baseline_gap) if gap_valid else None
-            kl_rec = (kl_to_clean / baseline_kl) if kl_valid else None
-
-        eff_score = float(ld_rec) if ld_rec is not None else float(delta_ld)
-        per_eff = (per_delta / baseline_gap) if gap_valid else per_delta
-        _check_finite(patched_ld, delta_ld, kl_to_clean, eff_score)
-
-        if granularity == "head":
-            assert isinstance(u, tuple)
-            L, hd = u
-            ref = f"L{L} H{hd}"
-            scores_grid[L, hd] = eff_score
-            comp = PatchingComponent(
-                layer=L,
-                head=hd,
-                ref=ref,
-                patched_logit_diff=patched_ld,
-                delta_logit_diff=delta_ld,
-                logit_diff_recovery=ld_rec,
-                kl_to_clean=kl_to_clean,
-                kl_recovery=kl_rec,
-                effect_score=eff_score,
-            )
-        else:
-            L = int(u)  # type: ignore[arg-type]
-            ref = f"L{L} {'MLP' if granularity == 'mlp' else 'resid'}"
-            scores_grid[L] = eff_score
-            comp = PatchingComponent(
-                layer=L,
-                head=None,
-                ref=ref,
-                patched_logit_diff=patched_ld,
-                delta_logit_diff=delta_ld,
-                logit_diff_recovery=ld_rec,
-                kl_to_clean=kl_to_clean,
-                kl_recovery=kl_rec,
-                effect_score=eff_score,
-            )
         components.append(comp)
-        per_prompt_scores_map[ref] = per_eff
+        per_prompt_scores_map[comp.ref] = per_eff
+        if granularity == "head":
+            assert comp.head is not None
+            scores_grid[comp.layer, comp.head] = comp.effect_score
+        else:
+            scores_grid[comp.layer] = comp.effect_score
 
     ranked = sorted(components, key=lambda c: (-c.effect_score, c.layer, -1 if c.head is None else c.head))
     k_eff = min(int(top_k), len(ranked))
     top_base = ranked[:k_eff]
 
-    # Null calibration + 95% prompt bootstrap CI for top_k components
     ss = np.random.SeedSequence(seed_i)
-    child_seeds = ss.spawn(k_eff + 1)
-    rng_null = np.random.default_rng(child_seeds[0])
-
-    scopes_used: set[str] = set()
-    actual_n_controls_list: list[int] = []
-    raw_ps: list[float] = []
-    ranks: list[int] = []
-    cis: list[tuple[float, float]] = []
-
-    for idx_t, comp in enumerate(top_base):
-        ci = bootstrap_ci(per_prompt_scores_map[comp.ref], seed=int(child_seeds[idx_t + 1].generate_state(1)[0]))
-        cis.append(ci)
-        if n_ctl_req == 0:
-            ranks.append(1)
-            raw_ps.append(1.0)
-            actual_n_controls_list.append(0)
-            scopes_used.add("none")
-            continue
-
-        if granularity == "head":
-            same_pool = [c.effect_score for c in components if c.layer == comp.layer and c.head != comp.head]
-            cross_pool = [c.effect_score for c in components if (c.layer, c.head) != (comp.layer, comp.head)]
-        else:
-            same_pool = []
-            cross_pool = [c.effect_score for c in components if c.layer != comp.layer]
-
-        if len(same_pool) >= n_ctl_req:
-            chosen = rng_null.choice(np.asarray(same_pool, dtype=np.float64), size=n_ctl_req, replace=False)
-            scopes_used.add("same_layer")
-        elif len(cross_pool) >= n_ctl_req:
-            chosen = rng_null.choice(np.asarray(cross_pool, dtype=np.float64), size=n_ctl_req, replace=False)
-            scopes_used.add("cross_layer")
-        else:
-            chosen = np.asarray(cross_pool, dtype=np.float64)
-            scopes_used.add("cross_layer_exhaustive")
-
-        actual_n_controls_list.append(int(chosen.size))
-        r_i, p_i = empirical_p_upper(comp.effect_score, chosen)
-        ranks.append(r_i)
-        raw_ps.append(p_i)
-
-    holm_ps = holm_bonferroni(raw_ps) if raw_ps else []
+    boot_seeds = ss.spawn(k_eff)
     top_calibrated = [
-        replace(comp, ci_95=cis[i], rank=ranks[i], p_raw=raw_ps[i], p_holm=holm_ps[i])
+        replace(
+            comp,
+            ci_95=bootstrap_ci(per_prompt_scores_map[comp.ref], seed=int(boot_seeds[i].generate_state(1)[0])),
+            rank=None,
+            p_raw=None,
+            p_holm=None,
+            train_effect=None,
+            eval_effect=None,
+            significant=False,
+        )
         for i, comp in enumerate(top_base)
     ]
 
-    actual_nc = min(actual_n_controls_list) if actual_n_controls_list else 0
-    if n_ctl_req > 0 and actual_nc < n_ctl_req:
-        warnings.append(
-            f"Only {actual_nc} distinct non-target {granularity} unit(s) exist (requested n_controls={n_ctl_req}); "
-            f"smallest attainable empirical p is {1.0 / (actual_nc + 1):.3g}."
-        )
-    if "same_layer" in scopes_used and len(scopes_used) == 1:
-        null_scope = "same_layer"
-    elif "cross_layer_exhaustive" in scopes_used:
-        null_scope = "cross_layer_exhaustive"
-    elif "cross_layer" in scopes_used:
-        null_scope = "cross_layer"
-    else:
-        null_scope = "none"
-
     best = top_calibrated[0]
     caveat = (
-        f"Counterfactual activation patching ({mode}, granularity={granularity}, positions={eff_pos}) over "
-        f"{len(clean)} prompt pair(s) on {h.name} ({h.dtype}). Top unit {best.ref} achieved effect_score="
-        f"{best.effect_score:+.4g} (rank {best.rank} of {actual_nc + 1}, p_raw={best.p_raw:.3g}, "
-        f"p_holm={best.p_holm:.3g} across top {len(top_calibrated)} units; null_scope={null_scope}). "
+        f"Exploratory (no-split) activation patching ({mode}, granularity={granularity}, positions={eff_pos}) over "
+        f"{n_total} prompt pair(s) on {h.name} ({h.dtype}). Top unit {best.ref} achieved effect_score="
+        f"{best.effect_score:+.4g}; empirical p-values are omitted because discovery and evaluation share prompts. "
         f"Single-component patching can miss redundant backup heads or nonlinear interactions. {EXPLORATORY}"
     )
 
@@ -1546,7 +1884,7 @@ def activation_patching(
         patch_mode=mode,
         granularity=granularity,
         effective_positions=eff_pos,
-        n_prompts=len(clean),
+        n_prompts=n_total,
         n_layers=h.n_layers,
         n_heads=n_heads,
         layers=layer_list,
@@ -1565,16 +1903,22 @@ def activation_patching(
         top_components=top_calibrated,
         max_stat_ref=best.ref,
         max_stat_score=best.effect_score,
-        max_stat_rank=int(best.rank or 1),
-        max_stat_p=float(best.p_raw if best.p_raw is not None else 1.0),
-        max_stat_p_holm=float(best.p_holm if best.p_holm is not None else 1.0),
-        null_scope=null_scope,
-        n_controls=actual_nc,
+        max_stat_rank=None,
+        max_stat_p=None,
+        max_stat_p_holm=None,
+        null_scope="none",
+        n_controls=0,
         n_controls_requested=n_ctl_req,
         seed=seed_i,
         warnings=warnings,
         caveat=caveat,
         preset=preset,
+        inference_mode="exploratory_no_split",
+        train_indices=[],
+        eval_indices=[],
+        train_effect=None,
+        eval_effect=None,
+        significant=False,
     )
 
 
@@ -2148,6 +2492,8 @@ class CircuitResult:
     warnings: list[str]
     caveat: str
     preset: str = "custom"
+    n_unique_null_circuits: int = 0
+    null_circuit_capacity: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
@@ -2293,14 +2639,15 @@ def discover_and_verify_circuit(
         for L, hd in chosen_coords
     ]
 
-    # ---- Stage 2: Disjoint EVAL verification (circuit_entries are now completely frozen)
+    # ---- Stage 2: Disjoint EVAL verification (circuit_entries and TRAIN position policy are now frozen)
+    ev_positions = "last" if tr_pos == "last" else positions
     ev_clean, ev_corrupt, ev_res, ev_pos, ev_warn = _validate_pair_prompts(
         h,
         [clean_all[i] for i in eval_idx],
         [corrupt_all[i] for i in eval_idx],
         [t_raw[i] for i in eval_idx],
         [f_raw[i] for i in eval_idx],
-        positions=positions,
+        positions=ev_positions,
     )
     eval_sha = _pair_split_sha(ev_clean, ev_corrupt, ev_res.target_ids, ev_res.foil_ids)
     ev_single = _needs_unpadded_single_batches(h, ev_clean) or _needs_unpadded_single_batches(h, ev_corrupt)
@@ -2325,6 +2672,11 @@ def discover_and_verify_circuit(
     for w in tr_warn + ev_warn:
         if w not in warnings:
             warnings.append(w)
+    if tr_pos != ev_pos:
+        warnings.append(
+            f"TRAIN resolved effective_positions={tr_pos!r} while EVAL fell back to {ev_pos!r} due to unequal EVAL "
+            "prompt token lengths; pass positions='last' explicitly to enforce identical positions across mixed-length splits."
+        )
     if not ev_gap_valid:
         warnings.append(
             f"EVAL |baseline_gap| = {abs(ev_gap):.3e} < 1e-9; recovery/drop ratios set to None and nulls rank raw deltas."
@@ -2383,6 +2735,18 @@ def discover_and_verify_circuit(
     rng_null = np.random.default_rng(s_null)
     overlap_warned: set[int] = set()
 
+    null_circuit_capacity = 1
+    for L in sorted(layer_counts):
+        cnt = layer_counts[L]
+        nh = h.adapter.n_heads(L)
+        outside_n = nh - len(chosen_by_layer[L])
+        if outside_n >= cnt:
+            null_circuit_capacity *= math.comb(outside_n, cnt)
+        else:
+            need_more = cnt - outside_n
+            null_circuit_capacity *= math.comb(len(chosen_by_layer[L]), need_more)
+
+    sampled_null_circuits: set[tuple[tuple[int, int], ...]] = set()
     ctrl_suff_scores: list[float] = []
     ctrl_nec_scores: list[float] = []
     for _ in range(nc_i):
@@ -2406,11 +2770,20 @@ def discover_and_verify_circuit(
                 picked = outside + extra
             null_coords.extend((L, hd) for hd in sorted(picked))
 
+        sampled_null_circuits.add(tuple(sorted(null_coords)))
         c_sld, _, c_nld, _ = _eval_circuit_pair(null_coords)
         cs_delta = float((c_sld - ev_corrupt_run.per_prompt_ld).mean())
         cn_delta = float((ev_clean_run.per_prompt_ld - c_nld).mean())
         ctrl_suff_scores.append((cs_delta / ev_gap) if ev_gap_valid else cs_delta)
         ctrl_nec_scores.append((cn_delta / ev_gap) if ev_gap_valid else cn_delta)
+
+    n_unique_null_circuits = len(sampled_null_circuits)
+    if nc_i > 0 and n_unique_null_circuits < nc_i:
+        warnings.append(
+            f"Matched-cardinality null circuit pool collapsed to {n_unique_null_circuits} unique circuit(s) across "
+            f"{nc_i} requested draws (combinatorial pool capacity={null_circuit_capacity}); "
+            "duplicate null circuits reduce effective null resolution."
+        )
 
     target_suff_stat = ev_suff_rec if ev_suff_rec is not None else ev_suff_delta
     target_nec_stat = ev_nec_drop if ev_nec_drop is not None else ev_nec_delta
@@ -2496,6 +2869,8 @@ def discover_and_verify_circuit(
         warnings=warnings,
         caveat=caveat,
         preset=preset,
+        n_unique_null_circuits=n_unique_null_circuits,
+        null_circuit_capacity=null_circuit_capacity,
     )
 
 
@@ -2577,6 +2952,8 @@ class MediatorAuditResult:
     warnings: list[str]
     caveat: str
     preset: str = "custom"
+    n_unique_null_circuits: int = 0
+    null_circuit_capacity: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
@@ -2836,17 +3213,23 @@ def mediator_interaction_audit(
             for L, hd in chosen_coords
         ]
 
+        ev_positions = "last" if tr_pos == "last" else positions
         ev_clean, ev_corrupt, ev_res, ev_pos, ev_warn = _validate_pair_prompts(
             h,
             [clean_all[i] for i in eval_idx],
             [corrupt_all[i] for i in eval_idx],
             [t_raw[i] for i in eval_idx],
             [f_raw[i] for i in eval_idx],
-            positions=positions,
+            positions=ev_positions,
         )
         for w in tr_warn + ev_warn:
             if w not in warnings:
                 warnings.append(w)
+        if tr_pos != ev_pos:
+            warnings.append(
+                f"TRAIN resolved effective_positions={tr_pos!r} while EVAL fell back to {ev_pos!r} due to unequal EVAL "
+                "prompt token lengths; pass positions='last' explicitly to enforce identical positions across mixed-length splits."
+            )
         eval_sha = _pair_split_sha(ev_clean, ev_corrupt, ev_res.target_ids, ev_res.foil_ids)
         eff_train_frac = float(train_frac)
         eff_discovery = discovery
@@ -3011,6 +3394,19 @@ def mediator_interaction_audit(
     chosen_by_layer = {L: {hd for L2, hd in chosen_coords if L2 == L} for L in layer_counts}
     rng_null = np.random.default_rng(s_null)
     overlap_warned: set[int] = set()
+
+    null_circuit_capacity = 1
+    for L in sorted(layer_counts):
+        cnt = layer_counts[L]
+        nh = h.adapter.n_heads(L)
+        outside_n = nh - len(chosen_by_layer[L])
+        if outside_n >= cnt:
+            null_circuit_capacity *= math.comb(outside_n, cnt)
+        else:
+            need_more = cnt - outside_n
+            null_circuit_capacity *= math.comb(len(chosen_by_layer[L]), need_more)
+
+    sampled_null_circuits: set[tuple[tuple[int, int], ...]] = set()
     ctrl_surpluses: list[float] = []
 
     for _ in range(nc_i):
@@ -3034,11 +3430,20 @@ def mediator_interaction_audit(
                 picked = outside + extra
             null_coords.extend((L, hd) for hd in sorted(picked))
 
+        sampled_null_circuits.add(tuple(sorted(null_coords)))
         c_marg_sum = sum(float(_per_prompt_delta([c]).mean()) for c in null_coords)
         c_joint = float(_per_prompt_delta(null_coords).mean())
         c_surp = float(c_joint - c_marg_sum)
         _check_finite(c_surp)
         ctrl_surpluses.append(c_surp)
+
+    n_unique_null_circuits = len(sampled_null_circuits)
+    if nc_i > 0 and n_unique_null_circuits < nc_i:
+        warnings.append(
+            f"Matched-cardinality null head-set pool collapsed to {n_unique_null_circuits} unique set(s) across "
+            f"{nc_i} requested draws (combinatorial pool capacity={null_circuit_capacity}); "
+            "duplicate null draws reduce effective null resolution."
+        )
 
     rank_int, p_int = empirical_p_upper(abs(interaction_surplus), [abs(s) for s in ctrl_surpluses])
 
@@ -3130,4 +3535,6 @@ def mediator_interaction_audit(
         warnings=warnings,
         caveat=caveat,
         preset=preset,
+        n_unique_null_circuits=n_unique_null_circuits,
+        null_circuit_capacity=null_circuit_capacity,
     )

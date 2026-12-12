@@ -503,9 +503,9 @@ def test_patch_cli_all_modes_prompts_json_prereg_report_compare_and_exports(caps
     # 3. CLI execution across all 5 modes + report MD/HTML + prereg check
     mode_runs = [
         ("dla", ["patch", "--tiny", "--mode", "dla", "--prompts-json", str(pj_pairs)]),
-        ("denoise", ["patch", "--tiny", "--mode", "denoise", "--granularity", "head", "--prompts-json", str(pj_pairs),
+        ("denoise", ["patch", "--tiny", "--mode", "denoise", "--granularity", "head", "--prompts-json", str(pj_flat),
                      "--n-controls", "2", "--seed", "0"]),
-        ("noise", ["patch", "--tiny", "--mode", "noise", "--granularity", "mlp", "--prompts-json", str(pj_pairs),
+        ("noise", ["patch", "--tiny", "--mode", "noise", "--granularity", "mlp", "--prompts-json", str(pj_flat),
                    "--n-controls", "1", "--seed", "0"]),
         ("atp", ["patch", "--tiny", "--mode", "atp", "--prompts-json", str(pj_pairs), "--verify-top-k", "3",
                  "--n-controls", "2", "--seed", "0"]),
@@ -808,7 +808,148 @@ def test_mediator_interaction_audit_train_eval_split_and_zero_eval_leakage():
     assert res_mut.candidate_heads == res.candidate_heads
 
 
+def test_activation_patching_60seed_random_weight_null_calibration():
+    """Under random weights with independent prompts, split_train_eval must NOT force rank 1 and stays calibrated."""
+    preset = get_patching_preset("ioi")
+    clean = preset["clean_prompts"][:8]
+    corrupt = preset["corrupt_prompts"][:8]
+    targets = preset["targets"][:8]
+    foils = preset["foils"][:8]
+
+    ranks: list[int] = []
+    p_raws: list[float] = []
+    for seed in range(60):
+        # 5 layers x 4 heads = 20 heads -> 1 selected + 19 unselected controls
+        h = tiny_model("qwen3", seed=seed, n_layers=5, d_model=16, d_mlp=32, dtype="float32")
+        res = activation_patching(
+            h,
+            clean,
+            corrupt,
+            targets,
+            foils,
+            mode="denoise",
+            granularity="head",
+            top_k=1,
+            n_controls=19,
+            seed=seed,
+        )
+        assert res.inference_mode == "split_train_eval"
+        assert len(res.train_indices) == 4 and len(res.eval_indices) == 4
+        assert set(res.train_indices).isdisjoint(set(res.eval_indices))
+        assert res.train_effect is not None and res.eval_effect is not None
+        assert res.max_stat_rank is not None and res.max_stat_p is not None
+        assert res.n_controls == 19
+        ranks.append(res.max_stat_rank)
+        p_raws.append(res.max_stat_p)
+
+    # Must NOT collapse to rank 1 on every seed (old circular code gave 60/60 = 100% FPR)
+    assert len(set(ranks)) >= 5, f"ranks collapsed: {ranks[:15]}"
+    fpr_05 = sum(1 for p in p_raws if p <= 0.05 + 1e-12) / len(p_raws)
+    assert fpr_05 <= 0.15, f"activation_patching null FPR={fpr_05:.3f} > 0.15 (ranks={ranks[:20]})"
 
 
+def test_activation_patching_exploratory_no_split_omits_p_values():
+    h = tiny_model("qwen3", seed=0, n_layers=2, d_model=32, d_mlp=64, dtype="float32")
+    ioi = get_patching_preset("ioi")
 
+    # 1. Explicit split_inference=False
+    r_nosplit = activation_patching(
+        h,
+        ioi["clean_prompts"][:6],
+        ioi["corrupt_prompts"][:6],
+        ioi["targets"][:6],
+        ioi["foils"][:6],
+        n_controls=5,
+        seed=0,
+        split_inference=False,
+    )
+    assert r_nosplit.inference_mode == "exploratory_no_split"
+    assert r_nosplit.max_stat_p is None and r_nosplit.max_stat_p_holm is None
+    assert r_nosplit.max_stat_rank is None and r_nosplit.significant is False
+    assert r_nosplit.train_indices == [] and r_nosplit.eval_indices == []
+    assert all(c.p_raw is None and c.p_holm is None and c.significant is False for c in r_nosplit.top_components)
+    assert any("split_inference=False" in w for w in r_nosplit.warnings)
+    json.dumps(r_nosplit.to_dict(), allow_nan=False)
+
+    # 2. Too few prompts (< 4)
+    r_small = activation_patching(
+        h,
+        ioi["clean_prompts"][:2],
+        ioi["corrupt_prompts"][:2],
+        ioi["targets"][:2],
+        ioi["foils"][:2],
+        n_controls=5,
+        seed=0,
+    )
+    assert r_small.inference_mode == "exploratory_no_split"
+    assert r_small.max_stat_p is None and r_small.max_stat_p_holm is None and r_small.significant is False
+    assert any("< 4" in w for w in r_small.warnings)
+    json.dumps(r_small.to_dict(), allow_nan=False)
+
+    # 3. n_controls == 0
+    r_zero_ctl = activation_patching(
+        h,
+        ioi["clean_prompts"][:4],
+        ioi["corrupt_prompts"][:4],
+        ioi["targets"][:4],
+        ioi["foils"][:4],
+        n_controls=0,
+        seed=0,
+    )
+    assert r_zero_ctl.inference_mode == "exploratory_no_split"
+    assert r_zero_ctl.max_stat_p is None and r_zero_ctl.max_stat_p_holm is None and r_zero_ctl.significant is False
+    assert any("n_controls=0" in w for w in r_zero_ctl.warnings)
+    json.dumps(r_zero_ctl.to_dict(), allow_nan=False)
+
+
+def test_frozen_patch_position_policy_across_train_eval():
+    """positions='auto' must never apply 'last' on TRAIN and 'all' on EVAL."""
+    h = tiny_model("qwen3", seed=1, n_layers=2, d_model=32, d_mlp=64, dtype="float32")
+    # Build 6 prompt pairs where ONLY the TRAIN pairs have unequal length for seed=0 split
+    perm = np.random.default_rng(np.random.SeedSequence(0).spawn(4)[0]).permutation(6).tolist()
+    train_set = set(perm[:3])
+    clean = [f"short {i} X" if i in train_set else f"same len {i} X" for i in range(6)]
+    corrupt = [f"much longer corrupt {i} Y" if i in train_set else f"same len {i} Y" for i in range(6)]
+    targets = ["A"] * 6
+    foils = ["B"] * 6
+
+    cir = discover_and_verify_circuit(
+        h, clean, corrupt, targets, foils, k_heads=2, train_frac=0.5, n_controls=3, seed=0, positions="auto"
+    )
+    assert cir.train_effective_positions == "last"
+    assert cir.eval_effective_positions == "last"
+
+    ap = activation_patching(
+        h, clean, corrupt, targets, foils, top_k=2, n_controls=3, seed=0, positions="auto"
+    )
+    assert ap.inference_mode == "split_train_eval"
+    assert ap.effective_positions == "last"
+
+
+def test_circuit_collapsed_null_pool_warning_and_unique_count():
+    """When combinatorial null capacity < n_controls, emit an explicit warning and record n_unique_null_circuits."""
+    h = _make_planted_head_model(target_layer=1, target_head=2)
+    # 2 layers x 4 heads; k_heads=1 on L1 leaves only 3 outside heads -> capacity C(3, 1) = 3 < n_controls=19!
+    clean = [f"item {i} X ->" for i in range(8)]
+    corrupt = [f"item {i} Y ->" for i in range(8)]
+    res = discover_and_verify_circuit(
+        h,
+        clean,
+        corrupt,
+        ["A"] * 8,
+        ["B"] * 8,
+        k_heads=1,
+        train_frac=0.5,
+        discovery="atp",
+        n_controls=19,
+        seed=0,
+    )
+    assert res.null_circuit_capacity == 3
+    assert 1 <= res.n_unique_null_circuits <= 3
+    assert res.n_unique_null_circuits < res.n_controls
+    assert any("collapsed" in w and "unique circuit" in w for w in res.warnings)
+    d = res.to_dict()
+    assert d["n_unique_null_circuits"] == res.n_unique_null_circuits
+    assert d["null_circuit_capacity"] == 3
+    json.dumps(d, allow_nan=False)
 
