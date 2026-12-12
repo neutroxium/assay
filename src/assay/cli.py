@@ -1132,6 +1132,212 @@ def _cmd_trajectory(args: argparse.Namespace) -> int:
     return 0
 
 
+# ============================================================================ 12b. patch
+def _read_patch_prompts_json(path: str, *, need_corrupt: bool) -> tuple[list[str], list[str], list[Any], list[Any]]:
+    raw_text = _read_text_file(path, "--prompts-json")
+    try:
+        data = json.loads(
+            raw_text,
+            parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"non-finite number {c} in JSON")),
+        )
+    except (json.JSONDecodeError, ValueError) as e:
+        raise CLIError(f"--prompts-json {path}: invalid JSON ({e})") from None
+    if not isinstance(data, dict):
+        raise CLIError(f"--prompts-json {path}: expected a JSON object")
+
+    if "pairs" in data:
+        pairs = data["pairs"]
+        if not isinstance(pairs, list) or not pairs:
+            raise CLIError(f'--prompts-json {path}: "pairs" must be a non-empty list of objects')
+        clean, corrupt, targets, foils = [], [], [], []
+        for idx, item in enumerate(pairs):
+            if not isinstance(item, dict):
+                raise CLIError(f"--prompts-json {path}: pairs[{idx}] must be an object")
+            c_val = item.get("clean", item.get("prompt"))
+            k_val = item.get("corrupt", c_val if not need_corrupt else None)
+            t_val = item.get("target")
+            f_val = item.get("foil")
+            if not isinstance(c_val, str) or not c_val.strip():
+                raise CLIError(f"--prompts-json {path}: pairs[{idx}].clean must be a non-empty string")
+            if need_corrupt and (not isinstance(k_val, str) or not k_val.strip()):
+                raise CLIError(f"--prompts-json {path}: pairs[{idx}].corrupt must be a non-empty string")
+            if t_val is None or f_val is None:
+                raise CLIError(f"--prompts-json {path}: pairs[{idx}] needs target and foil")
+            clean.append(c_val)
+            corrupt.append(k_val if isinstance(k_val, str) else c_val)
+            targets.append(t_val)
+            foils.append(f_val)
+        return clean, corrupt, targets, foils
+
+    clean = data.get("clean_prompts", data.get("clean", data.get("prompts")))
+    corrupt = data.get("corrupt_prompts", data.get("corrupt"))
+    targets = data.get("targets", data.get("target_tokens"))
+    foils = data.get("foils", data.get("foil_tokens"))
+    if not isinstance(clean, list) or not clean or not all(isinstance(x, str) and x.strip() for x in clean):
+        raise CLIError(f'--prompts-json {path}: needs a non-empty "clean_prompts" list of strings')
+    if corrupt is None and not need_corrupt:
+        corrupt = list(clean)
+    if not isinstance(corrupt, list) or len(corrupt) != len(clean) or not all(
+        isinstance(x, str) and x.strip() for x in corrupt
+    ):
+        raise CLIError(f'--prompts-json {path}: "corrupt_prompts" must be a string list matching clean_prompts length')
+    if not isinstance(targets, list) or not isinstance(foils, list) or len(targets) != len(clean) or len(foils) != len(clean):
+        raise CLIError(f'--prompts-json {path}: "targets" and "foils" must be lists matching clean_prompts length')
+    return clean, corrupt, targets, foils
+
+
+def _cmd_patch(args: argparse.Namespace) -> int:
+    from assay.analysis import patching as PA
+
+    if args.preset and args.prompts_json:
+        raise CLIError("give either --preset or --prompts-json, not both")
+    if args.mode == "circuit" and not (0.0 < args.train_frac < 1.0):
+        raise CLIError(f"--train-frac must lie strictly in (0, 1), got {args.train_frac!r}")
+    if args.compile_check and args.mode != "circuit":
+        raise CLIError("--compile-check is supported with --mode circuit")
+
+    if args.prompts_json:
+        clean, corrupt, targets, foils = _read_patch_prompts_json(
+            args.prompts_json, need_corrupt=(args.mode != "dla")
+        )
+        preset_name = "custom"
+    else:
+        preset_key = args.preset or "ioi"
+        suite = PA.get_patching_preset(preset_key)
+        clean = suite["clean_prompts"]
+        corrupt = suite["corrupt_prompts"]
+        targets = suite["targets"]
+        foils = suite["foils"]
+        preset_name = suite["name"]
+
+    h = _load(args)
+    layers = args.layer or None
+
+    if args.mode == "dla":
+        r = PA.direct_logit_attribution(h, clean, targets, foils, top_k=args.k_heads, preset=preset_name)
+        lines = [
+            f"Direct Logit Attribution on {_model_label(args, h)} ({r.n_prompts} prompt(s), preset={r.preset}):",
+            f"  exact logit diff {r.exact_logit_diff:+.4g}, reconstructed {r.reconstructed_logit_diff:+.4g} "
+            f"(max |logit err| {r.reconstruction_max_abs_err:.3e}, max |resid err| "
+            f"{r.residual_reconstruction_max_abs_err:.3e})",
+            f"  embed {r.embed_attribution:+.4g}, bias {r.bias_attribution:+.4g}",
+            "  top positive heads: " + ", ".join(f"{e.ref} ({e.attribution:+.3g})" for e in r.top_positive_heads[:6]),
+            "  top negative heads: " + ", ".join(f"{e.ref} ({e.attribution:+.3g})" for e in r.top_negative_heads[:6]),
+        ] + [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+        _emit(args, r, "\n".join(lines))
+        return 0
+
+    if args.mode in ("denoise", "noise"):
+        r = PA.activation_patching(
+            h,
+            clean,
+            corrupt,
+            targets,
+            foils,
+            mode=args.mode,
+            granularity=args.granularity,
+            layers=layers,
+            positions=args.positions,
+            top_k=args.k_heads,
+            n_controls=args.n_controls,
+            seed=args.seed,
+            preset=preset_name,
+        )
+        lines = [
+            f"Activation patching ({r.patch_mode}, {r.granularity}, pos={r.effective_positions}) on "
+            f"{_model_label(args, h)} ({r.n_prompts} pair(s), preset={r.preset}):",
+            f"  baseline: clean {r.clean_logit_diff:+.4g}, corrupt {r.corrupt_logit_diff:+.4g}, "
+            f"gap {r.baseline_gap:+.4g}, KL {r.baseline_kl:.4g}",
+            f"  top unit: {r.max_stat_ref} effect={r.max_stat_score:+.4g} "
+            f"(rank {r.max_stat_rank}/{r.n_controls + 1}, p={r.max_stat_p:.3g}, p_holm={r.max_stat_p_holm:.3g}, "
+            f"null={r.null_scope})",
+        ]
+        for c in r.top_components[:6]:
+            lines.append(
+                f"    {c.ref:<10} effect={c.effect_score:+.4g}  rec={_f(c.logit_diff_recovery, '+.3f')}  "
+                f"kl_rec={_f(c.kl_recovery, '+.3f')}  p={_f(c.p_raw, '.3g')}  p_holm={_f(c.p_holm, '.3g')}"
+            )
+        lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+        _emit(args, r, "\n".join(lines))
+        return 0
+
+    if args.mode == "atp":
+        r = PA.attribution_patching(
+            h,
+            clean,
+            corrupt,
+            targets,
+            foils,
+            mode="denoise",
+            layers=layers,
+            positions=args.positions,
+            verify_top_k=args.verify_top_k,
+            n_controls=args.n_controls,
+            seed=args.seed,
+            preset=preset_name,
+        )
+        lines = [
+            f"Attribution Patching (AtP, pos={r.effective_positions}) on {_model_label(args, h)} "
+            f"({r.n_prompts} pair(s), preset={r.preset}):",
+            f"  faithfulness: Spearman rho={_f(r.faithfulness_spearman_rho, '+.3f')}, "
+            f"Pearson r={_f(r.faithfulness_pearson_r, '+.3f')}, max |err|={r.faithfulness_max_abs_err:.3e} "
+            f"({'PASS' if r.faithfulness_passed else 'LOW'})",
+        ]
+        for e in r.top_heads[:6]:
+            lines.append(
+                f"    {e.ref:<10} atp={e.atp_delta:+.4g}  causal={e.causal_delta:+.4g}  err={e.abs_error:.3e}"
+            )
+        lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+        _emit(args, r, "\n".join(lines))
+        return 0
+
+    # circuit mode (default)
+    r = PA.discover_and_verify_circuit(
+        h,
+        clean,
+        corrupt,
+        targets,
+        foils,
+        k_heads=args.k_heads,
+        train_frac=args.train_frac,
+        discovery=args.discovery,
+        layers=layers,
+        positions=args.positions,
+        n_controls=args.n_controls,
+        seed=args.seed,
+        compile_check=args.compile_check,
+        preset=preset_name,
+    )
+    heads_s = ", ".join(e.ref for e in r.circuit_heads)
+    lines = [
+        f"Circuit discovery ({r.discovery}, k={r.k_heads}) on {_model_label(args, h)} "
+        f"({r.n_train} TRAIN / {r.n_eval} EVAL, preset={r.preset}):",
+        f"  discovered circuit: {heads_s} (cardinality {r.layer_cardinality})",
+        f"  EVAL sufficiency:   recovery {_f(r.eval_sufficiency_recovery, '+.3f')} "
+        f"(95% CI [{r.eval_sufficiency_ci_95[0]:+.3f}, {r.eval_sufficiency_ci_95[1]:+.3f}], "
+        f"rank {r.rank_sufficiency}/{r.n_controls + 1}, p={r.p_sufficiency:.3g})",
+        f"  EVAL necessity:     drop {_f(r.eval_necessity_drop, '+.3f')} "
+        f"(95% CI [{r.eval_necessity_ci_95[0]:+.3f}, {r.eval_necessity_ci_95[1]:+.3f}], "
+        f"rank {r.rank_necessity}/{r.n_controls + 1}, p={r.p_necessity:.3g})",
+    ]
+    if r.compile_check is not None:
+        cc = r.compile_check
+        lines.append(
+            f"  compile check:      o_proj hook == compiled weights {'YES' if cc.equal else 'NO'} "
+            f"(max |diff| {cc.max_abs_diff:.3e}, tol {cc.tolerance:g}); "
+            f"weights restored {'YES' if cc.restored else 'NO'}"
+        )
+    lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+    _emit(args, r, "\n".join(lines))
+    if r.compile_check is not None and not (r.compile_check.equal and r.compile_check.restored):
+        print(
+            f"assay patch: compile check FAILED ({'logits differ' if not r.compile_check.equal else 'weights not restored'})",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
+
+
 # ============================================================================ 13. report
 def _cmd_report(args: argparse.Namespace) -> int:
     from assay.analysis.report import render_html_report, render_markdown_report
@@ -1570,7 +1776,7 @@ def _cmd_prereg(args: argparse.Namespace) -> int:
             norm_verb = _normalize_verb(args.verb)
         except ValueError as e:
             raise CLIError(str(e)) from None
-        default_zero_verbs = DETERMINISTIC_VERBS | {"scan"}
+        default_zero_verbs = DETERMINISTIC_VERBS | {"scan", "patch"}
         n_controls = (0 if norm_verb in default_zero_verbs else 19) if args.n_controls is None else args.n_controls
         try:
             spec = PreregSpec(
@@ -1964,6 +2170,38 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--chunk-rows", type=_int_in(1, 1_000_000), default=64, help=chunk_help)
     model_flags(tr)
     tr.set_defaults(func=_cmd_trajectory)
+
+    pt = sub.add_parser(
+        "patch",
+        help="DLA, null-calibrated activation patching, Attribution Patching (AtP), and split circuit discovery",
+    )
+    pt.add_argument("--preset", choices=["ioi", "factual", "arithmetic", "syntax"], default=None,
+                    help="built-in counterfactual prompt suite (default: ioi when --prompts-json is omitted)")
+    pt.add_argument("--prompts-json", metavar="PATH", default=None,
+                    help="local JSON file with clean_prompts, corrupt_prompts, targets, foils (2 MiB cap)")
+    pt.add_argument("--mode", choices=["denoise", "noise", "atp", "circuit", "dla"], default="circuit",
+                    help="circuit (default), denoise, noise, atp, or dla")
+    pt.add_argument("--granularity", choices=["head", "mlp", "resid"], default="head",
+                    help="patching unit for denoise/noise mode (default: head)")
+    pt.add_argument("--layer", type=_int_in(0, 100_000), action="append",
+                    help="restrict to specific layer index(es) (repeatable; default: all attention/model layers)")
+    pt.add_argument("--positions", choices=["auto", "all", "last"], default="auto",
+                    help="token alignment mode for patching (default: auto)")
+    pt.add_argument("--discovery", choices=["atp", "exact"], default="atp",
+                    help="TRAIN discovery method for circuit mode (default: atp)")
+    pt.add_argument("--k-heads", type=_int_in(1, 10_000), default=4,
+                    help="circuit size / top-k heads to report (default: 4)")
+    pt.add_argument("--verify-top-k", type=_int_in(1, 10_000), default=6,
+                    help="top AtP heads verified by exact causal patching (default: 6)")
+    pt.add_argument("--n-controls", type=_int_in(0, 10_000), default=19,
+                    help="matched random controls / random circuits (default: 19)")
+    pt.add_argument("--train-frac", type=_finite_float, default=0.5,
+                    help="TRAIN split fraction for circuit mode (default: 0.5)")
+    pt.add_argument("--compile-check", action="store_true",
+                    help="verify zeroing discovered circuit heads via hooks matches compiled o_proj weights")
+    pt.add_argument("--seed", type=int, default=0)
+    model_flags(pt)
+    pt.set_defaults(func=_cmd_patch)
 
     rp = sub.add_parser("report", help="render any saved `assay --json` output as Markdown or standalone HTML")
     rp.add_argument("input", metavar="INPUT.json", help="path to a saved `assay --json` output file")

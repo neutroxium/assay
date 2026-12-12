@@ -58,6 +58,7 @@ PREREG_VERBS: tuple[str, ...] = (
     "scan",
     "erasure",
     "trajectory",
+    "patch",
 )
 
 DETERMINISTIC_VERBS: frozenset[str] = frozenset({
@@ -538,13 +539,19 @@ def infer_result_kind(result: Mapping[str, Any]) -> str | None:
         return "erasure"
     if "trajectory_mode" in result and ("layer_stats" in result or "grid" in result):
         return "trajectory"
+    if "patch_mode" in result and any(
+        k in result for k in ("head_attributions", "top_components", "faithfulness_spearman_rho", "circuit_heads")
+    ):
+        return "patch"
     return None
 
 
 def _is_deterministic_result(verb: str, result: Mapping[str, Any]) -> bool:
     if verb in DETERMINISTIC_VERBS:
         return True
-    return verb == "scan" and result.get("scan_mode") in ("weight", "outliers")
+    return (verb == "scan" and result.get("scan_mode") in ("weight", "outliers")) or (
+        verb == "patch" and result.get("patch_mode") == "dla"
+    )
 
 
 def _norm_model_name(name: str) -> str:

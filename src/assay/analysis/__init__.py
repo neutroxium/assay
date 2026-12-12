@@ -6,6 +6,48 @@ curves and pair landscapes), ``interactions`` (weight coupling, pair synergy, pe
 compiled into weights), ``transplant`` (Base -> Target weight diffs; causal transplants of components, depth quartiles
 and neurons), ``procrustes`` (held-out orthogonal Procrustes geometry), ``scan`` (weight-space, contrastive and
 activation-outlier neuron discovery), ``erasure`` (directional concept erasure with orthogonal nulls and reversible
-weight compilation), ``trajectory`` (chunked layerwise logit-lens profiler), ``report`` (Markdown & standalone HTML
-report renderer), and ``compare`` (side-by-side run comparator and reproducibility auditor).
+weight compilation), ``trajectory`` (chunked layerwise logit-lens profiler), ``patching`` (Direct Logit Attribution,
+null-calibrated activation patching, Attribution Patching with faithfulness verification, train/eval-split circuit
+discovery, and reversible compiled ``o_proj`` verification), ``report`` (Markdown & standalone HTML report renderer),
+and ``compare`` (side-by-side run comparator and reproducibility auditor).
 """
+
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+_EXPORTS = {
+    "PATCHING_PRESETS": "patching",
+    "get_patching_preset": "patching",
+    "ResolvedTokenPairs": "patching",
+    "resolve_target_foil_ids": "patching",
+    "HeadEqualityResult": "patching",
+    "compile_head_edit": "patching",
+    "head_equality_check": "patching",
+    "DLAHeadEntry": "patching",
+    "DLAResult": "patching",
+    "direct_logit_attribution": "patching",
+    "PatchingComponent": "patching",
+    "PatchingResult": "patching",
+    "activation_patching": "patching",
+    "AtPVerificationEntry": "patching",
+    "AtPResult": "patching",
+    "attribution_patching": "patching",
+    "CircuitHeadEntry": "patching",
+    "CircuitCompileCheck": "patching",
+    "CircuitResult": "patching",
+    "discover_and_verify_circuit": "patching",
+}
+
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str) -> Any:
+    if name in _EXPORTS:
+        return getattr(importlib.import_module(f".{_EXPORTS[name]}", __name__), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

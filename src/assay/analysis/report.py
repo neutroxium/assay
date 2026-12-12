@@ -42,6 +42,7 @@ REPORT_KINDS: tuple[str, ...] = (
     "scan",
     "erasure",
     "trajectory",
+    "patch",
     "compare",
 )
 
@@ -559,6 +560,165 @@ def _render_trajectory_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str
         )
 
 
+def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
+    pmode = str(d.get("patch_mode", "patch"))
+    meta_parts = [
+        f"**Model:** {ctx.code(d.get('model'))}",
+        f"**Mode:** {ctx.code(pmode)}",
+        f"**Preset:** {ctx.code(d.get('preset', 'custom'))}",
+        f"**Prompts:** {ctx.fmt(d.get('n_prompts'))}",
+    ]
+    if d.get("n_controls") is not None:
+        meta_parts.append(f"**Controls:** {ctx.fmt(d.get('n_controls'))}")
+    if d.get("seed") is not None:
+        meta_parts.append(f"**Seed:** {ctx.fmt(d.get('seed'))}")
+    lines.append("- " + " | ".join(meta_parts))
+
+    if pmode == "dla":
+        lines += ["", "## Direct Logit Attribution Summary", ""]
+        lines.append(
+            ctx.table(
+                ["Metric", "Value"],
+                [
+                    ["Exact logit diff", d.get("exact_logit_diff")],
+                    ["Reconstructed logit diff", d.get("reconstructed_logit_diff")],
+                    ["Max |logit recon err|", d.get("reconstruction_max_abs_err")],
+                    ["Max |resid recon err|", d.get("residual_reconstruction_max_abs_err")],
+                    ["Embed attribution", d.get("embed_attribution")],
+                    ["Bias attribution", d.get("bias_attribution")],
+                ],
+            )
+        )
+        pos_h = d.get("top_positive_heads") or []
+        if pos_h:
+            lines += ["", "## Top Positive Heads", ""]
+            lines.append(
+                ctx.table(
+                    ["Head", "Attribution", "Layer z", "Global z"],
+                    [[e.get("ref"), e.get("attribution"), e.get("layer_z"), e.get("global_z")] for e in pos_h[:12]],
+                )
+            )
+        neg_h = d.get("top_negative_heads") or []
+        if neg_h:
+            lines += ["", "## Top Negative Heads", ""]
+            lines.append(
+                ctx.table(
+                    ["Head", "Attribution", "Layer z", "Global z"],
+                    [[e.get("ref"), e.get("attribution"), e.get("layer_z"), e.get("global_z")] for e in neg_h[:12]],
+                )
+            )
+        return
+
+    if pmode in ("denoise", "noise"):
+        lines += ["", "## Activation Patching Summary", ""]
+        lines.append(
+            ctx.table(
+                ["Metric", "Value"],
+                [
+                    ["Granularity", d.get("granularity")],
+                    ["Effective positions", d.get("effective_positions")],
+                    ["Clean logit diff", d.get("clean_logit_diff")],
+                    ["Corrupt logit diff", d.get("corrupt_logit_diff")],
+                    ["Baseline gap", d.get("baseline_gap")],
+                    ["Baseline KL", d.get("baseline_kl")],
+                    ["Top unit", d.get("max_stat_ref")],
+                    ["Max-stat score", d.get("max_stat_score")],
+                    ["Max-stat p (raw / Holm)", f"{ctx.fmt(d.get('max_stat_p'))} / {ctx.fmt(d.get('max_stat_p_holm'))}"],
+                    ["Null scope", d.get("null_scope")],
+                ],
+            )
+        )
+        top_c = d.get("top_components") or []
+        if top_c:
+            lines += ["", "## Top Patched Components", ""]
+            rows = []
+            for c in top_c[:15]:
+                ci = c.get("ci_95")
+                ci_s = f"[{ctx.fmt(ci[0])}, {ctx.fmt(ci[1])}]" if isinstance(ci, Sequence) and len(ci) == 2 else "n/a"
+                rows.append([
+                    c.get("ref"),
+                    c.get("effect_score"),
+                    c.get("logit_diff_recovery"),
+                    c.get("kl_recovery"),
+                    ci_s,
+                    c.get("p_raw"),
+                    c.get("p_holm"),
+                ])
+            lines.append(
+                ctx.table(["Unit", "Effect", "LD recovery", "KL recovery", "95% CI", "p_raw", "p_holm"], rows)
+            )
+        return
+
+    if pmode == "atp":
+        lines += ["", "## Attribution Patching Faithfulness", ""]
+        lines.append(
+            ctx.table(
+                ["Metric", "Value"],
+                [
+                    ["Direction", d.get("direction")],
+                    ["Effective positions", d.get("effective_positions")],
+                    ["Baseline gap", d.get("baseline_gap")],
+                    ["Baseline KL", d.get("baseline_kl")],
+                    ["Faithfulness Spearman rho", d.get("faithfulness_spearman_rho")],
+                    ["Faithfulness Pearson r", d.get("faithfulness_pearson_r")],
+                    ["Max |AtP - causal|", d.get("faithfulness_max_abs_err")],
+                    ["Faithfulness gate (>= 0.7)", d.get("faithfulness_passed")],
+                ],
+            )
+        )
+        top_h = d.get("top_heads") or []
+        if top_h:
+            lines += ["", "## Verified Top Heads (AtP vs Causal)", ""]
+            lines.append(
+                ctx.table(
+                    ["Head", "AtP delta", "Causal delta", "Abs error", "KL to clean"],
+                    [[e.get("ref"), e.get("atp_delta"), e.get("causal_delta"), e.get("abs_error"), e.get("kl_to_clean")]
+                     for e in top_h[:15]],
+                )
+            )
+        return
+
+    lines += ["", "## Disjoint Train/Eval Circuit Verification", ""]
+    suff_ci = d.get("eval_sufficiency_ci_95")
+    nec_ci = d.get("eval_necessity_ci_95")
+    suff_ci_s = (
+        f"[{ctx.fmt(suff_ci[0])}, {ctx.fmt(suff_ci[1])}]"
+        if isinstance(suff_ci, Sequence) and len(suff_ci) == 2
+        else "n/a"
+    )
+    nec_ci_s = (
+        f"[{ctx.fmt(nec_ci[0])}, {ctx.fmt(nec_ci[1])}]"
+        if isinstance(nec_ci, Sequence) and len(nec_ci) == 2
+        else "n/a"
+    )
+    summary_rows = [
+        ["Discovery", d.get("discovery")],
+        ["k_heads", d.get("k_heads")],
+        ["Train / Eval split", f"{d.get('n_train')} / {d.get('n_eval')}"],
+        ["Train split SHA-256", str(d.get("train_split_sha256", ""))[:16]],
+        ["Eval split SHA-256", str(d.get("eval_split_sha256", ""))[:16]],
+        ["Layer cardinality", d.get("layer_cardinality")],
+        ["Eval sufficiency recovery", d.get("eval_sufficiency_recovery")],
+        ["Eval sufficiency 95% CI", suff_ci_s],
+        ["Sufficiency rank / p", f"{d.get('rank_sufficiency')} / {ctx.fmt(d.get('p_sufficiency'))}"],
+        ["Eval necessity drop", d.get("eval_necessity_drop")],
+        ["Eval necessity 95% CI", nec_ci_s],
+        ["Necessity rank / p", f"{d.get('rank_necessity')} / {ctx.fmt(d.get('p_necessity'))}"],
+    ]
+    cc = d.get("compile_check")
+    if isinstance(cc, Mapping):
+        summary_rows.append(["Compiled o_proj equal", cc.get("equal")])
+        summary_rows.append(["Compiled max |diff|", cc.get("max_abs_diff")])
+        summary_rows.append(["Weights restored bit-for-bit", cc.get("restored")])
+    lines.append(ctx.table(["Metric", "Value"], summary_rows))
+    cheads = d.get("circuit_heads") or []
+    if cheads:
+        lines += ["", "## Discovered Circuit Heads (Frozen on TRAIN)", ""]
+        lines.append(
+            ctx.table(["Head", "Train score"], [[e.get("ref"), e.get("train_score")] for e in cheads[:20]])
+        )
+
+
 def _render_compare_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     la = ctx.text(d.get("label_a", "A"))
     lb = ctx.text(d.get("label_b", "B"))
@@ -625,6 +785,8 @@ def _render_markdown_impl(
         _render_erasure_md(ctx, data, lines)
     elif kind == "trajectory":
         _render_trajectory_md(ctx, data, lines)
+    elif kind == "patch":
+        _render_patch_md(ctx, data, lines)
     elif kind == "compare":
         _render_compare_md(ctx, data, lines)
     else:

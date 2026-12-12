@@ -428,5 +428,147 @@ def test_discover_and_verify_circuit_multilayer_compile_check_on_preset():
     json.dumps(d, allow_nan=False)
 
 
+def test_patch_cli_all_modes_prompts_json_prereg_report_compare_and_exports(capsys, tmp_path):
+    import assay
+    import assay.analysis
+    import assay.core
+    from assay import cli
+    from assay.analysis.compare import compare_runs
+    from assay.analysis.report import detect_report_kind, render_html_report, render_markdown_report
+    from assay.core.prereg import PreregSpec, infer_result_kind, verify_result_against_prereg
+
+    # 1. Public lazy exports across assay, assay.core, assay.analysis
+    core_names = ("HeadRef", "HeadIntervention", "record_heads", "intervene_heads")
+    patch_names = (
+        "PATCHING_PRESETS",
+        "get_patching_preset",
+        "ResolvedTokenPairs",
+        "resolve_target_foil_ids",
+        "HeadEqualityResult",
+        "compile_head_edit",
+        "head_equality_check",
+        "DLAHeadEntry",
+        "DLAResult",
+        "direct_logit_attribution",
+        "PatchingComponent",
+        "PatchingResult",
+        "activation_patching",
+        "AtPVerificationEntry",
+        "AtPResult",
+        "attribution_patching",
+        "CircuitHeadEntry",
+        "CircuitCompileCheck",
+        "CircuitResult",
+        "discover_and_verify_circuit",
+    )
+    for name in core_names:
+        assert name in assay.__all__ and name in assay.core.__all__
+        assert getattr(assay, name) is getattr(assay.core, name)
+    for name in patch_names:
+        assert name in assay.__all__ and name in assay.analysis.__all__
+        assert getattr(assay, name) is getattr(assay.analysis, name)
+
+    # 2. Custom --prompts-json (both flat-lists and pairs formats)
+    pj_flat = tmp_path / "prompts_flat.json"
+    pj_flat.write_text(
+        json.dumps(
+            {
+                "clean_prompts": ["2 + 2 =", "3 + 4 =", "5 + 1 =", "1 + 1 ="],
+                "corrupt_prompts": ["2 + 3 =", "3 + 5 =", "5 + 2 =", "1 + 2 ="],
+                "targets": [" 4", " 7", " 6", " 2"],
+                "foils": [" 5", " 8", " 7", " 3"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    pj_pairs = tmp_path / "prompts_pairs.json"
+    pj_pairs.write_text(
+        json.dumps(
+            {
+                "pairs": [
+                    {"clean": "2 + 2 =", "corrupt": "2 + 3 =", "target": " 4", "foil": " 5"},
+                    {"clean": "3 + 4 =", "corrupt": "3 + 5 =", "target": " 7", "foil": " 8"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 3. CLI execution across all 5 modes + report MD/HTML + prereg check
+    mode_runs = [
+        ("dla", ["patch", "--tiny", "--mode", "dla", "--prompts-json", str(pj_pairs)]),
+        ("denoise", ["patch", "--tiny", "--mode", "denoise", "--granularity", "head", "--prompts-json", str(pj_pairs),
+                     "--n-controls", "2", "--seed", "0"]),
+        ("noise", ["patch", "--tiny", "--mode", "noise", "--granularity", "mlp", "--prompts-json", str(pj_pairs),
+                   "--n-controls", "1", "--seed", "0"]),
+        ("atp", ["patch", "--tiny", "--mode", "atp", "--prompts-json", str(pj_pairs), "--verify-top-k", "3",
+                 "--n-controls", "2", "--seed", "0"]),
+        ("circuit", ["patch", "--tiny", "--mode", "circuit", "--prompts-json", str(pj_flat), "--k-heads", "2",
+                     "--n-controls", "2", "--seed", "0", "--compile-check"]),
+    ]
+    saved_payloads: dict[str, dict] = {}
+    for tag, argv in mode_runs:
+        out_p = tmp_path / f"{tag}.json"
+        rc = cli.main([*argv, "--json", "--out", str(out_p)])
+        captured = capsys.readouterr()
+        assert rc == 0, (tag, captured.err)
+        payload = json.loads(out_p.read_text(encoding="utf-8"))
+        saved_payloads[tag] = payload
+        assert payload["kind"] == "patch"
+        assert infer_result_kind(payload) == "patch"
+        assert detect_report_kind(payload) == "patch"
+
+        # Markdown and standalone HTML report rendering
+        md = render_markdown_report(out_p)
+        html_doc = render_html_report(out_p)
+        assert md.startswith("# Assay Report: patch") and "| " in md, tag
+        assert html_doc.startswith("<!DOCTYPE html>") and "<script" not in html_doc.lower(), tag
+
+        # Prereg check passes for every mode (and dla works with n_controls=0, fails with n_controls=3)
+        req_nc = 0 if tag == "dla" else (1 if tag == "noise" else 2)
+        spec = PreregSpec(verb="patch", model=payload["model"], n_controls=req_nc, seed=0)
+        v = verify_result_against_prereg(payload, spec)
+        assert v.passed is True, (tag, v.deviations)
+
+    # Demanding controls on deterministic dla fails prereg cleanly
+    dla_fail = verify_result_against_prereg(
+        saved_payloads["dla"],
+        PreregSpec(verb="patch", model=saved_payloads["dla"]["model"], n_controls=3, seed=0),
+    )
+    assert dla_fail.passed is False
+
+    # 4. compare_runs on identical, mutated matrix, verdict flip, and different patch_mode
+    c_same = compare_runs(saved_payloads["circuit"], saved_payloads["circuit"])
+    assert c_same.exact_match is True and c_same.numeric_match is True and c_same.n_metrics_compared > 5
+
+    dla_mut = json.loads(json.dumps(saved_payloads["dla"]))
+    dla_mut["head_attributions"][0][0] += 0.5
+    c_dla = compare_runs(saved_payloads["dla"], dla_mut)
+    assert c_dla.numeric_match is False and c_dla.exact_match is False
+
+    circ_mut = json.loads(json.dumps(saved_payloads["circuit"]))
+    circ_mut["compile_check"]["equal"] = False
+    c_verdict = compare_runs(saved_payloads["circuit"], circ_mut)
+    assert c_verdict.exact_match is False and c_verdict.n_verdict_changes >= 1
+
+    c_mode = compare_runs(saved_payloads["dla"], saved_payloads["circuit"])
+    assert c_mode.exact_match is False and any(s.field == "patch_mode" for s in c_mode.setting_diffs)
+
+    # 5. CLI error handling -> clean exit code 2 without tracebacks
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text('{"clean_prompts": "not-a-list"}', encoding="utf-8")
+    for bad_argv in (
+        ["patch", "--tiny", "--preset", "ioi", "--prompts-json", str(pj_flat)],
+        ["patch", "--tiny", "--mode", "circuit", "--train-frac", "1.0"],
+        ["patch", "--tiny", "--mode", "dla", "--compile-check"],
+        ["patch", "--tiny", "--prompts-json", str(bad_json)],
+        ["patch", "--tiny", "--prompts-json", str(tmp_path / "missing.json")],
+    ):
+        rc = cli.main(bad_argv)
+        err = capsys.readouterr().err
+        assert rc == 2 and "Traceback" not in err, (bad_argv, rc, err)
+
+
+
 
 

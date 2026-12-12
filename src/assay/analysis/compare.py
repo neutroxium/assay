@@ -64,6 +64,22 @@ _SETTING_KEYS: frozenset[str] = frozenset(
         "train_frac",
         "scan_mode",
         "trajectory_mode",
+        "patch_mode",
+        "granularity",
+        "direction",
+        "discovery",
+        "effective_positions",
+        "train_effective_positions",
+        "eval_effective_positions",
+        "k_heads",
+        "verify_top_k",
+        "n_controls_requested",
+        "target_ids",
+        "foil_ids",
+        "attn_layers",
+        "layers",
+        "compile_check.layers",
+        "compile_check.heads",
         "preset",
         "prompt_set",
         "procedure",
@@ -108,6 +124,7 @@ _VERDICT_KEYS: frozenset[str] = frozenset(
         "is_pos0_sink",
         "equality.equal",
         "equality.restored",
+        "faithfulness_passed",
         "compile_check.equal",
         "compile_check.restored",
         "integrity.base_restored_bit_for_bit",
@@ -157,6 +174,13 @@ _SKIP_METRIC_LEAF_NAMES: frozenset[str] = frozenset(
         "dst_layer",
         "layer_a",
         "layer_b",
+        "head",
+        "n_heads",
+        "n_train",
+        "n_eval",
+        "k_heads",
+        "verify_top_k",
+        "n_controls_requested",
         "neuron",
         "neuron_a",
         "neuron_b",
@@ -228,7 +252,9 @@ def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
                 out.update(_flatten(v, path))
             elif isinstance(v, list) and v and all(isinstance(it, Mapping) for it in v):
                 for idx, it in enumerate(v):
-                    if "layer" in it and "neuron" not in it:
+                    if "layer" in it and "head" in it and it["head"] is not None:
+                        key = f"L{it['layer']}H{it['head']}"
+                    elif "layer" in it and "neuron" not in it:
                         key = f"L{it['layer']}"
                     elif "scale" in it:
                         key = f"alpha={it['scale']}"
