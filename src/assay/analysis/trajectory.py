@@ -41,6 +41,7 @@ __all__ = [
     "trace_logit_trajectory",
     "compare_steered_trajectory",
     "token_logit_lens_grid",
+    "trace_tuned_lens_trajectory",
 ]
 
 MAX_GRID_TOKENS = 256
@@ -533,6 +534,42 @@ def token_logit_lens_grid(
         grid=grid,
         caveat=caveat,
         dtype=str(h.dtype).replace("torch.", ""),
+    )
+
+
+def trace_tuned_lens_trajectory(
+    h: ModelHandle,
+    texts: Sequence[str] | str | None = None,
+    *,
+    train_texts: Sequence[str] | None = None,
+    ridge_alpha: float = 1.0,
+    n_perm: int = 19,
+    seed: int = 0,
+    skip_bos: bool = True,
+    chunk_rows: int = UNEMBED_ROW_CHUNK,
+):
+    """Fit a closed-form ridge Tuned Lens on TRAIN and compare against raw logit-lens trajectory on disjoint EVAL.
+
+    Delegates directly to :func:`assay.analysis.geometry.evaluate_tuned_lens`.
+    """
+    from .geometry import evaluate_tuned_lens
+
+    eval_txts: list[str] | None
+    if texts is None:
+        eval_txts = None
+    elif isinstance(texts, str):
+        eval_txts = [texts] if texts.strip() else []
+    else:
+        eval_txts = [t for t in texts if isinstance(t, str) and t.strip()]
+    return evaluate_tuned_lens(
+        h,
+        train_texts=train_texts,
+        eval_texts=eval_txts,
+        ridge_alpha=ridge_alpha,
+        n_perm=n_perm,
+        seed=seed,
+        skip_bos=skip_bos,
+        chunk_rows=chunk_rows,
     )
 
 

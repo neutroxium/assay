@@ -6,16 +6,23 @@ import json
 
 import numpy as np
 import pytest
+import torch
 
 from assay.analysis.geometry import (
     AlignmentMatrixResult,
     CKAResult,
     SpectralProfileResult,
+    TunedLensResult,
+    TunedLensWeights,
     _mean_pairwise_cosine,
+    _ridge_solve_f64,
     debiased_linear_cka,
+    evaluate_tuned_lens,
+    fit_tuned_lens,
     layer_spectral_profile,
     representation_alignment_matrix,
 )
+from assay.analysis.trajectory import trace_tuned_lens_trajectory
 from assay.core.hooks import count_hooks
 from assay.core.testing import tiny_model, tiny_transplant_pair
 
@@ -134,3 +141,156 @@ def test_representation_alignment_matrix_self_pair_and_cross_dimension():
     assert r_cross.diag_procrustes_r_rot is None
     assert any("d_model differs" in w for w in r_cross.warnings)
     json.dumps(r_cross.to_dict(), allow_nan=False)
+
+
+def test_tuned_lens_primal_dual_ridge_identity_and_large_alpha_collapse():
+    rng = np.random.default_rng(17)
+    for n, d in ((12, 48), (48, 12), (24, 24)):
+        X = rng.standard_normal((n, d))
+        X = X - X.mean(axis=0, keepdims=True)
+        Y = rng.standard_normal((n, d))
+        Y = Y - Y.mean(axis=0, keepdims=True)
+        W_primal = _ridge_solve_f64(X, Y, alpha=1.5, force_mode="primal")
+        W_dual = _ridge_solve_f64(X, Y, alpha=1.5, force_mode="dual")
+        assert float(np.max(np.abs(W_primal - W_dual))) < 1e-11, (n, d)
+
+    # As alpha -> inf, W_L -> 0 continuously
+    W_huge = _ridge_solve_f64(X, Y, alpha=1e12)
+    assert float(np.linalg.norm(W_huge, ord="fro")) < 1e-8
+
+
+def _make_planted_rotation_model():
+    """Build a 3-layer qwen3 model where layer 2's SwiGLU MLP rotates coords 0..14 by an orthogonal Q != I.
+
+    Uses the exact identity ``silu(x) - silu(-x) == x`` with a constant anchor coordinate ``x_15 = 20.0`` so RMSNorm
+    is nearly linear on coords 0..14 while raw logit lens at layer 1 sees the unrotated basis (huge KL) and closed-form
+    Tuned Lens recovers Q on held-out EVAL (near-zero KL).
+    """
+    h = tiny_model("qwen3", seed=31, n_layers=3, d_model=16, d_mlp=64, dtype="float64")
+    rng = np.random.default_rng(99)
+    # Orthogonal matrix on coords 0..14 far from identity (negated random orthogonal rotation)
+    Q_sub, _ = np.linalg.qr(rng.standard_normal((15, 15)))
+    Q = np.eye(16, dtype=np.float64)
+    Q[:15, :15] = -Q_sub  # ensures large rotation distance from identity
+    Q_minus_I = Q - np.eye(16, dtype=np.float64)
+
+    with torch.no_grad():
+        for p in h.model.parameters():
+            p.zero_()
+        emb = h.adapter.embed().weight
+        g = torch.Generator().manual_seed(32)
+        # Distinct token vectors in coords 0..14 (norm ~ 1.0) + constant anchor coord 15 = 20.0
+        emb[:, :15] = torch.randn(emb.shape[0], 15, generator=g, dtype=torch.float64) * 0.35
+        emb[:, 15] = 20.0
+
+        # Layer 2 post_attention_layernorm & final_norm have unit weights
+        h.adapter.layer(2).post_attention_layernorm.weight.fill_(1.0)
+        h.adapter.final_norm().weight.fill_(1.0)
+
+        # RMS(x) ~= sqrt(400 / 16) = 5.0 -> post-norm x_tilde_j ~= x_j / 5.0, x_tilde_15 ~= 4.0
+        # Pair of SwiGLU neurons per coordinate j: (silu(x_tilde_j) - silu(-x_tilde_j)) * x_tilde_15 * (5/4) * (Q-I)[:, j]
+        mlp2 = h.adapter.mlp(2)
+        for j in range(15):
+            col = torch.from_numpy(Q_minus_I[:, j]) * (5.0 / 4.0)
+            mlp2.gate_proj.weight[2 * j, j] = 1.0
+            mlp2.up_proj.weight[2 * j, 15] = 1.0
+            mlp2.down_proj.weight[:, 2 * j] = col
+
+            mlp2.gate_proj.weight[2 * j + 1, j] = -1.0
+            mlp2.up_proj.weight[2 * j + 1, 15] = 1.0
+            mlp2.down_proj.weight[:, 2 * j + 1] = -col
+
+        lm = h.adapter.lm_head()
+        if lm.weight.data_ptr() == emb.data_ptr():
+            lm.weight = torch.nn.Parameter(lm.weight.detach().clone())
+        lm.weight.zero_()
+        # Strong sharp vocabulary readout on rotated coords 0..14
+        lm.weight[:, :15] = torch.randn(lm.weight.shape[0], 15, generator=g, dtype=torch.float64) * 5.0
+    return h
+
+
+def test_tuned_lens_recovers_planted_layer_rotation_and_zero_eval_leakage():
+    h = _make_planted_rotation_model()
+    train_texts = [
+        "The quick brown fox jumps over the lazy dog in the quiet valley.",
+        "Bright stars shimmered above the dark mountain ridge at midnight.",
+        "Engineers calibrated the optical interferometer before sunrise.",
+        "Autumn wind carried golden leaves across the cobblestone square.",
+        "Musicians tuned strings carefully inside the echoing concert hall.",
+        "Sailors charted currents along the rocky northern archipelago.",
+    ]
+    eval_texts = [
+        "Fresh snow blanketed the cedar forest beside the frozen stream.",
+        "Scientists measured thermal conductivity across ceramic plates.",
+        "Travelers crossed the stone aqueduct under clear summer skies.",
+        "Bakers pulled crusty sourdough loaves from the brick oven.",
+    ]
+
+    hooks_before = count_hooks(h)
+    res = evaluate_tuned_lens(
+        h,
+        train_texts=train_texts,
+        eval_texts=eval_texts,
+        ridge_alpha=1e-3,
+        n_perm=19,
+        seed=0,
+        skip_bos=True,
+        chunk_rows=16,
+    )
+    assert isinstance(res, TunedLensResult)
+    assert count_hooks(h) == hooks_before
+    assert res.geometry_mode == "tuned_lens"
+    assert res.train_split_sha256 != res.eval_split_sha256
+    assert len(res.layers) == 3
+
+    # Intermediate layer 1 is rotated by Q relative to final layer 2 -> raw KL is huge, tuned KL collapses near 0!
+    l1 = res.layers[1]
+    assert l1.raw_kl_to_final > 0.5
+    assert l1.tuned_kl_to_final < 0.05 * l1.raw_kl_to_final
+    assert l1.kl_reduction > 0.5
+    assert l1.kl_reduction_ci_95[0] > 0.0
+    assert l1.tuned_top1_agree > 0.90 and l1.tuned_top1_agree > l1.raw_top1_agree
+    assert l1.rank_kl_reduction == 1
+    assert l1.p_kl_reduction == pytest.approx(1.0 / 20.0, abs=1e-12)
+    assert l1.p_kl_reduction_holm is not None and l1.p_kl_reduction <= l1.p_kl_reduction_holm <= 1.0
+
+    # Final layer has exact zero KL for both raw and tuned
+    l2 = res.layers[2]
+    assert l2.raw_kl_to_final == 0.0 and l2.tuned_kl_to_final == 0.0 and l2.p_kl_reduction is None
+
+    # trajectory.py hook produces identical TunedLensResult
+    res_hook = trace_tuned_lens_trajectory(
+        h,
+        eval_texts,
+        train_texts=train_texts,
+        ridge_alpha=1e-3,
+        n_perm=19,
+        seed=0,
+        skip_bos=True,
+        chunk_rows=16,
+    )
+    assert res_hook.to_dict() == res.to_dict()
+    assert res.to_dict()["kind"] == "geometry"
+    json.dumps(res.to_dict(), allow_nan=False)
+
+    # Zero eval leakage: mutating eval texts leaves fitted weights bit-identical!
+    w1 = fit_tuned_lens(h, train_texts, ridge_alpha=1e-3, skip_bos=True)
+    assert isinstance(w1, TunedLensWeights)
+    res_mut = evaluate_tuned_lens(
+        h,
+        train_texts=train_texts,
+        eval_texts=["Completely different held-out passage alpha.", "Another disjoint passage beta."],
+        ridge_alpha=1e-3,
+        n_perm=5,
+        seed=0,
+        skip_bos=True,
+    )
+    w2 = fit_tuned_lens(h, train_texts, ridge_alpha=1e-3, skip_bos=True)
+    assert res_mut.train_split_sha256 == res.train_split_sha256 == w1.train_split_sha256
+    assert res_mut.eval_split_sha256 != res.eval_split_sha256
+    for L in range(h.n_layers):
+        assert np.array_equal(w1.W[L], w2.W[L])
+        assert np.array_equal(w1.b[L], w2.b[L])
+        assert np.array_equal(w1.mu[L], w2.mu[L])
+        assert res_mut.layers[L].translator_frob_norm == res.layers[L].translator_frob_norm
+

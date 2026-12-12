@@ -11,6 +11,8 @@ Zero-dependency pure-PyTorch + NumPy float64 implementation:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 from collections.abc import Sequence
 from dataclasses import asdict, dataclass
@@ -19,9 +21,12 @@ from typing import Any
 import numpy as np
 import torch
 
+from assay.core._passages import calibration_passages
+from assay.core.engine import UNEMBED_ROW_CHUNK, _check_chunk_rows, kl_rows, unembed_rows
 from assay.core.hooks import suspended
 from assay.core.model import ModelHandle
 from assay.core.stats import (
+    bootstrap_ci,
     effective_rank,
     empirical_p_upper,
     holm_bonferroni,
@@ -40,6 +45,11 @@ __all__ = [
     "layer_spectral_profile",
     "AlignmentMatrixResult",
     "representation_alignment_matrix",
+    "TunedLensWeights",
+    "TunedLensLayerStats",
+    "TunedLensResult",
+    "fit_tuned_lens",
+    "evaluate_tuned_lens",
 ]
 
 
@@ -568,6 +578,547 @@ def representation_alignment_matrix(
         diag_procrustes_r_rot=diag_proc,
         n_perm=np_i,
         seed=seed_i,
+        warnings=warnings,
+        caveat=caveat,
+    )
+
+
+# ============================================================================ Closed-Form Train/Eval Tuned Lens
+def _texts_sha256(texts: Sequence[str]) -> str:
+    blob = json.dumps(list(texts), ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
+def _ridge_solve_f64(
+    X_c: np.ndarray,
+    Y_c: np.ndarray,
+    alpha: float,
+    *,
+    force_mode: str | None = None,
+) -> np.ndarray:
+    """Exact closed-form float64 ridge regression ``argmin_W ||X_c W - Y_c||_F^2 + alpha ||W||_F^2``.
+
+    Uses dual Woodbury solve ``X_c^T (X_c X_c^T + alpha I_N)^{-1} Y_c`` when ``N < d`` and primal solve
+    ``(X_c^T X_c + alpha I_d)^{-1} X_c^T Y_c`` when ``N >= d``.
+    """
+    n, d = X_c.shape
+    mode = force_mode if force_mode is not None else ("dual" if n < d else "primal")
+    if mode not in ("primal", "dual"):
+        raise ValueError(f"force_mode must be 'primal', 'dual', or None, got {force_mode!r}")
+
+    if mode == "dual":
+        gram = X_c @ X_c.T
+        gram[np.diag_indices(n)] += alpha
+        try:
+            dual_coef = np.linalg.solve(gram, Y_c)
+        except np.linalg.LinAlgError:
+            dual_coef, _, _, _ = np.linalg.lstsq(gram, Y_c, rcond=None)
+        W = X_c.T @ dual_coef
+    else:
+        cov = X_c.T @ X_c
+        cov[np.diag_indices(d)] += alpha
+        rhs = X_c.T @ Y_c
+        try:
+            W = np.linalg.solve(cov, rhs)
+        except np.linalg.LinAlgError:
+            W, _, _, _ = np.linalg.lstsq(cov, rhs, rcond=None)
+    if not bool(np.isfinite(W).all()):
+        raise FloatingPointError("closed-form ridge solve produced non-finite weights")
+    return W
+
+
+def _capture_next_token_residuals_np(
+    h: ModelHandle,
+    texts: Sequence[str],
+    *,
+    skip_bos: bool = True,
+) -> tuple[list[np.ndarray], np.ndarray, list[int]]:
+    """Capture all-layer float64 residuals at next-token prediction positions, exact next token IDs, and per-text counts."""
+    if h.adapter.loop_steps > 1:
+        raise ValueError(f"tuned lens does not support looped models (loop_steps={h.adapter.loop_steps})")
+    per_layer: list[list[np.ndarray]] = [[] for _ in range(h.n_layers)]
+    nxt_parts: list[np.ndarray] = []
+    text_counts: list[int] = []
+
+    for txt in texts:
+        batch = h.model_inputs([txt])
+        mask = batch["attention_mask"].bool().cpu()[0]
+        ids = batch["input_ids"].cpu()[0]
+        real_idx = torch.nonzero(mask, as_tuple=False).reshape(-1)
+        if real_idx.numel() < 2:
+            continue
+        pred_pos = real_idx[:-1]
+        next_pos = real_idx[1:]
+        if skip_bos and pred_pos.numel() > 1:
+            pred_pos = pred_pos[1:]
+            next_pos = next_pos[1:]
+        sel_list = pred_pos.tolist()
+        nxt_arr = ids[next_pos].numpy().astype(np.int64)
+
+        cap: dict[int, np.ndarray] = {}
+        handles = []
+
+        def _mk(layer_i: int, idx_list: list[int], dst: dict[int, np.ndarray]):
+            def fn(module, args, output):
+                hs = output[0] if isinstance(output, tuple) else output
+                dst[layer_i] = hs[0, idx_list].detach().double().cpu().numpy()
+
+            return fn
+
+        try:
+            for L in range(h.n_layers):
+                handles.append(h.adapter.layer(L).register_forward_hook(_mk(L, sel_list, cap)))
+            with suspended(h), torch.no_grad():
+                h.model(**batch, use_cache=False)
+        finally:
+            for hd in handles:
+                hd.remove()
+
+        for L in range(h.n_layers):
+            per_layer[L].append(cap[L])
+        nxt_parts.append(nxt_arr)
+        text_counts.append(len(sel_list))
+
+    if not text_counts:
+        raise ValueError("no next-token positions captured from provided texts (texts too short)")
+    stacked = [np.concatenate(parts, axis=0) for parts in per_layer]
+    nxt_all = np.concatenate(nxt_parts, axis=0)
+    return stacked, nxt_all, text_counts
+
+
+@dataclass
+class TunedLensWeights:
+    """Closed-form per-layer affine residual translator ``T_L(h) = h + (h - mu_L) @ W_L + b_L``."""
+
+    model: str
+    family: str
+    n_layers: int
+    d_model: int
+    ridge_alpha: float
+    skip_bos: bool
+    n_train_passages: int
+    n_train_tokens: int
+    train_split_sha256: str
+    W: list[np.ndarray]  # [n_layers] of [d_model, d_model] float64
+    b: list[np.ndarray]  # [n_layers] of [d_model] float64
+    mu: list[np.ndarray]  # [n_layers] of [d_model] float64
+
+    def translate(self, layer: int, x: np.ndarray | torch.Tensor) -> np.ndarray:
+        """Apply ``T_layer(x) = x + (x - mu_L) @ W_L + b_L`` in float64."""
+        if not 0 <= layer < self.n_layers:
+            raise IndexError(f"layer {layer} out of range [0, {self.n_layers})")
+        arr = _as_2d_finite_f64(x, "x")
+        if arr.shape[1] != self.d_model:
+            raise ValueError(f"x width {arr.shape[1]} != d_model={self.d_model}")
+        return arr + (arr - self.mu[layer][None, :]) @ self.W[layer] + self.b[layer][None, :]
+
+
+def fit_tuned_lens(
+    h: ModelHandle,
+    train_texts: Sequence[str],
+    *,
+    ridge_alpha: float = 1.0,
+    skip_bos: bool = True,
+) -> TunedLensWeights:
+    """Fit exact closed-form ridge Tuned Lens translators ``T_L(h) = h + (h - mu_L) W_L + b_L`` on ``train_texts``."""
+    if isinstance(ridge_alpha, bool) or not (
+        isinstance(ridge_alpha, (int, float, np.integer, np.floating)) and math.isfinite(ridge_alpha) and float(ridge_alpha) > 0.0
+    ):
+        raise ValueError(f"ridge_alpha must be a positive finite float, got {ridge_alpha!r}")
+    if isinstance(train_texts, (str, bytes)):
+        raise TypeError("train_texts must be a sequence of strings, not a bare string")
+    tr_txts = [t for t in train_texts if isinstance(t, str) and t.strip()]
+    if not tr_txts:
+        raise ValueError("fit_tuned_lens requires at least one non-empty train text")
+
+    alpha_f = float(ridge_alpha)
+    res_tr, _, tr_counts = _capture_next_token_residuals_np(h, tr_txts, skip_bos=bool(skip_bos))
+    n_tok = int(sum(tr_counts))
+    H_final = res_tr[-1]
+    mean_final = H_final.mean(axis=0)
+    Y_final_c = H_final - mean_final[None, :]
+
+    Ws: list[np.ndarray] = []
+    bs: list[np.ndarray] = []
+    mus: list[np.ndarray] = []
+    last_l = h.n_layers - 1
+
+    for L in range(h.n_layers):
+        H_L = res_tr[L]
+        mu_L = H_L.mean(axis=0)
+        if L == last_l:
+            W_L = np.zeros((h.d_model, h.d_model), dtype=np.float64)
+            b_L = np.zeros(h.d_model, dtype=np.float64)
+        else:
+            X_c = H_L - mu_L[None, :]
+            b_L = mean_final - mu_L
+            Delta_c = Y_final_c - X_c
+            W_L = _ridge_solve_f64(X_c, Delta_c, alpha_f)
+        Ws.append(W_L)
+        bs.append(b_L)
+        mus.append(mu_L)
+
+    return TunedLensWeights(
+        model=h.name,
+        family=h.family,
+        n_layers=h.n_layers,
+        d_model=h.d_model,
+        ridge_alpha=alpha_f,
+        skip_bos=bool(skip_bos),
+        n_train_passages=len(tr_txts),
+        n_train_tokens=n_tok,
+        train_split_sha256=_texts_sha256(tr_txts),
+        W=Ws,
+        b=bs,
+        mu=mus,
+    )
+
+
+@dataclass(frozen=True)
+class TunedLensLayerStats:
+    """Held-out raw logit lens vs closed-form Tuned Lens evaluation for one decoder layer."""
+
+    layer: int
+    raw_kl_to_final: float
+    tuned_kl_to_final: float
+    kl_reduction: float
+    kl_reduction_ci_95: tuple[float, float]
+    raw_nll: float
+    tuned_nll: float
+    raw_top1_agree: float
+    tuned_top1_agree: float
+    translator_frob_norm: float
+    rank_kl_reduction: int | None
+    p_kl_reduction: float | None
+    p_kl_reduction_holm: float | None
+
+
+@dataclass(frozen=True)
+class TunedLensResult:
+    """Train/eval closed-form Tuned Lens evaluation with paired bootstrap CIs and row-shuffled target nulls."""
+
+    model: str
+    family: str
+    dtype: str
+    geometry_mode: str
+    n_layers: int
+    d_model: int
+    ridge_alpha: float
+    skip_bos: bool
+    chunk_rows: int
+    n_train_passages: int
+    n_train_tokens: int
+    n_eval_passages: int
+    n_eval_tokens: int
+    train_split_sha256: str
+    eval_split_sha256: str
+    n_perm: int
+    seed: int
+    layers: list[TunedLensLayerStats]
+    mean_kl_reduction: float
+    warnings: list[str]
+    caveat: str
+
+    def to_dict(self) -> dict[str, Any]:
+        d = json_safe(asdict(self))
+        d["kind"] = "geometry"
+        return d
+
+
+def _score_lens_chunked(
+    h: ModelHandle,
+    hs_eval: np.ndarray,
+    lp_final_chunks: list[torch.Tensor],
+    top_final_chunks: list[torch.Tensor],
+    nxt_ids: torch.Tensor,
+    chunk_rows: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Stream unembedding of ``hs_eval[N, d]`` -> ``(per_tok_kl, per_tok_nll, per_tok_agree)`` float64 arrays."""
+    n = int(hs_eval.shape[0])
+    kl_out = np.empty(n, dtype=np.float64)
+    nll_out = np.empty(n, dtype=np.float64)
+    ag_out = np.empty(n, dtype=np.float64)
+    p_dev = next(h.model.parameters())
+    hs_t = torch.from_numpy(hs_eval).to(device=p_dev.device, dtype=p_dev.dtype)
+
+    for c_idx, r0 in enumerate(range(0, n, chunk_rows)):
+        r1 = min(r0 + chunk_rows, n)
+        lp = torch.log_softmax(unembed_rows(h, hs_t[r0:r1]), dim=-1)
+        lp_fin = lp_final_chunks[c_idx]
+        top_fin = top_final_chunks[c_idx]
+        nxt_c = nxt_ids[r0:r1]
+        kl_out[r0:r1] = kl_rows(lp_fin, lp).double().cpu().numpy()
+        nll_out[r0:r1] = (-lp.gather(-1, nxt_c[:, None])[:, 0]).double().cpu().numpy()
+        ag_out[r0:r1] = (lp.argmax(dim=-1) == top_fin).double().cpu().numpy()
+    return kl_out, nll_out, ag_out
+
+
+def _score_kl_only_chunked(
+    h: ModelHandle,
+    hs_eval: np.ndarray,
+    lp_final_chunks: list[torch.Tensor],
+    chunk_rows: int,
+) -> float:
+    n = int(hs_eval.shape[0])
+    p_dev = next(h.model.parameters())
+    hs_t = torch.from_numpy(hs_eval).to(device=p_dev.device, dtype=p_dev.dtype)
+    tot = 0.0
+    for c_idx, r0 in enumerate(range(0, n, chunk_rows)):
+        r1 = min(r0 + chunk_rows, n)
+        lp = torch.log_softmax(unembed_rows(h, hs_t[r0:r1]), dim=-1)
+        tot += float(kl_rows(lp_final_chunks[c_idx], lp).double().sum())
+    return tot / float(n)
+
+
+def _group_prompt_means(values: np.ndarray, counts: Sequence[int]) -> np.ndarray:
+    out: list[float] = []
+    off = 0
+    for c in counts:
+        out.append(float(values[off : off + c].mean()))
+        off += c
+    return np.asarray(out, dtype=np.float64)
+
+
+def evaluate_tuned_lens(
+    h: ModelHandle,
+    *,
+    train_texts: Sequence[str] | None = None,
+    eval_texts: Sequence[str] | None = None,
+    ridge_alpha: float = 1.0,
+    n_perm: int = 19,
+    seed: int = 0,
+    skip_bos: bool = True,
+    chunk_rows: int = UNEMBED_ROW_CHUNK,
+) -> TunedLensResult:
+    """Fit closed-form ridge Tuned Lens strictly on TRAIN and evaluate against raw logit lens on disjoint EVAL.
+
+    Default splits use :func:`calibration_passages` (TRAIN) vs :func:`heldout_passages` (EVAL) with zero overlap.
+    Reports per-layer raw vs tuned KL to final, NLL, top-1 agreement, paired prompt-level 95% bootstrap CIs on
+    ``raw_kl - tuned_kl``, and row-shuffled target permutation nulls with Holm-Bonferroni FWER adjustment.
+    """
+    cr = _check_chunk_rows(chunk_rows)
+    if isinstance(ridge_alpha, bool) or not (
+        isinstance(ridge_alpha, (int, float, np.integer, np.floating)) and math.isfinite(ridge_alpha) and float(ridge_alpha) > 0.0
+    ):
+        raise ValueError(f"ridge_alpha must be a positive finite float, got {ridge_alpha!r}")
+    if isinstance(n_perm, bool) or not isinstance(n_perm, (int, np.integer)) or int(n_perm) < 0:
+        raise ValueError(f"n_perm must be an integer >= 0, got {n_perm!r}")
+    if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+
+    tr_txts = (
+        calibration_passages(12)
+        if train_texts is None
+        else [t for t in train_texts if isinstance(t, str) and t.strip()]
+    )
+    ev_txts = (
+        heldout_passages(0, max_chars=100)[:8]
+        if eval_texts is None
+        else [t for t in eval_texts if isinstance(t, str) and t.strip()]
+    )
+    if not tr_txts:
+        raise ValueError("evaluate_tuned_lens requires at least one non-empty train text")
+    if not ev_txts:
+        raise ValueError("evaluate_tuned_lens requires at least one non-empty eval text")
+
+    alpha_f = float(ridge_alpha)
+    np_i = int(n_perm)
+    seed_i = int(seed)
+    warnings: list[str] = []
+    if set(tr_txts) & set(ev_txts):
+        warnings.append("Train and eval texts overlap; use disjoint splits for unbiased held-out Tuned Lens scoring.")
+
+    # Stage 1: Fit translators strictly on TRAIN (separate forwards, zero eval leakage)
+    res_tr, _, tr_counts = _capture_next_token_residuals_np(h, tr_txts, skip_bos=bool(skip_bos))
+    n_tr_tok = int(sum(tr_counts))
+    H_fin_tr = res_tr[-1]
+    mean_fin_tr = H_fin_tr.mean(axis=0)
+    Y_fin_tr_c = H_fin_tr - mean_fin_tr[None, :]
+    train_sha = _texts_sha256(tr_txts)
+
+    # Precompute per-layer ridge operators on TRAIN (reused identically for real fit and permutation nulls!)
+    n_layers = h.n_layers
+    last_l = n_layers - 1
+    d = h.d_model
+    Ws: list[np.ndarray] = []
+    bs: list[np.ndarray] = []
+    mus: list[np.ndarray] = []
+    # Dual/primal precomputed solvers for fast exact permutation refits
+    dual_inv_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}  # L -> (X_c, (X_c X_c^T + alpha I)^{-1})
+    primal_op_cache: dict[int, tuple[np.ndarray, np.ndarray]] = {}  # L -> (X_c, (X_c^T X_c + alpha I)^{-1} X_c^T)
+
+    for L in range(n_layers):
+        H_L = res_tr[L]
+        mu_L = H_L.mean(axis=0)
+        mus.append(mu_L)
+        if L == last_l:
+            Ws.append(np.zeros((d, d), dtype=np.float64))
+            bs.append(np.zeros(d, dtype=np.float64))
+            continue
+        X_c = H_L - mu_L[None, :]
+        b_L = mean_fin_tr - mu_L
+        Delta_c = Y_fin_tr_c - X_c
+        bs.append(b_L)
+        if n_tr_tok < d:
+            gram = X_c @ X_c.T
+            gram[np.diag_indices(n_tr_tok)] += alpha_f
+            try:
+                gram_inv = np.linalg.solve(gram, np.eye(n_tr_tok, dtype=np.float64))
+            except np.linalg.LinAlgError:
+                gram_inv = np.linalg.pinv(gram)
+            W_L = X_c.T @ (gram_inv @ Delta_c)
+            dual_inv_cache[L] = (X_c, gram_inv)
+        else:
+            cov = X_c.T @ X_c
+            cov[np.diag_indices(d)] += alpha_f
+            try:
+                op = np.linalg.solve(cov, X_c.T)
+            except np.linalg.LinAlgError:
+                op = np.linalg.lstsq(cov, X_c.T, rcond=None)[0]
+            W_L = op @ Delta_c
+            primal_op_cache[L] = (X_c, op)
+        Ws.append(W_L)
+
+    # Stage 2: Disjoint EVAL capture & chunked unembedding
+    res_ev, nxt_ev_np, ev_counts = _capture_next_token_residuals_np(h, ev_txts, skip_bos=bool(skip_bos))
+    n_ev_tok = int(sum(ev_counts))
+    eval_sha = _texts_sha256(ev_txts)
+    nxt_ev = torch.from_numpy(nxt_ev_np).long()
+
+    # Precompute final-layer log-probs in chunks once
+    p_dev = next(h.model.parameters())
+    fin_ev_t = torch.from_numpy(res_ev[last_l]).to(device=p_dev.device, dtype=p_dev.dtype)
+    lp_final_chunks: list[torch.Tensor] = []
+    top_final_chunks: list[torch.Tensor] = []
+    for r0 in range(0, n_ev_tok, cr):
+        r1 = min(r0 + cr, n_ev_tok)
+        lp_f = torch.log_softmax(unembed_rows(h, fin_ev_t[r0:r1]), dim=-1)
+        lp_final_chunks.append(lp_f)
+        top_final_chunks.append(lp_f.argmax(dim=-1))
+
+    ss = np.random.SeedSequence(seed_i)
+    s_perm, *s_boots = ss.spawn(1 + n_layers)
+    rng_perm = np.random.default_rng(s_perm)
+    perms = [rng_perm.permutation(n_tr_tok) for _ in range(np_i)]
+
+    raw_layer_data: list[dict[str, Any]] = []
+    inter_layers: list[int] = []
+    inter_ps: list[float] = []
+
+    for L in range(n_layers):
+        H_ev = res_ev[L]
+        if L == last_l:
+            raw_kl = np.zeros(n_ev_tok, dtype=np.float64)
+            tuned_kl = np.zeros(n_ev_tok, dtype=np.float64)
+            _, raw_nll_arr, _ = _score_lens_chunked(h, H_ev, lp_final_chunks, top_final_chunks, nxt_ev, cr)
+            tuned_nll_arr = raw_nll_arr
+            raw_ag_arr = np.ones(n_ev_tok, dtype=np.float64)
+            tuned_ag_arr = np.ones(n_ev_tok, dtype=np.float64)
+            frob = 0.0
+            rank_p: int | None = None
+            p_val: float | None = None
+        else:
+            raw_kl, raw_nll_arr, raw_ag_arr = _score_lens_chunked(h, H_ev, lp_final_chunks, top_final_chunks, nxt_ev, cr)
+            H_ev_c = H_ev - mus[L][None, :]
+            H_tuned = H_ev + H_ev_c @ Ws[L] + bs[L][None, :]
+            tuned_kl, tuned_nll_arr, tuned_ag_arr = _score_lens_chunked(
+                h, H_tuned, lp_final_chunks, top_final_chunks, nxt_ev, cr
+            )
+            frob = float(np.linalg.norm(Ws[L], ord="fro"))
+
+            obs_red = float(raw_kl.mean() - tuned_kl.mean())
+            if np_i > 0:
+                null_reds: list[float] = []
+                raw_kl_mean = float(raw_kl.mean())
+                if L in dual_inv_cache:
+                    X_c, gram_inv = dual_inv_cache[L]
+                    # Precompute H_ev_c @ X_c^T @ gram_inv -> [N_ev, N_tr] once per layer!
+                    eval_dual_proj = (H_ev_c @ X_c.T) @ gram_inv
+                    for perm in perms:
+                        Delta_c_p = Y_fin_tr_c[perm] - X_c
+                        H_null = H_ev + eval_dual_proj @ Delta_c_p + bs[L][None, :]
+                        null_kl = _score_kl_only_chunked(h, H_null, lp_final_chunks, cr)
+                        null_reds.append(raw_kl_mean - null_kl)
+                else:
+                    X_c, op = primal_op_cache[L]
+                    for perm in perms:
+                        Delta_c_p = Y_fin_tr_c[perm] - X_c
+                        W_p = op @ Delta_c_p
+                        H_null = H_ev + H_ev_c @ W_p + bs[L][None, :]
+                        null_kl = _score_kl_only_chunked(h, H_null, lp_final_chunks, cr)
+                        null_reds.append(raw_kl_mean - null_kl)
+                r_l, p_l = empirical_p_upper(obs_red, null_reds)
+                rank_p, p_val = int(r_l), float(p_l)
+                inter_layers.append(L)
+                inter_ps.append(float(p_l))
+            else:
+                rank_p = p_val = None
+
+        prompt_reds = _group_prompt_means(raw_kl - tuned_kl, ev_counts)
+        ci_l = bootstrap_ci(prompt_reds, seed=int(s_boots[L].generate_state(1)[0]))
+        r_kl_m = float(raw_kl.mean())
+        t_kl_m = float(tuned_kl.mean())
+        red_m = r_kl_m - t_kl_m
+        r_nll_m = float(raw_nll_arr.mean())
+        t_nll_m = float(tuned_nll_arr.mean())
+        r_ag_m = float(raw_ag_arr.mean())
+        t_ag_m = float(tuned_ag_arr.mean())
+        _check_finite(r_kl_m, t_kl_m, red_m, r_nll_m, t_nll_m, r_ag_m, t_ag_m, frob)
+
+        raw_layer_data.append({
+            "layer": L,
+            "raw_kl_to_final": r_kl_m,
+            "tuned_kl_to_final": t_kl_m,
+            "kl_reduction": red_m,
+            "kl_reduction_ci_95": ci_l,
+            "raw_nll": r_nll_m,
+            "tuned_nll": t_nll_m,
+            "raw_top1_agree": r_ag_m,
+            "tuned_top1_agree": t_ag_m,
+            "translator_frob_norm": frob,
+            "rank_kl_reduction": rank_p,
+            "p_kl_reduction": p_val,
+        })
+
+    holm_map: dict[int, float] = {}
+    if inter_ps:
+        for L, hp in zip(inter_layers, holm_bonferroni(inter_ps)):
+            holm_map[L] = float(hp)
+
+    layer_stats = [
+        TunedLensLayerStats(**row, p_kl_reduction_holm=holm_map.get(row["layer"]))
+        for row in raw_layer_data
+    ]
+    inter_reds = [ls.kl_reduction for ls in layer_stats[:-1]]
+    mean_red = float(np.mean(inter_reds)) if inter_reds else 0.0
+
+    caveat = (
+        f"Closed-form ridge Tuned Lens (alpha={alpha_f:g}) on {h.name} ({h.dtype}): fit strictly on "
+        f"{len(tr_txts)} TRAIN passage(s) ({n_tr_tok} tokens) and scored on {len(ev_txts)} disjoint EVAL passage(s) "
+        f"({n_ev_tok} tokens). Mean intermediate-layer KL reduction = {mean_red:+.4g} nats ({np_i} row-shuffled target "
+        f"permutations, Holm-Bonferroni adjusted). {EXPLORATORY}"
+    )
+
+    return TunedLensResult(
+        model=h.name,
+        family=h.family,
+        dtype=str(h.dtype).replace("torch.", ""),
+        geometry_mode="tuned_lens",
+        n_layers=n_layers,
+        d_model=d,
+        ridge_alpha=alpha_f,
+        skip_bos=bool(skip_bos),
+        chunk_rows=cr,
+        n_train_passages=len(tr_txts),
+        n_train_tokens=n_tr_tok,
+        n_eval_passages=len(ev_txts),
+        n_eval_tokens=n_ev_tok,
+        train_split_sha256=train_sha,
+        eval_split_sha256=eval_sha,
+        n_perm=np_i,
+        seed=seed_i,
+        layers=layer_stats,
+        mean_kl_reduction=mean_red,
         warnings=warnings,
         caveat=caveat,
     )
