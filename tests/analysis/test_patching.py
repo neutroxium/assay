@@ -953,3 +953,87 @@ def test_circuit_collapsed_null_pool_warning_and_unique_count():
     assert d["null_circuit_capacity"] == 3
     json.dumps(d, allow_nan=False)
 
+
+@pytest.mark.parametrize(
+    ("family", "extra"),
+    (
+        ("gemma2", {"final_logit_softcapping": None}),
+        ("gemma3", {}),
+        ("olmo", {}),
+    ),
+)
+def test_dla_post_norm_exact_linearization_float64(family: str, extra: dict):
+    """Post-norm families (gemma2, gemma3, olmo2) reconstruct residual < 1e-12 and logit diff < 1e-5 in float64."""
+    h = tiny_model(family, n_layers=2, d_model=64, d_mlp=128, dtype="float64", **extra)
+    preset = get_patching_preset("ioi")
+    res = direct_logit_attribution(
+        h,
+        preset["clean_prompts"][:3],
+        preset["targets"][:3],
+        preset["foils"][:3],
+    )
+    assert res.has_post_attn_norm is True and res.has_post_mlp_norm is True
+    assert res.residual_reconstruction_max_abs_err < 1e-12, (family, res.residual_reconstruction_max_abs_err)
+    assert res.reconstruction_max_abs_err < 1e-5, (family, res.reconstruction_max_abs_err)
+    assert any("frozen-norm linearization" in w for w in res.warnings)
+    json.dumps(res.to_dict(), allow_nan=False)
+
+    # Also verify Gemma2 with default softcap=30.0 still keeps exact < 1e-12 residual reconstruction
+    if family == "gemma2":
+        h_cap = tiny_model("gemma2", n_layers=2, d_model=64, d_mlp=128, dtype="float64")
+        r_cap = direct_logit_attribution(h_cap, preset["clean_prompts"][:3], preset["targets"][:3], preset["foils"][:3])
+        assert r_cap.residual_reconstruction_max_abs_err < 1e-12
+        assert any("final_logit_softcapping" in w for w in r_cap.warnings)
+
+
+def test_dla_olmo_v1_final_norm_eps_and_indexed_lm_head(monkeypatch):
+    """OLMo v1 resolves exact eps=1e-5 (not 1e-6) and DLA indexes only unique target/foil lm_head rows."""
+    import transformers as tf
+
+    from assay.analysis.patching import _resolve_norm_eps
+    from assay.core.model import wrap_model
+    from assay.core.testing import ByteTokenizer
+
+    cfg = tf.OlmoConfig(
+        vocab_size=ByteTokenizer.vocab_size,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=4,
+        max_position_embeddings=128,
+        pad_token_id=0,
+        bos_token_id=1,
+        eos_token_id=2,
+        tie_word_embeddings=False,
+    )
+    torch.manual_seed(0)
+    model = tf.OlmoForCausalLM(cfg).double().eval()
+    h = wrap_model(model, ByteTokenizer(), name="tiny-olmo-v1", family="olmo")
+
+    fn = h.adapter.final_norm()
+    assert not hasattr(fn, "eps") and not hasattr(fn, "variance_epsilon")
+    assert _resolve_norm_eps(fn, h.adapter.text_config) == pytest.approx(1e-5, abs=0.0)
+
+    preset = get_patching_preset("factual")
+    res = direct_logit_attribution(h, preset["clean_prompts"][:3], preset["targets"][:3], preset["foils"][:3])
+    assert res.has_post_attn_norm is False and res.has_post_mlp_norm is False
+    assert res.residual_reconstruction_max_abs_err < 1e-12
+    assert res.reconstruction_max_abs_err < 1e-5
+
+    # Verify DLA only indexes unique target/foil rows of lm_head.weight instead of converting full [vocab, d_model]
+    h_q = tiny_model("qwen3", n_layers=2, d_model=32, d_mlp=64, dtype="float32")
+    selected_lens: list[int] = []
+    orig_index_select = torch.Tensor.index_select
+    lm_w = h_q.adapter.lm_head().weight
+
+    def spy_index_select(self, dim, index):
+        if self.data_ptr() == lm_w.data_ptr() and dim == 0:
+            selected_lens.append(int(index.numel()))
+        return orig_index_select(self, dim, index)
+
+    monkeypatch.setattr(torch.Tensor, "index_select", spy_index_select)
+    r_q = direct_logit_attribution(h_q, ["2 + 2 =", "3 + 3 ="], [" 4", " 4"], [" 5", " 5"])
+    assert selected_lens == [2], f"expected indexing exactly 2 unique lm_head rows, got {selected_lens}"
+    assert r_q.residual_reconstruction_max_abs_err < 1e-5
+

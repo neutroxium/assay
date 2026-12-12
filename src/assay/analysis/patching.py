@@ -548,21 +548,66 @@ def _needs_unpadded_single_batches(h: ModelHandle, prompts: Sequence[str]) -> bo
     return len(lens) > 1
 
 
+def _resolve_norm_eps(norm_mod: Any, config: Any | None = None) -> float:
+    """Resolve exact normalization epsilon across RMSNorm/LayerNorm variants (including OLMo v1's OlmoLayerNorm)."""
+    for attr in ("variance_epsilon", "eps", "layer_norm_eps", "rms_norm_eps"):
+        val = getattr(norm_mod, attr, None)
+        if val is not None and not isinstance(val, bool):
+            return float(val)
+    is_ln = _is_layernorm(norm_mod)
+    if config is not None:
+        cfg_attrs = (
+            ("layer_norm_eps", "layer_norm_epsilon", "norm_eps", "eps")
+            if is_ln
+            else ("rms_norm_eps", "norm_eps", "eps")
+        )
+        for attr in cfg_attrs:
+            val = getattr(config, attr, None)
+            if val is not None and not isinstance(val, bool):
+                return float(val)
+    # PyTorch nn.LayerNorm / F.layer_norm / OlmoLayerNorm default to 1e-5; RMSNorm defaults to 1e-6.
+    return 1e-5 if is_ln else 1e-6
+
+
+def _rmsnorm_effective_weight(
+    norm_mod: Any,
+    d_model: int,
+    eps: float,
+    fallback_device: torch.device,
+) -> torch.Tensor:
+    """Detect 1-centered (``w``) vs 0-centered (``1 + w``, Gemma/Qwen3.5) RMSNorm gain in float64."""
+    w = getattr(norm_mod, "weight", None)
+    if w is None:
+        return torch.ones(d_model, dtype=torch.float64)
+    w64 = w.detach().double().cpu()
+    p = next(norm_mod.parameters(), None)
+    dev = p.device if p is not None else fallback_device
+    p_dt = p.dtype if p is not None else torch.float32
+    with torch.no_grad():
+        probe = norm_mod(torch.ones(1, d_model, dtype=p_dt, device=dev))[0].detach().double().cpu()
+    probe_gain = probe * math.sqrt(1.0 + eps)
+    err_w = float((probe_gain - w64).abs().max())
+    err_1pw = float((probe_gain - (1.0 + w64)).abs().max())
+    return (1.0 + w64) if err_1pw < err_w else w64
+
+
 def _final_norm_linear_operator(
     h: ModelHandle,
     r_final: torch.Tensor,
     u_diff: torch.Tensor,
+    *,
+    w_eff_cache: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, float]:
     """Exact linear read vector ``v_eff`` and bias term at ``r_final`` such that
     ``r_final @ v_eff + bias_term == final_norm(r_final) @ u_diff`` (in float64).
 
-    Handles LayerNorm (centered gain + bias), standard 1-centered RMSNorm (``w``), and Gemma/Qwen3.5
-    0-centered RMSNorm (``1 + w``).
+    Handles LayerNorm (centered gain + bias, including OLMo v1's ``OlmoLayerNorm``), standard 1-centered RMSNorm
+    (``w``), and Gemma/Qwen3.5 0-centered RMSNorm (``1 + w``).
     """
     fn = h.adapter.final_norm()
     r64 = r_final.detach().double().cpu()
     u64 = u_diff.detach().double().cpu()
-    eps = float(getattr(fn, "variance_epsilon", getattr(fn, "eps", 1e-6)) or 0.0)
+    eps = _resolve_norm_eps(fn, h.adapter.text_config)
 
     if _is_layernorm(fn):
         w = getattr(fn, "weight", None)
@@ -577,25 +622,60 @@ def _final_norm_linear_operator(
         bias_term = float((b64 * u64).sum())
         return v_eff, bias_term
 
-    # RMSNorm: detect 1-centered (w) vs 0-centered (1 + w) while keeping exact float64 weight precision
-    w = getattr(fn, "weight", None)
-    if w is None:
-        w_eff = torch.ones_like(r64)
-    else:
-        w64 = w.detach().double().cpu()
-        p = next(fn.parameters(), None)
-        dev = p.device if p is not None else h.device
-        p_dt = p.dtype if p is not None else torch.float32
-        with torch.no_grad():
-            probe = fn(torch.ones(1, h.d_model, dtype=p_dt, device=dev))[0].detach().double().cpu()
-        probe_gain = probe * math.sqrt(1.0 + eps)
-        err_w = float((probe_gain - w64).abs().max())
-        err_1pw = float((probe_gain - (1.0 + w64)).abs().max())
-        w_eff = (1.0 + w64) if err_1pw < err_w else w64
-
+    w_eff = (
+        w_eff_cache
+        if w_eff_cache is not None
+        else _rmsnorm_effective_weight(fn, h.d_model, eps, h.device)
+    )
     inv_rms = 1.0 / math.sqrt(float((r64 * r64).mean()) + eps)
     v_eff = (w_eff * inv_rms) * u64
     return v_eff, 0.0
+
+
+def _linearize_post_attn_norm(
+    norm_mod: Any,
+    attn_out: torch.Tensor,
+    *,
+    d_model: int,
+    config: Any | None,
+    fallback_device: torch.device,
+    actual_out: torch.Tensor | None = None,
+    w_eff_cache: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, bool, torch.Tensor | None]:
+    """Freeze a post-attention norm's linear operator at ``attn_out`` so head writes sum to ``norm(attn_out)``.
+
+    Returns ``(scale, is_layernorm, bias_vec)``:
+      - RMSNorm: each component ``c`` maps to ``scale * c`` (``bias_vec=None``).
+      - LayerNorm: each component ``c`` maps to ``scale * (c - c.mean())``, with ``bias_vec`` added to bias.
+    """
+    eps = _resolve_norm_eps(norm_mod, config)
+    if _is_layernorm(norm_mod):
+        w = getattr(norm_mod, "weight", None)
+        b = getattr(norm_mod, "bias", None)
+        w64 = w.detach().double().cpu() if w is not None else torch.ones(d_model, dtype=torch.float64)
+        b64 = b.detach().double().cpu() if b is not None else None
+        mean_x = attn_out.mean()
+        var_x = ((attn_out - mean_x) ** 2).mean()
+        inv_std = 1.0 / math.sqrt(float(var_x) + eps)
+        scale = w64 * inv_std
+        return scale, True, b64
+
+    w_eff = (
+        w_eff_cache
+        if w_eff_cache is not None
+        else _rmsnorm_effective_weight(norm_mod, d_model, eps, fallback_device)
+    )
+    inv_rms = 1.0 / math.sqrt(float((attn_out * attn_out).mean()) + eps)
+    scale = w_eff * inv_rms
+    if actual_out is not None:
+        pred = scale * attn_out
+        ref_mag = max(1.0, float(actual_out.abs().max()))
+        if float((actual_out - pred).abs().max()) <= 1e-3 * ref_mag:
+            # Match HF's internal float32 RMSNorm cast cleanly on non-tiny coordinates so residual sums to < 1e-12.
+            thr = 1e-5 * max(1.0, float(attn_out.abs().max()))
+            safe = attn_out.abs() > thr
+            scale = torch.where(safe, actual_out / torch.where(safe, attn_out, torch.ones_like(attn_out)), scale)
+    return scale, False, None
 
 
 # ============================================================================ Direct Logit Attribution (DLA)
@@ -691,16 +771,39 @@ def direct_logit_attribution(
     n_heads = h.n_heads
     n_prompts = len(prompt_list)
 
-    # Pre-cache unembedding weights and attention output weights in float64 on CPU
-    W_U = h.adapter.lm_head().weight.detach().double().cpu()
-    b_U_raw = getattr(h.adapter.lm_head(), "bias", None)
-    b_U = b_U_raw.detach().double().cpu() if b_U_raw is not None else None
+    # Index ONLY the unique target/foil unembedding rows (avoids converting full [vocab, d_model] to float64 on GPU)
+    unique_ids = sorted(set(resolved.target_ids) | set(resolved.foil_ids))
+    id_to_row = {tid: idx for idx, tid in enumerate(unique_ids)}
+    lm_head_mod = h.adapter.lm_head()
+    lm_w = lm_head_mod.weight
+    idx_t = torch.tensor(unique_ids, dtype=torch.long, device=lm_w.device)
+    W_U_sub = lm_w.detach().index_select(0, idx_t).double().cpu()
+    b_U_raw = getattr(lm_head_mod, "bias", None)
+    b_U_sub = b_U_raw.detach().index_select(0, idx_t).double().cpu() if b_U_raw is not None else None
+
+    fn_mod = h.adapter.final_norm()
+    fn_w_eff: torch.Tensor | None = (
+        None
+        if _is_layernorm(fn_mod)
+        else _rmsnorm_effective_weight(fn_mod, h.d_model, _resolve_norm_eps(fn_mod, h.adapter.text_config), h.device)
+    )
+
     W_o_heads: dict[int, list[torch.Tensor]] = {}
     b_o_map: dict[int, torch.Tensor | None] = {}
+    post_attn_norms: dict[int, Any] = {}
+    post_attn_w_eff: dict[int, torch.Tensor | None] = {}
     for L in attn_layers:
         W_o_heads[L] = [h.w_o_head(L, hd).detach().double().cpu() for hd in range(n_heads)]
         bo = h.adapter.b_o(L)
         b_o_map[L] = bo.detach().double().cpu() if bo is not None else None
+        pan = h.adapter.post_attn_norm(L)
+        if pan is not None:
+            post_attn_norms[L] = pan
+            post_attn_w_eff[L] = (
+                None
+                if _is_layernorm(pan)
+                else _rmsnorm_effective_weight(pan, h.d_model, _resolve_norm_eps(pan, h.adapter.text_config), h.device)
+            )
 
     head_sum = np.zeros((n_layers, n_heads), dtype=np.float64)
     mlp_sum = np.zeros(n_layers, dtype=np.float64)
@@ -726,6 +829,7 @@ def direct_logit_attribution(
         dict[int, torch.Tensor],
         dict[int, torch.Tensor],
         dict[int, torch.Tensor],
+        dict[int, torch.Tensor],
         torch.Tensor,
     ]:
         batch = h.model_inputs(sub_prompts)
@@ -736,6 +840,7 @@ def direct_logit_attribution(
 
         cap_embed: list[torch.Tensor] = []
         cap_z: dict[int, torch.Tensor] = {}
+        cap_post_attn: dict[int, torch.Tensor] = {}
         cap_mlp: dict[int, torch.Tensor] = {}
         cap_lin_in: dict[int, torch.Tensor] = {}
         cap_lin_out: dict[int, torch.Tensor] = {}
@@ -760,6 +865,13 @@ def direct_logit_attribution(
                 if args:
                     x_last = _extract_last(args[0])  # [B, nh * hd]
                     cap_z[L] = x_last.reshape(B, nh, hd)
+
+            return fn
+
+        def _mk_post_attn(L: int):
+            def fn(module, args, output):
+                out = output[0] if isinstance(output, tuple) else output
+                cap_post_attn[L] = _extract_last(out)
 
             return fn
 
@@ -798,10 +910,14 @@ def direct_logit_attribution(
                     nh_L = h.adapter.n_heads(L)
                     hd_L = h.adapter.head_dim(L)
                     handles.append(h.adapter.o_proj(L).register_forward_pre_hook(_mk_oproj_pre(L, nh_L, hd_L)))
+                    if L in post_attn_norms:
+                        handles.append(post_attn_norms[L].register_forward_hook(_mk_post_attn(L)))
                 else:
                     handles.append(h.adapter.layer(L).register_forward_pre_hook(_mk_layer_pre(L)))
                     handles.append(h.adapter.layer(L).register_forward_hook(_mk_layer_post(L)))
-                handles.append(h.adapter.mlp(L).register_forward_hook(_mk_mlp_post(L)))
+                # Capture post-normed MLP output when post_mlp_norm exists (Gemma2/3, OLMo2/3, Ouro)
+                mlp_out_mod = h.adapter.post_mlp_norm(L) or h.adapter.mlp(L)
+                handles.append(mlp_out_mod.register_forward_hook(_mk_mlp_post(L)))
             handles.append(h.adapter.final_norm().register_forward_pre_hook(_mk_fn_pre()))
 
             with suspended(h), torch.no_grad():
@@ -810,20 +926,33 @@ def direct_logit_attribution(
             for hd_h in handles:
                 hd_h.remove()
 
-        return cap_embed[0], cap_r_final[0], cap_z, cap_mlp, cap_lin_in, cap_lin_out, logits[ar, last_pos]
+        return (
+            cap_embed[0],
+            cap_r_final[0],
+            cap_z,
+            cap_post_attn,
+            cap_mlp,
+            cap_lin_in,
+            cap_lin_out,
+            logits[ar, last_pos],
+        )
 
     for idxs in chunks:
         sub_prompts = [prompt_list[i] for i in idxs]
-        r0_batch, rf_batch, cap_z, cap_mlp, cap_lin_in, cap_lin_out, logits_last = _capture_chunk(sub_prompts)
+        r0_batch, rf_batch, cap_z, cap_post_attn, cap_mlp, cap_lin_in, cap_lin_out, logits_last = _capture_chunk(
+            sub_prompts
+        )
 
         for b_i, orig_i in enumerate(idxs):
             tid = resolved.target_ids[orig_i]
             fid = resolved.foil_ids[orig_i]
             exact_ld = float(logits_last[b_i, tid] - logits_last[b_i, fid])
-            u_diff = W_U[tid] - W_U[fid]
+            u_diff = W_U_sub[id_to_row[tid]] - W_U_sub[id_to_row[fid]]
             rf = rf_batch[b_i]
-            v_eff, norm_bias_term = _final_norm_linear_operator(h, rf, u_diff)
-            lm_bias_term = float(b_U[tid] - b_U[fid]) if b_U is not None else 0.0
+            v_eff, norm_bias_term = _final_norm_linear_operator(h, rf, u_diff, w_eff_cache=fn_w_eff)
+            lm_bias_term = (
+                float(b_U_sub[id_to_row[tid]] - b_U_sub[id_to_row[fid]]) if b_U_sub is not None else 0.0
+            )
 
             r_recon = r0_batch[b_i].clone()
             e_attr = float((r0_batch[b_i] * v_eff).sum())
@@ -834,18 +963,49 @@ def direct_logit_attribution(
             for L in range(n_layers):
                 if L in cap_z:
                     z_L = cap_z[L][b_i]  # [nh, hd]
-                    for hd_idx in range(n_heads):
-                        c_hd = z_L[hd_idx] @ W_o_heads[L][hd_idx].t()  # [d_model]
-                        r_recon = r_recon + c_hd
-                        val = float((c_hd * v_eff).sum())
-                        head_sum[L, hd_idx] += val
-                        recon_ld += val
+                    raw_heads = [z_L[hd_idx] @ W_o_heads[L][hd_idx].t() for hd_idx in range(n_heads)]
                     bo = b_o_map[L]
-                    if bo is not None:
-                        r_recon = r_recon + bo
-                        bo_val = float((bo * v_eff).sum())
-                        b_attr += bo_val
-                        recon_ld += bo_val
+                    if L in post_attn_norms:
+                        attn_out_L = torch.stack(raw_heads, dim=0).sum(dim=0)
+                        if bo is not None:
+                            attn_out_L = attn_out_L + bo
+                        scale_L, is_ln_L, pan_bias_L = _linearize_post_attn_norm(
+                            post_attn_norms[L],
+                            attn_out_L,
+                            d_model=h.d_model,
+                            config=h.adapter.text_config,
+                            fallback_device=h.device,
+                            actual_out=cap_post_attn[L][b_i] if L in cap_post_attn else None,
+                            w_eff_cache=post_attn_w_eff[L],
+                        )
+                        for hd_idx, raw_c in enumerate(raw_heads):
+                            c_hd = scale_L * (raw_c - raw_c.mean()) if is_ln_L else scale_L * raw_c
+                            r_recon = r_recon + c_hd
+                            val = float((c_hd * v_eff).sum())
+                            head_sum[L, hd_idx] += val
+                            recon_ld += val
+                        if bo is not None:
+                            bo_lin = scale_L * (bo - bo.mean()) if is_ln_L else scale_L * bo
+                            r_recon = r_recon + bo_lin
+                            bo_val = float((bo_lin * v_eff).sum())
+                            b_attr += bo_val
+                            recon_ld += bo_val
+                        if pan_bias_L is not None:
+                            r_recon = r_recon + pan_bias_L
+                            pb_val = float((pan_bias_L * v_eff).sum())
+                            b_attr += pb_val
+                            recon_ld += pb_val
+                    else:
+                        for hd_idx, c_hd in enumerate(raw_heads):
+                            r_recon = r_recon + c_hd
+                            val = float((c_hd * v_eff).sum())
+                            head_sum[L, hd_idx] += val
+                            recon_ld += val
+                        if bo is not None:
+                            r_recon = r_recon + bo
+                            bo_val = float((bo * v_eff).sum())
+                            b_attr += bo_val
+                            recon_ld += bo_val
                 else:
                     lin_delta = cap_lin_out[L][b_i] - cap_lin_in[L][b_i] - cap_mlp[L][b_i]
                     r_recon = r_recon + lin_delta
@@ -909,8 +1069,9 @@ def direct_logit_attribution(
     if has_post_attn or has_post_mlp:
         warnings.append(
             f"{h.family} applies post-block normalization (post_attn_norm={has_post_attn}, "
-            f"post_mlp_norm={has_post_mlp}): pre-norm head/MLP outputs are nonlinearly rescaled before entering the "
-            f"residual stream, so linear DLA reconstruction has error {max_logit_err:.3e}."
+            f"post_mlp_norm={has_post_mlp}): per-head DLA uses frozen-norm linearization at each layer's observed "
+            f"attention output (with post-normed MLP outputs), preserving exact observed residual additivity "
+            f"(max |resid err|={max_resid_err:.3e}); counterfactual ablations may still rescale post-block norms."
         )
     if softcap is not None:
         warnings.append(
