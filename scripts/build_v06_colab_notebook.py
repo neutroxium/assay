@@ -241,6 +241,8 @@ else:
 
 SEED = int(os.environ.get("ASSAY_SEED", "0"))
 DTYPE = os.environ.get("ASSAY_DTYPE", "bfloat16")
+if not CANARY and not TINY_REHEARSAL and (SEED != 0 or DTYPE != "bfloat16"):
+    raise ValueError("Full confirmatory mode requires ASSAY_SEED=0 and ASSAY_DTYPE=bfloat16 per PREREG")
 OUT_DIR = Path(os.environ.get("ASSAY_OUT_DIR", "/content/assay_v06_results"))
 REPO_DIR = Path(os.environ.get("ASSAY_REPO_DIR", "/content/assay"))
 

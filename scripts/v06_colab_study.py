@@ -52,6 +52,7 @@ from typing import Any
 import torch
 
 import assay
+from assay.core._passages import calibration_passages, evaluation_passages
 from assay.core.norms import _atomic_write_text
 from assay.core.prereg import PreregSpec, provenance_receipt
 from assay.core.stats import json_safe
@@ -415,6 +416,8 @@ def _resolve_study_params(
             "run_procrustes": True,
             "procrustes_layers": _anchor_layers(n_layers, 7),
             "procrustes_permutations": 3 if tiny_rehearsal else (5 if canary else 139),
+            "procrustes_n_passages": 6,
+            "procrustes_max_chars": 140,
             "run_neuron_transplant": True,
             "run_recruitment": True,
             "n_perm_cka": 3 if tiny_rehearsal else (5 if canary else 599),
@@ -498,7 +501,9 @@ def _study_protocol(
         n_controls_spec = int(params["n_controls"])
         notes = (
             f"Study 4 ({mode}) Base->Target transplant (layer_profile={params['run_layer_profile']}, "
-            f"procrustes_layers={params['procrustes_layers']}, n_perm_cka={params['n_perm_cka']})"
+            f"procrustes_layers={params['procrustes_layers']}, "
+            f"procrustes_corpus={params['procrustes_n_passages']}x{params['procrustes_max_chars']}c, "
+            f"n_perm_cka={params['n_perm_cka']})"
         )
     elif study_name == "study5_tuned_lens":
         thresholds = {"ridge_alpha": params["ridge_alpha"]}
@@ -709,9 +714,17 @@ def _run_study1_patching_circuits(
     mid_layer = h_target.n_layers // 2
     cd = assay.extract_concept_direction(h_target, layer=mid_layer, preset="factual_vs_math", seed=seed)
     eq_down = assay.erasure_equality_check(h_target, layer=mid_layer, direction=cd)
-    if not (eq_down.equal and eq_down.restored):
-        raise RuntimeError("study1 down_proj erasure compile_check failed")
     down_proj_check = eq_down.to_dict()
+    is_low_prec = h_target.dtype in (torch.bfloat16, torch.float16)
+    down_proj_ok = bool(
+        eq_down.restored and (eq_down.equal or (is_low_prec and eq_down.distribution_equal))
+    )
+    if not down_proj_ok:
+        raise RuntimeError(
+            f"study1 down_proj erasure compile_check failed (dtype={h_target.dtype}, "
+            f"equal={eq_down.equal}, distribution_equal={eq_down.distribution_equal}, "
+            f"mlp_hook_kl={eq_down.mlp_hook_kl:.3e}, restored={eq_down.restored})"
+        )
 
     extras = {
         "primary_preset": str(presets[0]),
@@ -833,6 +846,10 @@ def _run_study4_transplant_geometry(
         canary=canary,
         tiny_rehearsal=tiny_rehearsal,
     )
+    n_proc_passages = int(p["procrustes_n_passages"])
+    max_proc_chars = int(p["procrustes_max_chars"])
+    proc_train_texts = [t[:max_proc_chars] for t in calibration_passages(n_proc_passages)]
+    proc_test_texts = evaluation_passages(seed, max_chars=max_proc_chars)[:n_proc_passages]
     _ping(check_budget, "study4.audit_transplant")
     tr = assay.audit_transplant(
         h_base,
@@ -846,6 +863,8 @@ def _run_study4_transplant_geometry(
         run_procrustes=bool(p["run_procrustes"]),
         procrustes_layers=list(p["procrustes_layers"]),
         procrustes_permutations=int(p["procrustes_permutations"]),
+        procrustes_train_texts=proc_train_texts,
+        procrustes_test_texts=proc_test_texts,
         run_neuron_transplant=bool(p["run_neuron_transplant"]),
         run_recruitment=bool(p["run_recruitment"]),
         seed=seed,
@@ -978,9 +997,14 @@ def _extract_study_highlights(
             med = first_p.get("mediators") or {}
             p_int = _fmt_num(med.get("p_interaction"))
             n_bk = med.get("n_backup_pairs", "n/a")
+            dp_str = (
+                f"{dc.get('equal')}(kl_eq={dc.get('distribution_equal')})"
+                if ("distribution_equal" in dc and not dc.get("equal"))
+                else f"{dc.get('equal')}"
+            )
             return (
                 f"p_suff={p_suff}, p_nec={p_nec}, o_proj={cc.get('equal')}, "
-                f"down_proj={dc.get('equal')}, AtP_rho={rho}, p_inter={p_int} (backup={n_bk})"
+                f"down_proj={dp_str}, AtP_rho={rho}, p_inter={p_int} (backup={n_bk})"
             )
         if study_name == "study2_lrh_4axis":
             auc = _fmt_num(primary.get("read_auroc"), ".3f")
@@ -1189,6 +1213,13 @@ def run_all(
     study_runners: Mapping[str, Callable[..., Any]] | None = None,
 ) -> dict[str, Any]:
     """Execute the pre-registered Assay v0.6 empirical benchmark suite with budget, resume, and error isolation."""
+    if not canary and not tiny_rehearsal and (
+        isinstance(seed, bool) or int(seed) != 0 or str(dtype) != "bfloat16"
+    ):
+        raise ValueError(
+            "Full confirmatory mode requires ASSAY_SEED=0 and ASSAY_DTYPE=bfloat16 per PREREG "
+            f"(got seed={seed!r}, dtype={dtype!r})"
+        )
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     runners = dict(STUDY_RUNNERS)
@@ -1688,8 +1719,12 @@ def main(argv: list[str] | None = None) -> int:
         default=not _env_flag("CANARY", True),
         help="run full pre-registered benchmark (CANARY=0; CAP_CU=9.5, STOP_CU=8.0, MAX_WALL_S=4200)",
     )
-    parser.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float16", "float32"])
-    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument(
+        "--dtype",
+        default=os.environ.get("ASSAY_DTYPE", "bfloat16"),
+        choices=["bfloat16", "float16", "float32"],
+    )
+    parser.add_argument("--seed", type=int, default=int(os.environ.get("ASSAY_SEED", "0")))
     args = parser.parse_args(argv)
 
     canary = not args.full

@@ -1004,6 +1004,8 @@ def test_v06_strict_boolean_env_parsing_rejects_typos_and_empty_fail_closed(monk
     # Unset defaults: CANARY=True (CAP_CU=1.0), TINY_REHEARSAL=False
     monkeypatch.delenv("CANARY", raising=False)
     monkeypatch.delenv("TINY_REHEARSAL", raising=False)
+    monkeypatch.delenv("ASSAY_SEED", raising=False)
+    monkeypatch.delenv("ASSAY_DTYPE", raising=False)
     assert study._env_flag("CANARY", True) is True
     assert study._env_flag("TINY_REHEARSAL", False) is False
     ns_default: dict[str, Any] = {}
@@ -1260,3 +1262,154 @@ def test_v06_study4_check_budget_wiring_and_simulated_cuda_no_device_mismatch():
         hb.close()
         ht.close()
     assert torch.cuda.is_initialized() is False
+
+
+def test_v06_full_mode_rejects_nondefault_seed_or_dtype_in_cell1_and_run_all(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    study = _load_module(STUDY_SCRIPT, "_v06_colab_study_lock")
+    nb = json.loads(NOTEBOOK_PATH.read_text(encoding="utf-8"))
+    cell1_src = next("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
+
+    monkeypatch.setenv("CANARY", "0")
+    monkeypatch.setenv("TINY_REHEARSAL", "0")
+    monkeypatch.delenv("ASSAY_SEED", raising=False)
+    monkeypatch.delenv("ASSAY_DTYPE", raising=False)
+    ns_ok: dict[str, Any] = {}
+    exec(compile(cell1_src, "cell1", "exec"), ns_ok)
+    assert ns_ok["SEED"] == 0 and ns_ok["DTYPE"] == "bfloat16"
+
+    # Cell 1 rejects ASSAY_SEED=7 or ASSAY_DTYPE=float32 in Full confirmatory mode
+    monkeypatch.setenv("ASSAY_SEED", "7")
+    monkeypatch.setenv("ASSAY_DTYPE", "bfloat16")
+    with pytest.raises(ValueError, match="ASSAY_SEED=0 and ASSAY_DTYPE=bfloat16"):
+        exec(compile(cell1_src, "cell1", "exec"), {})
+
+    monkeypatch.setenv("ASSAY_SEED", "0")
+    monkeypatch.setenv("ASSAY_DTYPE", "float32")
+    with pytest.raises(ValueError, match="ASSAY_SEED=0 and ASSAY_DTYPE=bfloat16"):
+        exec(compile(cell1_src, "cell1", "exec"), {})
+
+    # Exploratory Canary and Tiny Rehearsal still allow custom seed/dtype in Cell 1
+    monkeypatch.setenv("CANARY", "1")
+    monkeypatch.setenv("ASSAY_SEED", "7")
+    monkeypatch.setenv("ASSAY_DTYPE", "float32")
+    ns_canary: dict[str, Any] = {}
+    exec(compile(cell1_src, "cell1", "exec"), ns_canary)
+    assert ns_canary["SEED"] == 7 and ns_canary["DTYPE"] == "float32"
+
+    # run_all rejects seed != 0 or dtype != "bfloat16" whenever not canary and not tiny_rehearsal
+    with pytest.raises(ValueError, match="ASSAY_SEED=0 and ASSAY_DTYPE=bfloat16"):
+        study.run_all(tmp_path / "bad_seed", canary=False, tiny_rehearsal=False, seed=7, dtype="bfloat16")
+    with pytest.raises(ValueError, match="ASSAY_SEED=0 and ASSAY_DTYPE=bfloat16"):
+        study.run_all(tmp_path / "bad_dtype", canary=False, tiny_rehearsal=False, seed=0, dtype="float32")
+    with pytest.raises(ValueError, match="ASSAY_SEED=0 and ASSAY_DTYPE=bfloat16"):
+        study.run_all(tmp_path / "bad_bool_seed", canary=False, tiny_rehearsal=False, seed=True, dtype="bfloat16")
+
+
+def test_v06_study4_compact_procrustes_corpus_and_study_config_binding():
+    study = _load_module(STUDY_SCRIPT, "_v06_colab_study_s4_compact")
+
+    for canary_flag, tiny_flag in ((False, False), (True, False), (True, True)):
+        p4 = study._resolve_study_params(
+            "study4_transplant_geometry", n_layers=28, canary=canary_flag, tiny_rehearsal=tiny_flag
+        )
+        assert p4["procrustes_n_passages"] == 6
+        assert p4["procrustes_max_chars"] == 140
+
+    _, study_cfg, cfg_sha = study._study_protocol(
+        "study4_transplant_geometry",
+        mode="full",
+        canary=False,
+        tiny_rehearsal=False,
+        pair=study.MODEL_PAIRS[0],
+        prereg_model_name=study.MODEL_PAIRS[0]["base"],
+        prereg_model_revision="a" * 40,
+        base_rev_cfg="a" * 40,
+        target_rev_cfg="b" * 40,
+        n_layers=28,
+        dtype="bfloat16",
+        seed=0,
+        driver_sha256="d" * 64,
+    )
+    assert study_cfg["procrustes_n_passages"] == 6
+    assert study_cfg["procrustes_max_chars"] == 140
+    assert len(cfg_sha) == 64
+
+    hb, ht = assay.tiny_transplant_pair("qwen3", n_layers=4, d_model=32, d_mlp=64, dtype="float32", seed=0)
+    try:
+        tr_d, _ = study._run_study4_transplant_geometry(hb, ht, canary=True, tiny_rehearsal=True, seed=0)
+        proc_d = tr_d["procrustes"]
+        assert proc_d["n_train_passages"] == 6
+        assert proc_d["n_test_passages"] == 6
+        assert proc_d["n_train_tokens"] <= 6 * 140
+        assert proc_d["n_test_tokens"] <= 6 * 140
+    finally:
+        hb.close()
+        ht.close()
+
+
+def test_v06_study1_bf16_down_proj_distribution_equal_gate_and_fp32_strictness(monkeypatch: pytest.MonkeyPatch):
+    from dataclasses import replace
+
+    study = _load_module(STUDY_SCRIPT, "_v06_colab_study_s1_bf16_gate")
+    orig_eq_check = assay.erasure_equality_check
+
+    # 1. BF16 tiny model passes when equal=False and distribution_equal=True with restored=True
+    _, h_bf16 = assay.tiny_transplant_pair("qwen3", n_layers=4, d_model=64, d_mlp=256, dtype="bfloat16", seed=0)
+    try:
+        def _bf16_ulp_drift(h: Any, layer: int, direction: Any, *a: Any, **kw: Any):
+            real_eq = orig_eq_check(h, layer, direction, *a, **kw)
+            return replace(
+                real_eq,
+                mlp_hook_max_abs_diff=0.28125,
+                mlp_hook_kl=8.06e-4,
+                mlp_hook_top1_agree=1.0,
+                equal=False,
+                distribution_equal=True,
+                restored=True,
+            )
+
+        monkeypatch.setattr(assay, "erasure_equality_check", _bf16_ulp_drift)
+        primary, extras = study._run_study1_patching_circuits(h_bf16, canary=True, tiny_rehearsal=True, seed=0)
+        assert primary["compile_check"]["equal"] is True and primary["compile_check"]["restored"] is True
+        dp = extras["down_proj_compile_check"]
+        assert dp["equal"] is False and dp["distribution_equal"] is True and dp["restored"] is True
+        assert dp["mlp_hook_kl"] == pytest.approx(8.06e-4)
+        assert dp["mlp_hook_top1_agree"] == 1.0
+
+        # BF16 MUST still fail closed if distribution_equal is False (or restored is False)
+        monkeypatch.setattr(
+            assay,
+            "erasure_equality_check",
+            lambda h, layer, direction, *a, **kw: replace(
+                orig_eq_check(h, layer, direction, *a, **kw),
+                equal=False,
+                distribution_equal=False,
+                mlp_hook_kl=0.05,
+                restored=True,
+            ),
+        )
+        with pytest.raises(RuntimeError, match="down_proj erasure compile_check failed"):
+            study._run_study1_patching_circuits(h_bf16, canary=True, tiny_rehearsal=True, seed=0)
+    finally:
+        h_bf16.close()
+
+    # 2. FP32 model MUST remain strictly gated on equal=True (distribution_equal=True alone is NOT accepted on FP32)
+    _, h_fp32 = assay.tiny_transplant_pair("qwen3", n_layers=4, d_model=64, d_mlp=256, dtype="float32", seed=0)
+    try:
+        monkeypatch.setattr(
+            assay,
+            "erasure_equality_check",
+            lambda h, layer, direction, *a, **kw: replace(
+                orig_eq_check(h, layer, direction, *a, **kw),
+                mlp_hook_max_abs_diff=1e-2,
+                equal=False,
+                distribution_equal=True,
+                restored=True,
+            ),
+        )
+        with pytest.raises(RuntimeError, match="down_proj erasure compile_check failed"):
+            study._run_study1_patching_circuits(h_fp32, canary=True, tiny_rehearsal=True, seed=0)
+    finally:
+        h_fp32.close()
