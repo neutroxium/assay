@@ -1100,7 +1100,11 @@ def _cmd_trajectory(args: argparse.Namespace) -> int:
                 f"p={_f(ls.p_kl_reduction, '.3g')}  p_holm={_f(ls.p_kl_reduction_holm, '.3g')}"
             )
         lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
-        _emit(args, r, "\n".join(lines))
+        payload = r.to_dict()
+        payload.pop("geometry_mode", None)
+        payload["kind"] = "trajectory"
+        payload["trajectory_mode"] = "tuned_lens"
+        _emit(args, payload, "\n".join(lines))
         return 0
 
     h = _load(args)
@@ -2085,14 +2089,20 @@ def _cmd_prereg(args: argparse.Namespace) -> int:
         for item in args.threshold or []:
             k, v = _parse_threshold_item(item)
             thresholds[k] = v
-        from assay.core.prereg import DETERMINISTIC_VERBS, _normalize_verb
+        from assay.core.prereg import DETERMINISTIC_VERBS, _normalize_mode, _normalize_verb
 
         try:
             norm_verb = _normalize_verb(args.verb)
+            norm_mode = _normalize_mode(args.mode) if args.mode is not None else None
         except ValueError as e:
             raise CLIError(str(e)) from None
-        default_zero_verbs = DETERMINISTIC_VERBS | {"scan", "patch", "geometry"}
-        n_controls = (0 if norm_verb in default_zero_verbs else 19) if args.n_controls is None else args.n_controls
+        default_zero_verbs = DETERMINISTIC_VERBS | {"scan"}
+        is_zero_mode = (
+            (norm_verb in default_zero_verbs and norm_mode != "contrastive")
+            or (norm_verb == "patch" and norm_mode == "dla")
+            or (norm_verb == "geometry" and norm_mode == "spectrum")
+        )
+        n_controls = (0 if is_zero_mode else 19) if args.n_controls is None else args.n_controls
         try:
             spec = PreregSpec(
                 verb=norm_verb,
@@ -2105,12 +2115,14 @@ def _cmd_prereg(args: argparse.Namespace) -> int:
                 seed=args.seed,
                 notes=args.notes,
                 created_utc=args.created_utc,
+                mode=norm_mode,
             )
         except (ValueError, TypeError) as e:
             raise CLIError(str(e)) from None
         payload = spec.to_dict()
+        mode_part = f" mode={spec.mode}" if spec.mode is not None else ""
         lines = [
-            f"Pre-registration frozen: verb={spec.verb} model={spec.model}",
+            f"Pre-registration frozen: verb={spec.verb}{mode_part} model={spec.model}",
             f"  spec_sha256: {spec.spec_sha256()}",
             f"  n_controls:  {spec.n_controls}  seed: {spec.seed}  prompts: {len(spec.prompts)}",
         ]
@@ -2414,6 +2426,7 @@ def build_parser() -> argparse.ArgumentParser:
     prs = pr.add_subparsers(dest="subaction", required=True, metavar="<create|check>")
     prc = prs.add_parser("create", help="freeze experiment parameters into a SHA-256-sealed pre-registration JSON")
     prc.add_argument("--verb", required=True, help="assay verb (e.g. audit, phase_curve, erasure, scan, trajectory)")
+    prc.add_argument("--mode", default=None, help="optional frozen sub-mode (e.g. dla, atp, circuit, lrh, sae, spectrum, tuned_lens)")
     prc.add_argument("--model", default=DEFAULT_MODEL, help=f"target model id or path (default {DEFAULT_MODEL})")
     prc.add_argument("--revision", default=None, help="frozen model revision (branch, tag or commit)")
     prc.add_argument("--recipe", default=None, help='frozen recipe string, e.g. "L10 N5 +1.0"')

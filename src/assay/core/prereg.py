@@ -87,6 +87,7 @@ _LOWER_SHA256_RE = re.compile(r"^[0-9a-f]{64}$", re.ASCII)
 _ALLOWED_PREREG_KEYS = frozenset({
     "schema_version",
     "verb",
+    "mode",
     "model",
     "model_revision",
     "recipe",
@@ -118,6 +119,14 @@ def _normalize_verb(verb: Any) -> str:
     norm = _VERB_ALIASES.get(norm, norm)
     if norm not in PREREG_VERBS:
         raise ValueError(f"unknown pre-registration verb {verb!r}; expected one of {PREREG_VERBS}")
+    return norm
+
+
+def _normalize_mode(mode: Any) -> str:
+    s = _check_clean_str(mode, "mode", allow_empty=False, max_len=128).strip().lower()
+    norm = "_".join(s.replace("-", "_").split())
+    if not norm:
+        raise ValueError("mode must be a non-empty string")
     return norm
 
 
@@ -251,9 +260,12 @@ class PreregSpec:
     seed: int | None = 0
     notes: str = ""
     created_utc: str = ""
+    mode: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "verb", _normalize_verb(self.verb))
+        if self.mode is not None:
+            object.__setattr__(self, "mode", _normalize_mode(self.mode))
         model = _check_clean_str(self.model, "model", allow_empty=False, max_len=512).strip()
         object.__setattr__(self, "model", model)
 
@@ -323,7 +335,7 @@ class PreregSpec:
 
     def canonical_payload(self) -> dict[str, Any]:
         """The exact JSON object hashed by :meth:`spec_sha256`."""
-        return {
+        payload: dict[str, Any] = {
             "schema_version": PREREG_SCHEMA_VERSION,
             "verb": self.verb,
             "model": self.model,
@@ -336,6 +348,9 @@ class PreregSpec:
             "notes": self.notes,
             "created_utc": self.created_utc,
         }
+        if self.mode is not None:
+            payload["mode"] = self.mode
+        return payload
 
     def canonical_json(self) -> str:
         """Canonical compact RFC 8259 JSON string (sorted keys, ASCII, no NaN/Inf)."""
@@ -377,6 +392,8 @@ class PreregSpec:
         for req in ("verb", "model"):
             if req not in data:
                 raise ValueError(f"pre-registration missing required field {req!r}")
+        if "mode" in data and data["mode"] is None:
+            raise ValueError("pre-registration integrity failure: omitted mode must not be serialized as null")
         spec = cls(
             verb=data["verb"],
             model=data["model"],
@@ -388,6 +405,7 @@ class PreregSpec:
             seed=data.get("seed", 0),
             notes=data.get("notes", ""),
             created_utc=data.get("created_utc", ""),
+            mode=data.get("mode"),
         )
         if "recipe_canonical" in data and data["recipe_canonical"] != spec.recipe_canonical:
             raise ValueError(
@@ -539,7 +557,7 @@ def infer_result_kind(result: Mapping[str, Any]) -> str | None:
         return "scan"
     if "target_kl" in result and "control_target_kls" in result:
         return "erasure"
-    if "trajectory_mode" in result and ("layer_stats" in result or "grid" in result):
+    if "trajectory_mode" in result and ("layer_stats" in result or "grid" in result or "layers" in result):
         return "trajectory"
     if "patch_mode" in result and any(
         k in result for k in ("head_attributions", "top_components", "faithfulness_spearman_rho", "circuit_heads", "pair_matrix")
@@ -557,6 +575,8 @@ def infer_result_kind(result: Mapping[str, Any]) -> str | None:
 
 
 def _is_deterministic_result(verb: str, result: Mapping[str, Any]) -> bool:
+    if verb == "trajectory":
+        return result.get("trajectory_mode") != "tuned_lens" or result.get("n_perm", 0) == 0
     if verb in DETERMINISTIC_VERBS:
         return True
     return (
@@ -564,6 +584,34 @@ def _is_deterministic_result(verb: str, result: Mapping[str, Any]) -> bool:
         or (verb == "patch" and result.get("patch_mode") == "dla")
         or (verb == "geometry" and result.get("geometry_mode") == "spectrum")
     )
+
+
+_VERB_MODE_KEYS: dict[str, str] = {
+    "patch": "patch_mode",
+    "features": "features_mode",
+    "geometry": "geometry_mode",
+    "trajectory": "trajectory_mode",
+    "scan": "scan_mode",
+}
+
+
+def _extract_mode(result: Mapping[str, Any], verb: str | None = None) -> str | None:
+    ordered_keys: list[str] = []
+    if verb in _VERB_MODE_KEYS:
+        ordered_keys.append(_VERB_MODE_KEYS[verb])
+    for k in ("patch_mode", "features_mode", "geometry_mode", "trajectory_mode", "scan_mode", "mode"):
+        if k not in ordered_keys:
+            ordered_keys.append(k)
+    for k in ordered_keys:
+        v = result.get(k)
+        if isinstance(v, str) and v.strip():
+            return _normalize_mode(v)
+    settings = result.get("settings")
+    if isinstance(settings, Mapping):
+        v = settings.get("mode")
+        if isinstance(v, str) and v.strip():
+            return _normalize_mode(v)
+    return None
 
 
 def _norm_model_name(name: str) -> str:
@@ -686,6 +734,10 @@ def _extract_n_controls(result: Mapping[str, Any], verb: str) -> int | None:
     return None
 
 
+def _is_clean_int(v: Any) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
 def _extract_prompts(result: Mapping[str, Any]) -> tuple[list[str] | None, int | None]:
     for container in (result, result.get("settings"), result.get("position_split")):
         if isinstance(container, Mapping):
@@ -694,13 +746,30 @@ def _extract_prompts(result: Mapping[str, Any]) -> tuple[list[str] | None, int |
                 return list(ps), len(ps)
     if isinstance(result.get("prompt"), str):
         return [result["prompt"]], 1
-    if isinstance(result.get("n_prompts"), int) and not isinstance(result["n_prompts"], bool):
+    if _is_clean_int(result.get("n_prompts")):
         return None, int(result["n_prompts"])
     ref = result.get("reference")
-    if isinstance(ref, Mapping) and isinstance(ref.get("n_target_prompts"), int):
+    if isinstance(ref, Mapping) and _is_clean_int(ref.get("n_target_prompts")):
         return None, int(ref["n_target_prompts"])
-    if isinstance(result.get("n_passages"), int) and not isinstance(result["n_passages"], bool):
+    if _is_clean_int(result.get("n_target_texts")):
+        return None, int(result["n_target_texts"])
+    if _is_clean_int(result.get("n_passages")):
         return None, int(result["n_passages"])
+    has_eval_pair = _is_clean_int(result.get("n_pos_eval")) and _is_clean_int(result.get("n_neg_eval"))
+    has_train_pair = _is_clean_int(result.get("n_pos_train")) and _is_clean_int(result.get("n_neg_train"))
+    if has_eval_pair and has_train_pair:
+        return (
+            None,
+            int(result["n_pos_train"]) + int(result["n_neg_train"]) + int(result["n_pos_eval"]) + int(result["n_neg_eval"]),
+        )
+    if has_eval_pair:
+        return None, int(result["n_pos_eval"]) + int(result["n_neg_eval"])
+    if has_train_pair:
+        return None, int(result["n_pos_train"]) + int(result["n_neg_train"])
+    if _is_clean_int(result.get("n_eval_passages")):
+        return None, int(result["n_eval_passages"])
+    if _is_clean_int(result.get("n_train_passages")):
+        return None, int(result["n_train_passages"])
     return None, None
 
 
@@ -814,6 +883,18 @@ def verify_result_against_prereg(
         deviations.append(f"verb mismatch: result is {inferred!r}, pre-registration froze {spec.verb!r}")
     else:
         checks["verb_kind"] = True
+
+    # 1b. Mode match (when frozen)
+    if spec.mode is not None:
+        actual_mode = _extract_mode(res, inferred or spec.verb)
+        if actual_mode is None:
+            checks["mode"] = False
+            deviations.append(f"result JSON does not record mode (pre-registration froze {spec.mode!r})")
+        elif actual_mode != spec.mode:
+            checks["mode"] = False
+            deviations.append(f"mode mismatch: result used {actual_mode!r}, pre-registration froze {spec.mode!r}")
+        else:
+            checks["mode"] = True
 
     # 2. Model match (and revision when frozen)
     actual_model = _extract_model(res)
@@ -989,12 +1070,20 @@ def verify_result_against_prereg(
     # 6. Prompt count (and exact text sequence when recorded)
     if spec.prompts:
         actual_prompts, actual_n = _extract_prompts(res)
+        valid_counts: set[int] = {actual_n} if actual_n is not None else set()
+        if (
+            actual_prompts is None
+            and "n_target_texts" not in res
+            and _is_clean_int(res.get("n_pos_eval"))
+            and _is_clean_int(res.get("n_neg_eval"))
+        ):
+            valid_counts.add(int(res["n_pos_eval"]) + int(res["n_neg_eval"]))
         if actual_n is None:
             checks["prompt_count"] = False
             deviations.append(
                 f"result JSON does not record prompts or prompt count (pre-registration froze {len(spec.prompts)})"
             )
-        elif actual_n != len(spec.prompts):
+        elif len(spec.prompts) not in valid_counts:
             checks["prompt_count"] = False
             deviations.append(
                 f"prompt count mismatch: result used {actual_n}, pre-registration froze {len(spec.prompts)}"
@@ -1126,5 +1215,4 @@ def provenance_receipt(prereg_path: str | Path, result_path: str | Path) -> dict
             "deviations": ver.deviations,
         }
     )
-
 

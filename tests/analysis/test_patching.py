@@ -1036,4 +1036,3 @@ def test_dla_olmo_v1_final_norm_eps_and_indexed_lm_head(monkeypatch):
     r_q = direct_logit_attribution(h_q, ["2 + 2 =", "3 + 3 ="], [" 4", " 4"], [" 5", " 5"])
     assert selected_lens == [2], f"expected indexing exactly 2 unique lm_head rows, got {selected_lens}"
     assert r_q.residual_reconstruction_max_abs_err < 1e-5
-

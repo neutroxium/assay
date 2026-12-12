@@ -131,6 +131,12 @@ _VERDICT_KEYS: frozenset[str] = frozenset(
         "verified",
         "equal",
         "restored",
+        "passes",
+        "exploratory",
+        "status",
+        "verdict",
+        "winner",
+        "calibration_status",
         "causality_barrier_ok",
         "passes_privilege_gate",
         "overall_ood_regime",
@@ -166,7 +172,28 @@ _VERDICT_KEYS: frozenset[str] = frozenset(
     }
 )
 
+_VERDICT_LEAF_NAMES: frozenset[str] = frozenset(
+    {
+        "status",
+        "verdict",
+        "winner",
+        "calibration_status",
+        "regime",
+        "ood_regime",
+        "overall_ood_regime",
+        "phase_regime",
+        "best_scale_regime",
+        "interaction_regime",
+        "interaction_class",
+        "classification",
+        "channel_selectivity",
+        "output_role",
+        "effect_type",
+    }
+)
+
 _SKIP_METRIC_PREFIXES: tuple[str, ...] = (
+    "kind",
     "settings.",
     "recipe.",
     "integrity.",
@@ -290,38 +317,80 @@ class RunComparison:
         return d
 
 
+def _put_unique(out: dict[str, Any], key: str, val: Any) -> None:
+    if key not in out:
+        out[key] = val
+        return
+    n = 2
+    while f"{key}#{n}" in out:
+        n += 1
+    out[f"{key}#{n}"] = val
+
+
 def _flatten(obj: Any, prefix: str = "") -> dict[str, Any]:
-    """Flatten nested dicts (and keyed lists of dicts) into dotted paths."""
+    """Flatten nested dicts (and keyed lists of dicts) into dotted paths without overwriting colliding keys."""
     out: dict[str, Any] = {}
     if isinstance(obj, Mapping):
         for k, v in obj.items():
             path = f"{prefix}.{k}" if prefix else str(k)
             if isinstance(v, Mapping):
-                out.update(_flatten(v, path))
+                for sk, sv in _flatten(v, path).items():
+                    _put_unique(out, sk, sv)
             elif isinstance(v, list) and v and all(isinstance(it, Mapping) for it in v):
+                seen_list_keys: dict[str, int] = {}
                 for idx, it in enumerate(v):
                     if "layer" in it and "head" in it and it["head"] is not None:
-                        key = f"L{it['layer']}H{it['head']}"
+                        base_key = f"L{it['layer']}H{it['head']}"
                     elif "ref_a" in it and "ref_b" in it:
-                        key = f"{it['ref_a']}->{it['ref_b']}"
+                        base_key = f"{it['ref_a']}->{it['ref_b']}"
                     elif "basis" in it:
-                        key = str(it["basis"])
+                        base_key = str(it["basis"])
                     elif "layer" in it and "neuron" not in it:
-                        key = f"L{it['layer']}"
+                        base_key = f"L{it['layer']}"
                     elif "scale" in it:
-                        key = f"alpha={it['scale']}"
+                        base_key = f"alpha={it['scale']}"
                     elif "term" in it:
-                        key = str(it["term"])
+                        base_key = str(it["term"])
                     elif "quartile" in it:
-                        key = str(it["quartile"])
+                        base_key = str(it["quartile"])
                     elif "frac" in it:
-                        key = f"frac={it['frac']}"
+                        base_key = f"frac={it['frac']}"
                     else:
-                        key = str(idx)
-                    out.update(_flatten(it, f"{path}[{key}]"))
+                        base_key = str(idx)
+                    cnt = seen_list_keys.get(base_key, 0) + 1
+                    seen_list_keys[base_key] = cnt
+                    key = base_key if cnt == 1 else f"{base_key}#{cnt}"
+                    for sk, sv in _flatten(it, f"{path}[{key}]").items():
+                        _put_unique(out, sk, sv)
             else:
-                out[path] = v
+                _put_unique(out, path, v)
     return out
+
+
+def _strict_equal(a: Any, b: Any) -> bool:
+    """Exact structural equality distinguishing ``bool`` from ``int`` (e.g. ``[1]`` vs ``[True]``) and huge ``int``s."""
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_strict_equal(x, y) for x, y in zip(a, b))
+    if isinstance(a, Mapping) and isinstance(b, Mapping):
+        return set(a.keys()) == set(b.keys()) and all(_strict_equal(a[k], b[k]) for k in a)
+    return bool(a == b)
+
+
+def _strip_collision_suffix(name: str) -> str:
+    base, sep, tail = name.rpartition("#")
+    return base if (sep and base and tail.isdigit()) else name
+
+
+def _is_verdict_key(k: str) -> bool:
+    clean_k = _strip_collision_suffix(k)
+    if clean_k in _VERDICT_KEYS or clean_k.startswith(("verdict_flags.", "privilege_gate_checks.", "verdict_matrix.")):
+        return True
+    leaf = clean_k.rsplit(".", 1)[-1]
+    if leaf in _VERDICT_LEAF_NAMES or leaf.endswith(("_status", "_verdict", "_regime", "_winner")):
+        return True
+    return False
 
 
 def _is_numeric_scalar(v: Any) -> bool:
@@ -394,19 +463,33 @@ def compare_runs(
             setting_diffs.append(FieldDiff(field=name, a=a_val, b=b_val))
             return
         if not (num_a and num_b):
-            if a_val != b_val:
-                setting_diffs.append(FieldDiff(field=name, a=a_val, b=b_val))
+            if not _strict_equal(a_val, b_val):
+                if isinstance(a_val, bool) or isinstance(b_val, bool):
+                    verdict_changes.append(FieldDiff(field=name, a=a_val, b=b_val))
+                else:
+                    setting_diffs.append(FieldDiff(field=name, a=a_val, b=b_val))
             return
         a_f = _strict_finite_float(a_val, name)
         b_f = _strict_finite_float(b_val, name)
-        delta = b_f - a_f
-        abs_d = abs(delta)
-        denom = max(abs(a_f), abs(b_f), 1e-12)
-        rel_d = 0.0 if abs_d == 0.0 else abs_d / denom
-        if not (math.isfinite(delta) and math.isfinite(rel_d)):
-            raise ValueError(f"metric {name!r} difference overflows float64 ({a_f!r} vs {b_f!r})")
-        within = abs_d <= atol_f + rtol_f * max(abs(a_f), abs(b_f))
-        sign_flip = bool((a_f > atol_f and b_f < -atol_f) or (a_f < -atol_f and b_f > atol_f))
+        if isinstance(a_val, int) and isinstance(b_val, int) and (abs(a_val) > (1 << 53) or abs(b_val) > (1 << 53)):
+            int_diff = b_val - a_val
+            delta = _strict_finite_float(int_diff, name)
+            abs_d = abs(delta)
+            denom = max(abs(a_f), abs(b_f), 1e-12)
+            rel_d = 0.0 if int_diff == 0 else abs_d / denom
+            if not (math.isfinite(delta) and math.isfinite(rel_d)):
+                raise ValueError(f"metric {name!r} difference overflows float64 ({a_val!r} vs {b_val!r})")
+            within = int_diff == 0
+            sign_flip = bool((a_val > 0 and b_val < 0) or (a_val < 0 and b_val > 0))
+        else:
+            delta = b_f - a_f
+            abs_d = abs(delta)
+            denom = max(abs(a_f), abs(b_f), 1e-12)
+            rel_d = 0.0 if abs_d == 0.0 else abs_d / denom
+            if not (math.isfinite(delta) and math.isfinite(rel_d)):
+                raise ValueError(f"metric {name!r} difference overflows float64 ({a_f!r} vs {b_f!r})")
+            within = abs_d <= atol_f + rtol_f * max(abs(a_f), abs(b_f))
+            sign_flip = bool((a_f > atol_f and b_f < -atol_f) or (a_f < -atol_f and b_f > atol_f))
         metric_diffs.append(
             MetricDiff(
                 name=name,
@@ -450,17 +533,18 @@ def compare_runs(
         in_b = k in fb
         va = fa.get(k)
         vb = fb.get(k)
-        if k in _SETTING_KEYS or k.startswith("settings."):
-            if va != vb or isinstance(va, bool) != isinstance(vb, bool):
+        clean_k = _strip_collision_suffix(k)
+        if clean_k in _SETTING_KEYS or clean_k.startswith("settings."):
+            if not (in_a and in_b) or not _strict_equal(va, vb):
                 setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
             continue
-        if k in _VERDICT_KEYS or k.startswith(("verdict_flags.", "privilege_gate_checks.", "verdict_matrix.")):
-            if not (in_a and in_b) or va != vb or isinstance(va, bool) != isinstance(vb, bool):
+        if _is_verdict_key(k):
+            if not (in_a and in_b) or not _strict_equal(va, vb):
                 verdict_changes.append(FieldDiff(field=k, a=va, b=vb))
             continue
-        if any(k == p or k.startswith(p) for p in _SKIP_METRIC_PREFIXES):
+        if any(clean_k == p or clean_k.startswith(p) for p in _SKIP_METRIC_PREFIXES):
             continue
-        leaf = k.rsplit(".", 1)[-1]
+        leaf = clean_k.rsplit(".", 1)[-1]
         if leaf in _SKIP_METRIC_LEAF_NAMES:
             continue
 
@@ -469,32 +553,36 @@ def compare_runs(
                 _validate_numeric_value(k, va)
             if in_b and not isinstance(vb, bool):
                 _validate_numeric_value(k, vb)
-            if not (in_a and in_b) or va != vb or isinstance(va, bool) != isinstance(vb, bool):
+            if not (in_a and in_b) or not _strict_equal(va, vb):
                 verdict_changes.append(FieldDiff(field=k, a=va, b=vb))
             continue
 
         if not (in_a and in_b):
             present = va if in_a else vb
-            if _validate_numeric_value(k, present):
-                setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
+            _validate_numeric_value(k, present)
+            setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
             continue
 
         if isinstance(va, list) and isinstance(vb, list):
             has_a = _validate_numeric_value(k, va)
             has_b = _validate_numeric_value(k, vb)
             if not (has_a or has_b):
+                if not _strict_equal(va, vb):
+                    setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
                 continue
             _compare_numeric_lists(k, va, vb)
             continue
 
         if isinstance(va, list) or isinstance(vb, list):
-            has_num = _validate_numeric_value(k, va) or _validate_numeric_value(k, vb)
-            if has_num:
-                setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
+            _validate_numeric_value(k, va)
+            _validate_numeric_value(k, vb)
+            setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
             continue
 
         if _is_numeric_scalar(va) or _is_numeric_scalar(vb):
             _compare_scalar_pair(k, va, vb)
+        elif not _strict_equal(va, vb):
+            setting_diffs.append(FieldDiff(field=k, a=va, b=vb))
 
     metric_diffs.sort(key=lambda m: (m.within_tol, -abs(m.delta), m.name))
     max_abs = max((abs(m.delta) for m in metric_diffs), default=0.0)

@@ -36,7 +36,7 @@ addopts = "-q"
 [tool.ruff]
 line-length = 120
 target-version = "py311"
-extend-exclude = ["hf-cache", ".claude"]
+extend-exclude = ["hf-cache"]
 
 [tool.ruff.lint]
 # Explicit so CI does not change behaviour when ruff's defaults change.

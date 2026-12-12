@@ -288,4 +288,113 @@ def test_v05_public_exports_complete_and_importable():
     assert assay.__version__ == "0.6.0"
 
 
+def test_report_table_headers_neutralize_xss_and_markdown_links_and_reject_malformed():
+    import pytest
 
+    evil_key = "<img src=x onerror=alert(1)>[x](javascript:alert(1))"
+    payload = {
+        "kind": "features",
+        "features_mode": "compare",
+        "model": "tiny-qwen3-s0",
+        "layer": 1,
+        "seed": 0,
+        "preset": "custom",
+        "best_by_heldout_auroc": "linear_probe",
+        "best_by_erasure_selectivity": "linear_probe",
+        "best_by_steering_kl": "linear_probe",
+        "bases": [
+            {
+                "basis": evil_key,
+                "selection_info": "probe",
+                "heldout_auroc": 0.9,
+                "heldout_cohens_d": 1.2,
+                "erasure_selectivity": 2.0,
+                "p_erasure_selectivity_holm": 0.05,
+                "steering_kl": 0.3,
+                "p_steering_kl_holm": 0.05,
+            }
+        ],
+        "pairwise_cosines": {evil_key: {evil_key: 1.0}},
+    }
+
+    md = render_markdown_report(payload)
+    assert "<img" not in md.lower()
+    assert "[x](javascript:alert(1))" not in md
+    assert "&lt;img src=x onerror=alert(1)>" in md
+    assert r"\[x\](javascript:alert(1))" in md
+
+    html_doc = render_html_report(payload)
+    assert "<img" not in html_doc.lower()
+    assert "<a " not in html_doc.lower()
+    assert "&lt;img src=x onerror=alert(1)&gt;[x](javascript:alert(1))" in html_doc
+
+    # Malformed or wrong-type payloads raise ValueError (never AttributeError/IndexError/KeyError)
+    malformed_cases = [
+        {"kind": "patch", "patch_mode": "dla", "heads": "not-a-list"},
+        {"kind": "patch", "patch_mode": "dla"},
+        {"kind": "patch", "patch_mode": "atp", "top_heads": "not-a-list"},
+        {"kind": "audit"},
+        {"kind": "transplant", "weight_diff": "not-a-dict"},
+        {"kind": "features", "features_mode": "compare", "bases": [], "pairwise_cosines": {"a": "not-a-dict"}},
+        {"kind": "trajectory", "trajectory_mode": "token_grid", "tokens": ["a"], "grid": "not-a-list"},
+        {},
+    ]
+    for bad in malformed_cases:
+        with pytest.raises(ValueError):
+            render_markdown_report(bad)
+        with pytest.raises(ValueError):
+            render_html_report(bad)
+
+
+def test_compare_runs_exact_large_ints_bool_vs_int_lists_duplicate_keys_and_string_verdicts():
+    # 1. Exact Python integer arithmetic above 2**53 (float64 loses +1 at 2**53 + 1!)
+    int_a = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "big_counter": 2**53, "n_controls": 2}
+    int_b = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "big_counter": 2**53 + 1, "n_controls": 2}
+    cmp_int = compare_runs(int_a, int_b)
+    assert cmp_int.exact_match is False and cmp_int.numeric_match is False
+    assert any(m.name == "big_counter" and m.delta == 1.0 and not m.within_tol for m in cmp_int.metric_diffs)
+    assert compare_runs(int_a, dict(int_a)).exact_match is True
+
+    # 2. Distinguish bool from int inside lists ([1] vs [True] -> exact_match=False!)
+    list_int = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "flags_or_ids": [1], "layers": [1], "n_controls": 2}
+    list_bool_metric = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "flags_or_ids": [True], "layers": [1], "n_controls": 2}
+    list_bool_setting = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], "flags_or_ids": [1], "layers": [True], "n_controls": 2}
+    assert compare_runs(list_int, list_bool_metric).exact_match is False
+    assert compare_runs(list_int, list_bool_setting).exact_match is False
+
+    # 3. Duplicate flattened keys disambiguated (#2, #3) so earlier differing entries are NEVER overwritten!
+    dup_a = {
+        "kind": "patch",
+        "patch_mode": "atp",
+        "top_heads": [
+            {"layer": 0, "head": 1, "causal_delta": 0.9},
+            {"layer": 0, "head": 1, "causal_delta": 0.5},
+        ],
+    }
+    dup_b = {
+        "kind": "patch",
+        "patch_mode": "atp",
+        "top_heads": [
+            {"layer": 0, "head": 1, "causal_delta": 0.1},
+            {"layer": 0, "head": 1, "causal_delta": 0.5},
+        ],
+    }
+    cmp_dup = compare_runs(dup_a, dup_b)
+    assert cmp_dup.exact_match is False and cmp_dup.numeric_match is False
+    assert any(m.name == "top_heads[L0H1].causal_delta" and not m.within_tol for m in cmp_dup.metric_diffs)
+    assert any(m.name == "top_heads[L0H1#2].causal_delta" and m.within_tol for m in cmp_dup.metric_diffs)
+
+    # 4. String verdict changes (status, verdict, winner, calibration_status) recorded in verdict_changes!
+    for vkey, val_a, val_b in (
+        ("status", "pass", "fail"),
+        ("verdict", "PASS", "FAIL"),
+        ("winner", "linear_probe", "sae"),
+        ("calibration_status", "calibrated", "exploratory"),
+    ):
+        va_run = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], vkey: val_a, "n_controls": 2}
+        vb_run = {"target_kl": 0.4, "control_target_kls": [0.1, 0.2], vkey: val_b, "n_controls": 2}
+        cmp_v = compare_runs(va_run, vb_run)
+        assert cmp_v.exact_match is False
+        assert cmp_v.n_verdict_changes == 1
+        assert cmp_v.verdict_changes[0].field == vkey
+        assert cmp_v.verdict_changes[0].a == val_a and cmp_v.verdict_changes[0].b == val_b

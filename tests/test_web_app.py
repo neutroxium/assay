@@ -670,6 +670,19 @@ def test_report_endpoint_markdown_html_and_security(shared, tmp_path):
     assert post(shared, "/api/report", {"format": "md", "job_id": "0123456789abcdef"})[0] == 404
     assert post(shared, "/api/report", b'{"format": "md", "data": {"x": NaN}}')[0] == 400
 
+    # Malformed / wrong-type report JSON payloads return HTTP 400 JSON error (never HTTP 500)
+    for bad_data in (
+        {"kind": "patch", "patch_mode": "dla", "heads": "not-a-list"},
+        {"kind": "patch", "patch_mode": "dla"},
+        {"kind": "audit"},
+        {"kind": "transplant", "weight_diff": "not-an-object"},
+        {"kind": "features", "features_mode": "compare", "bases": [], "pairwise_cosines": {"a": "bad"}},
+    ):
+        for fmt in ("md", "html"):
+            st_bad, err_bad = post(shared, "/api/report", {"format": fmt, "data": bad_data})
+            assert st_bad == 400, (fmt, bad_data, st_bad, err_bad)
+            assert err_bad["ok"] is False and isinstance(err_bad["error"], str) and err_bad["error"]
+
 
 def test_the_model_is_loaded_once_and_reused(shared):
     params = {"tiny": True, "ref": "L1 N5 +", "max_tokens": 8}

@@ -438,7 +438,7 @@ class _Handler(BaseHTTPRequestHandler):
                 if fmt == "html"
                 else render_markdown_report(payload, title=title)
             )
-        except (ValueError, TypeError, OverflowError, RecursionError) as e:
+        except (ValueError, TypeError, KeyError, IndexError, AttributeError, OverflowError, RecursionError) as e:
             self._error(400, str(e))
             return
         stem = re.sub(r"[^A-Za-z0-9._-]+", "-", (title or default_name).strip()).strip("-")[:80] or "assay-report"

@@ -4,10 +4,10 @@ runs/
 __pycache__/
 *.py[cod]
 *.npz
+*_output.ipynb
 *.egg-info/
 .pytest_cache/
 dist/
 build/
-.claude/worktrees/
 results/
 src/assay/_build_meta.py

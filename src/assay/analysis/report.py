@@ -148,10 +148,10 @@ class _RenderCtx:
             return f"{v:.{digits}f}"
         return self._clean(str(v), escape_brackets=True).replace("|", r"\|")
 
-    def table(self, headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> str:
+    def table(self, headers: Sequence[Any], rows: Sequence[Sequence[Any]]) -> str:
         if not rows:
             return "_No rows._"
-        str_headers = [str(h).replace("|", r"\|").replace("\r", " ").replace("\n", " ") for h in headers]
+        str_headers = [self.fmt(h) for h in headers]
         str_rows = [[self.fmt(cell) for cell in row] for row in rows]
         widths = [max(len(h), *(len(r[i]) for r in str_rows)) for i, h in enumerate(str_headers)]
         hdr = "| " + " | ".join(h.ljust(w) for h, w in zip(str_headers, widths)) + " |"
@@ -160,24 +160,71 @@ class _RenderCtx:
         return "\n".join([hdr, sep, *body])
 
 
+def _as_map(d: Mapping[str, Any], key: str, *, required: bool = False) -> Mapping[str, Any]:
+    if key not in d or d[key] is None:
+        if required:
+            raise ValueError(f"malformed report payload: missing required object field {key!r}")
+        return {}
+    val = d[key]
+    if not isinstance(val, Mapping):
+        raise ValueError(f"malformed report payload: field {key!r} must be an object, got {type(val).__name__}")
+    return val
+
+
+def _as_list(d: Mapping[str, Any], key: str, *, required: bool = False) -> list[Any]:
+    if key not in d or d[key] is None:
+        if required:
+            raise ValueError(f"malformed report payload: missing required list field {key!r}")
+        return []
+    val = d[key]
+    if not isinstance(val, list):
+        raise ValueError(f"malformed report payload: field {key!r} must be a list, got {type(val).__name__}")
+    return val
+
+
+def _as_list_of_maps(d: Mapping[str, Any], key: str, *, required: bool = False) -> list[Mapping[str, Any]]:
+    items = _as_list(d, key, required=required)
+    for idx, item in enumerate(items):
+        if not isinstance(item, Mapping):
+            raise ValueError(
+                f"malformed report payload: field '{key}[{idx}]' must be an object, got {type(item).__name__}"
+            )
+    return items
+
+
+def _fmt_ci(ctx: _RenderCtx, ci: Any, field_name: str = "ci_95") -> str:
+    if ci is None:
+        return "n/a"
+    if not isinstance(ci, (list, tuple)) or len(ci) != 2:
+        raise ValueError(f"malformed report payload: field {field_name!r} must be a 2-element list or null")
+    return f"[{ctx.fmt(ci[0])}, {ctx.fmt(ci[1])}]"
+
+
 def _append_warnings_caveat(ctx: _RenderCtx, lines: list[str], data: Mapping[str, Any]) -> None:
     warns = data.get("warnings")
-    if isinstance(warns, list) and warns:
-        lines += ["", "## Warnings", ""]
-        for w in warns:
-            lines.append(f"- {ctx.block(w)}")
+    if warns is not None:
+        if not isinstance(warns, list):
+            raise ValueError(f"malformed report payload: 'warnings' must be a list, got {type(warns).__name__}")
+        if warns:
+            lines += ["", "## Warnings", ""]
+            for w in warns:
+                lines.append(f"- {ctx.block(w)}")
     cav = data.get("caveat")
+    if cav is not None and not isinstance(cav, str):
+        raise ValueError(f"malformed report payload: 'caveat' must be a string, got {type(cav).__name__}")
     if isinstance(cav, str) and cav.strip():
         lines += ["", "## Caveat", "", ctx.block(cav.strip())]
 
 
 def _render_audit_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
-    rec = d.get("recipe") or {}
-    da = d.get("dose_audit") or {}
-    rn = d.get("random_neuron_controls") or {}
-    rm = d.get("rotated_mixture_controls") or {}
+    rec = _as_map(d, "recipe")
+    da = _as_map(d, "dose_audit", required=True)
+    rn = _as_map(d, "random_neuron_controls", required=True)
+    rm = _as_map(d, "rotated_mixture_controls", required=True)
     ps = d.get("position_split")
-    flags = d.get("verdict_flags") or {}
+    if ps is not None and not isinstance(ps, Mapping):
+        raise ValueError(f"malformed report payload: field 'position_split' must be an object or null, got {type(ps).__name__}")
+    flags = _as_map(d, "verdict_flags")
     lines += [
         f"- **Model:** {ctx.code(d.get('model', 'unknown'))}",
         f"- **Recipe:** {ctx.code(rec.get('canonical', 'n/a'))} (`sha256`: {ctx.code(str(rec.get('sha256', ''))[:16])})",
@@ -186,12 +233,12 @@ def _render_audit_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
         f"beats_rotated_mixtures_prompt={ctx.fmt(flags.get('beats_rotated_mixtures_prompt'))}, "
         f"prefix_sufficient={ctx.fmt(flags.get('prefix_sufficient'))}",
     ]
-    ci = d.get("prompt_kl_ci_95") or rn.get("prompt_kl_ci_95")
-    if isinstance(ci, list) and len(ci) == 2:
-        lines.append(f"- **Prompt KL 95% bootstrap CI:** [{ctx.fmt(ci[0])}, {ctx.fmt(ci[1])}]")
+    ci = d.get("prompt_kl_ci_95") if d.get("prompt_kl_ci_95") is not None else rn.get("prompt_kl_ci_95")
+    if ci is not None:
+        lines.append(f"- **Prompt KL 95% bootstrap CI:** {_fmt_ci(ctx, ci, 'prompt_kl_ci_95')}")
 
     lines += ["", "## Axis (a) Natural Range", ""]
-    terms = da.get("terms") or []
+    terms = _as_list_of_maps(da, "terms", required=True)
     lines.append(
         ctx.table(
             ["Term", "Dose (resid)", "Delta Act", "Natural |a| Peak", "|da|/Peak", "Regime"],
@@ -238,8 +285,11 @@ def _render_audit_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
 
 
 def _render_transplant_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
-    wd = (d.get("weight_diff") or {}).get("total") or {}
-    ig = d.get("integrity") or {}
+    wd_outer = _as_map(d, "weight_diff", required=True)
+    wd = _as_map(wd_outer, "total", required=True)
+    ig = _as_map(d, "integrity", required=True)
+    comps = _as_map(d, "components", required=True)
+    nts = _as_list_of_maps(d, "neuron_transplants")
     base_name = d.get("model_base") or d.get("base_model") or "base"
     target_name = d.get("model_target") or d.get("target_model") or "target"
     lines += [
@@ -253,11 +303,12 @@ def _render_transplant_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str
         "## Components",
         "",
     ]
-    comps = d.get("components") or {}
     rows = []
     for name, c in comps.items():
-        suff = c.get("sufficiency") or {}
-        nec = c.get("necessity") or {}
+        if not isinstance(c, Mapping):
+            raise ValueError(f"malformed report payload: field 'components.{name}' must be an object")
+        suff = _as_map(c, "sufficiency", required=True)
+        nec = _as_map(c, "necessity")
         rows.append([
             name,
             c.get("rel_frob"),
@@ -268,7 +319,6 @@ def _render_transplant_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str
             nec.get("kl_knockout") if nec else None,
         ])
     lines.append(ctx.table(["Component", "rel_frob", "Suff KL rec", "Suff JS rec", "Top-1 match", "Collateral KL", "Nec knockout"], rows))
-    nts = d.get("neuron_transplants") or []
     if nts:
         lines += ["", "## Top-k% Neuron Transplants", ""]
         lines.append(
@@ -284,7 +334,8 @@ def _render_transplant_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str
 
 
 def _render_phase_curve_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
-    rec = d.get("recipe") or {}
+    rec = _as_map(d, "recipe")
+    pts = _as_list_of_maps(d, "points", required=True)
     lines += [
         f"- **Model:** {ctx.code(d.get('model', 'unknown'))} | **Recipe:** {ctx.code(rec.get('canonical', 'n/a'))}",
         f"- **Phase regime (alpha={ctx.fmt(d.get('regime_scale'))}):** {ctx.code(d.get('phase_regime'))} | "
@@ -297,13 +348,27 @@ def _render_phase_curve_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[st
             [
                 [p.get("scale"), p.get("prompt_kl"), p.get("prompt_js"), p.get("null_median"),
                  p.get("p_rotated_prompt"), p.get("p_rotated_prompt_holm"), p.get("ppl_ratio"), p.get("ood_regime")]
-                for p in (d.get("points") or [])
+                for p in pts
             ],
         ),
     ]
 
 
 def _render_phase_landscape_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
+    cells = _as_list(d, "cells", required=True)
+    rows = []
+    for r_idx, row in enumerate(cells):
+        if not isinstance(row, list):
+            raise ValueError(f"malformed report payload: 'cells[{r_idx}]' must be a list")
+        for c_idx, c in enumerate(row):
+            if not isinstance(c, Mapping):
+                raise ValueError(f"malformed report payload: 'cells[{r_idx}][{c_idx}]' must be an object")
+            if c.get("dose_a", 0.0) != 0.0 and c.get("dose_b", 0.0) != 0.0:
+                rows.append([
+                    c.get("dose_a"), c.get("dose_b"), c.get("kl_interaction"), c.get("normalized_kl_interaction"),
+                    c.get("p_interaction"), c.get("p_interaction_holm"), c.get("p_normalized_interaction_holm"),
+                    c.get("ppl_ratio"), c.get("interaction_class"),
+                ])
     lines += [
         f"- **Model:** {ctx.code(d.get('model', 'unknown'))} | **Pair:** L{ctx.fmt(d.get('layer_a'))} N{ctx.fmt(d.get('neuron_a'))} x "
         f"L{ctx.fmt(d.get('layer_b'))} N{ctx.fmt(d.get('neuron_b'))}",
@@ -314,19 +379,13 @@ def _render_phase_landscape_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: lis
         "## Off-Axis Grid Cells",
         "",
     ]
-    rows = []
-    for row in d.get("cells") or []:
-        for c in row:
-            if c.get("dose_a", 0.0) != 0.0 and c.get("dose_b", 0.0) != 0.0:
-                rows.append([
-                    c.get("dose_a"), c.get("dose_b"), c.get("kl_interaction"), c.get("normalized_kl_interaction"),
-                    c.get("p_interaction"), c.get("p_interaction_holm"), c.get("p_normalized_interaction_holm"),
-                    c.get("ppl_ratio"), c.get("interaction_class"),
-                ])
     lines.append(ctx.table(["dose_a", "dose_b", "KL_int", "Norm KL_int", "p_int", "p_int (Holm)", "p_norm (Holm)", "PPL", "Class"], rows))
 
 
 def _render_ablate_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
+    if "delta" not in d and "control_deltas" not in d:
+        raise ValueError("malformed report payload: ablate payload missing 'delta' / 'control_deltas'")
+    _as_list(d, "control_deltas")
     ref = d.get("ref") or f"L{d.get('layer')} N{d.get('neuron')}"
     lines += [
         f"- **Neuron:** {ctx.code(ref)} | **Mode:** {ctx.code(d.get('mode'))} | **Focus:** {ctx.code(d.get('focus_mode'))}",
@@ -339,22 +398,29 @@ def _render_ablate_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -
 
 
 def _render_steer_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
+    steer_rows = _as_list_of_maps(d, "rows", required=True)
+    rendered_rows = []
+    for idx, r in enumerate(steer_rows):
+        top = r.get("top")
+        if top is None or top == []:
+            top_tok: Any = "n/a"
+        else:
+            if not isinstance(top, list) or not isinstance(top[0], (list, tuple)) or len(top[0]) < 1:
+                raise ValueError(f"malformed report payload: 'rows[{idx}].top' must be a list of [token, prob] pairs")
+            top_tok = top[0][0]
+        rendered_rows.append([r.get("dose"), top_tok, str(r.get("text", ""))[:120]])
     lines += [
         f"- **Neuron:** {ctx.code(d.get('ref'))} | **Dose:** {ctx.fmt(d.get('dose'))} | **Prompt:** {ctx.code(d.get('prompt'))}",
         "",
-        ctx.table(
-            ["Dose", "Top-1 Token", "Generated Continuation"],
-            [
-                [r.get("dose"), (r.get("top") or [["n/a", 0.0]])[0][0], str(r.get("text", ""))[:120]]
-                for r in (d.get("rows") or [])
-            ],
-        ),
+        ctx.table(["Dose", "Top-1 Token", "Generated Continuation"], rendered_rows),
     ]
 
 
 def _render_verify_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
-    eq = d.get("equality") or {}
+    eq = _as_map(d, "equality", required=True)
     ctl = d.get("controls")
+    if ctl is not None and not isinstance(ctl, Mapping):
+        raise ValueError(f"malformed report payload: field 'controls' must be an object or null, got {type(ctl).__name__}")
     lines += [
         f"- **Procedure:** {ctx.code(d.get('procedure'))} | **Verified:** {ctx.code(ctx.fmt(d.get('verified')))}",
         f"- **Fingerprints:** {ctx.code(str(eq.get('fingerprint_before', ''))[:16])} -> {ctx.code(str(eq.get('fingerprint_after', ''))[:16])}",
@@ -377,7 +443,7 @@ def _render_verify_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -
 
 
 def _render_oscilloscope_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
-    m = d.get("unembed_meter") or {}
+    m = _as_map(d, "unembed_meter", required=True)
     neuron_tag = f"L{d.get('layer')} N{d.get('neuron')} {d.get('pole', '+')}"
     lines += [
         f"- **Model:** {ctx.code(d.get('model'))} ({ctx.text(d.get('family'))}) | **Neuron:** {ctx.code(neuron_tag)}",
@@ -394,15 +460,23 @@ def _render_oscilloscope_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[s
 
 
 def _render_decompose_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
-    if "roles" in d and isinstance(d["roles"], Mapping):
-        lines += [f"- **Multi-role decomposition:** {len(d['roles'])} roles", ""]
+    if "roles" in d and d["roles"] is not None:
+        roles = _as_map(d, "roles", required=True)
+        lines += [f"- **Multi-role decomposition:** {len(roles)} roles", ""]
         rows = []
-        for name, rd in d["roles"].items():
+        for name, rd in roles.items():
+            if not isinstance(rd, Mapping):
+                raise ValueError(f"malformed report payload: field 'roles.{name}' must be an object")
             rows.append([name, rd.get("target_layer"), rd.get("heldout_auroc"), rd.get("mlp_proj_fraction"),
                          rd.get("privileged_basis_gap"), rd.get("passes_privilege_gate")])
         lines.append(ctx.table(["Role", "Layer", "Held-out AUROC", "MLP share", "Priv-basis gap", "Gate PASS"], rows))
         return
-    conds = d.get("conditions") or {}
+    conds = _as_map(d, "conditions", required=True)
+    cond_rows = []
+    for k, m in conds.items():
+        if not isinstance(m, Mapping):
+            raise ValueError(f"malformed report payload: field 'conditions.{k}' must be an object")
+        cond_rows.append([k, m.get("logit_cosine"), m.get("logit_recovery"), m.get("kl_recovery"), m.get("unrelated_loss_delta")])
     lines += [
         f"- **Model:** {ctx.code(d.get('model'))} | **Layer:** {ctx.fmt(d.get('target_layer'))} "
         f"({ctx.text(d.get('scope'))}, {ctx.text(d.get('position'))})",
@@ -411,18 +485,13 @@ def _render_decompose_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]
         "",
         "## Steering Conditions",
         "",
-        ctx.table(
-            ["Condition", "Logit cosine", "Logit recovery", "KL recovery", "Unrelated dLoss"],
-            [
-                [k, m.get("logit_cosine"), m.get("logit_recovery"), m.get("kl_recovery"), m.get("unrelated_loss_delta")]
-                for k, m in conds.items()
-            ],
-        ),
+        ctx.table(["Condition", "Logit cosine", "Logit recovery", "KL recovery", "Unrelated dLoss"], cond_rows),
     ]
 
 
 def _render_interactions_md(ctx: _RenderCtx, d: Mapping[str, Any], kind: str, lines: list[str]) -> None:
     if kind == "interactions_coupled":
+        pairs = _as_list_of_maps(d, "pairs", required=True)
         lines += [
             f"- **Layers:** L{ctx.fmt(d.get('src_layer'))} ({ctx.text(d.get('pole', '+'))}) -> "
             f"L{ctx.fmt(d.get('dst_layer'))} | **Metric:** {ctx.code(d.get('metric'))}",
@@ -430,10 +499,12 @@ def _render_interactions_md(ctx: _RenderCtx, d: Mapping[str, Any], kind: str, li
             ctx.table(
                 ["Source", "Target", "Cos score", "z-score", "Effect"],
                 [[p.get("source"), p.get("target"), p.get("cos_score"), p.get("z_score"), p.get("effect_type")]
-                 for p in (d.get("pairs") or [])[:20]],
+                 for p in pairs[:20]],
             ),
         ]
         return
+    if "kl_interaction" not in d or "neuron_a" not in d:
+        raise ValueError("malformed report payload: interactions_synergy missing 'neuron_a' or 'kl_interaction'")
     lines += [
         f"- **Pair:** {ctx.code(d.get('neuron_a'))} x {ctx.code(d.get('neuron_b'))} | **Classification:** {ctx.code(d.get('classification'))}",
         "",
@@ -447,11 +518,14 @@ def _render_interactions_md(ctx: _RenderCtx, d: Mapping[str, Any], kind: str, li
 
 def _render_scan_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     mode = d.get("scan_mode", "weight")
+    if mode not in ("weight", "contrastive", "outliers"):
+        raise ValueError(f"malformed report payload: unknown scan_mode {mode!r}")
     lines += [
         f"- **Model:** {ctx.code(d.get('model'))} | **Mode:** {ctx.code(mode)} | **Layers:** {ctx.code(d.get('layers'))}",
         "",
     ]
     if mode == "weight":
+        cands = _as_list_of_maps(d, "entropy_null_candidates", required=True)
         lines.append("## Entropy-Null Candidates")
         lines.append("")
         lines.append(
@@ -460,11 +534,12 @@ def _render_scan_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> 
                 [
                     [c.get("layer"), c.get("neuron"), c.get("eta_u"), c.get("eta_u_layer_pct"),
                      c.get("write_norm"), c.get("write_norm_z"), c.get("vocab_kurtosis")]
-                    for c in (d.get("entropy_null_candidates") or [])[:15]
+                    for c in cands[:15]
                 ],
             )
         )
     elif mode == "contrastive":
+        cands = _as_list_of_maps(d, "candidates", required=True)
         lines += [
             f"- **Split:** train {ctx.fmt(d.get('n_pos_train'))}+{ctx.fmt(d.get('n_neg_train'))} / "
             f"eval {ctx.fmt(d.get('n_pos_eval'))}+{ctx.fmt(d.get('n_neg_eval'))} | **Permutations:** {ctx.fmt(d.get('n_perm'))}",
@@ -476,27 +551,36 @@ def _render_scan_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> 
                 [
                     [c.get("layer"), c.get("neuron"), c.get("pole"), c.get("train_cohens_d"),
                      c.get("eval_cohens_d"), c.get("eval_auroc"), c.get("p_perm"), c.get("p_perm_holm")]
-                    for c in (d.get("candidates") or [])[:20]
+                    for c in cands[:20]
                 ],
             ),
         ]
     else:
+        sinks = _as_list(d, "pos0_sinks", required=True)
+        dead = _as_list(d, "dead_neurons")
+        htail = _as_list_of_maps(d, "heavy_tail")
         lines += [
             f"- **Passages:** {ctx.fmt(d.get('n_texts'))} ({ctx.fmt(d.get('n_body_tokens'))} body tokens) | "
-            f"**Pos-0 sinks:** {len(d.get('pos0_sinks') or [])} | **Dead neurons:** {len(d.get('dead_neurons') or [])}",
+            f"**Pos-0 sinks:** {len(sinks)} | **Dead neurons:** {len(dead)}",
             "",
             ctx.table(
                 ["Layer", "Neuron", "Body kurtosis", "Body crest", "Pos0/body ratio", "Pos0 sink"],
                 [
                     [c.get("layer"), c.get("neuron"), c.get("body_kurtosis"), c.get("body_crest"),
                      c.get("pos0_to_body_peak_ratio"), c.get("is_pos0_sink")]
-                    for c in (d.get("heavy_tail") or [])[:15]
+                    for c in htail[:15]
                 ],
             ),
         ]
 
 
 def _render_erasure_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
+    if "target_kl" not in d:
+        raise ValueError("malformed report payload: erasure payload missing 'target_kl'")
+    _as_list(d, "control_target_kls")
+    cc = d.get("compile_check")
+    if cc is not None and not isinstance(cc, Mapping):
+        raise ValueError(f"malformed report payload: field 'compile_check' must be an object or null, got {type(cc).__name__}")
     lines += [
         f"- **Model:** {ctx.code(d.get('model'))} | **Layer:** {ctx.fmt(d.get('layer'))} | "
         f"**Strength:** {ctx.fmt(d.get('strength'))} | **Controls:** {ctx.fmt(d.get('n_controls'))}",
@@ -508,7 +592,6 @@ def _render_erasure_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) 
               d.get("p_selectivity")]],
         ),
     ]
-    cc = d.get("compile_check")
     if isinstance(cc, Mapping):
         lines += [
             "",
@@ -522,11 +605,47 @@ def _render_erasure_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) 
         ]
 
 
+def _render_tuned_lens_body_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
+    layer_list = _as_list_of_maps(d, "layers", required=True)
+    lines += [
+        f"- **Model:** {ctx.code(d.get('model'))} | **Mode:** {ctx.code('tuned_lens')} | "
+        f"**Ridge alpha:** {ctx.fmt(d.get('ridge_alpha'))} | **Mean KL reduction:** {ctx.fmt(d.get('mean_kl_reduction'))}",
+        f"- **Splits:** train {ctx.fmt(d.get('n_train_tokens'))} tok ({ctx.code(str(d.get('train_split_sha256', ''))[:16])}) / "
+        f"eval {ctx.fmt(d.get('n_eval_tokens'))} tok ({ctx.code(str(d.get('eval_split_sha256', ''))[:16])})",
+        "",
+        "## Closed-Form Tuned Lens vs Raw Logit Lens",
+        "",
+    ]
+    rows = []
+    for idx, ls in enumerate(layer_list):
+        ci_s = _fmt_ci(ctx, ls.get("kl_reduction_ci_95"), f"layers[{idx}].kl_reduction_ci_95")
+        rows.append([
+            f"L{ls.get('layer')}",
+            ls.get("raw_kl_to_final"),
+            ls.get("tuned_kl_to_final"),
+            ls.get("kl_reduction"),
+            ci_s,
+            ls.get("raw_top1_agree"),
+            ls.get("tuned_top1_agree"),
+            ls.get("p_kl_reduction"),
+            ls.get("p_kl_reduction_holm"),
+        ])
+    lines.append(
+        ctx.table(["Layer", "Raw KL", "Tuned KL", "KL Red", "95% CI", "Raw Top-1", "Tuned Top-1", "p_perm", "p_holm"], rows)
+    )
+
+
 def _render_trajectory_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     mode = d.get("trajectory_mode", "clean")
+    if mode not in ("clean", "steered", "token_grid", "tuned_lens"):
+        raise ValueError(f"malformed report payload: unknown trajectory_mode {mode!r}")
+    if mode == "tuned_lens":
+        _render_tuned_lens_body_md(ctx, d, lines)
+        return
     lines += [f"- **Model:** {ctx.code(d.get('model'))} | **Mode:** {ctx.code(mode)} | **Layers:** {ctx.fmt(d.get('n_layers'))}", ""]
     if mode == "steered":
-        rec = d.get("recipe") or {}
+        rec = _as_map(d, "recipe", required=True)
+        lstats = _as_list_of_maps(d, "layer_stats", required=True)
         lines += [
             f"- **Recipe:** {ctx.code(rec.get('canonical', 'n/a'))} | "
             f"**Causality barrier (< L{ctx.fmt(d.get('min_edited_layer'))}):** "
@@ -537,33 +656,47 @@ def _render_trajectory_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str
                 [
                     [p.get("layer"), p.get("kl_clean_to_steered"), p.get("js_clean_to_steered"),
                      p.get("delta_entropy"), p.get("delta_nll"), p.get("top1_flip_rate"), p.get("resid_l2_diff")]
-                    for p in (d.get("layer_stats") or [])
+                    for p in lstats
                 ],
             ),
         ]
     elif mode == "token_grid":
-        tokens = d.get("tokens") or []
-        grid = d.get("grid") or []
+        tokens = _as_list(d, "tokens", required=True)
+        grid = _as_list(d, "grid", required=True)
+        rows = []
+        for r_idx, row in enumerate(grid):
+            if not isinstance(row, list):
+                raise ValueError(f"malformed report payload: 'grid[{r_idx}]' must be a list")
+            for c_idx, c in enumerate(row):
+                if not isinstance(c, Mapping):
+                    raise ValueError(f"malformed report payload: 'grid[{r_idx}][{c_idx}]' must be an object")
+            if row:
+                rows.append([f"L{row[0].get('layer')}"] + [f"{c.get('top1_token')} ({ctx.fmt(c.get('top1_prob'), 2)})" for c in row[:8]])
         lines += [f"- **Tokens ({len(tokens)}):** {ctx.code(' '.join(str(t) for t in tokens[:24]))}", ""]
         cols = ["Layer"] + [f"t{i}" for i in range(min(8, len(tokens)))]
-        rows = [[f"L{row[0].get('layer')}"] + [f"{c.get('top1_token')} ({ctx.fmt(c.get('top1_prob'), 2)})" for c in row[:8]]
-                for row in grid if row]
         lines.append(ctx.table(cols, rows))
     else:
+        lstats = _as_list_of_maps(d, "layer_stats", required=True)
         lines.append(
             ctx.table(
                 ["Layer", "NLL", "Entropy", "KL->final", "JS->final", "Top-1 agree", "Median ||r||"],
                 [
                     [p.get("layer"), p.get("nll"), p.get("entropy"), p.get("kl_to_final"),
                      p.get("js_to_final"), p.get("top1_agreement_with_final"), p.get("median_resid_norm")]
-                    for p in (d.get("layer_stats") or [])
+                    for p in lstats
                 ],
             )
         )
 
 
 def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
-    pmode = str(d.get("patch_mode", "patch"))
+    raw_pmode = d.get("patch_mode")
+    if not isinstance(raw_pmode, str) or raw_pmode not in ("dla", "denoise", "noise", "atp", "mediators", "circuit"):
+        raise ValueError(f"malformed report payload: invalid or missing patch_mode {raw_pmode!r}")
+    pmode = raw_pmode
+    if "heads" in d and d["heads"] is not None:
+        _as_list_of_maps(d, "heads")
+
     meta_parts = [
         f"**Model:** {ctx.code(d.get('model'))}",
         f"**Mode:** {ctx.code(pmode)}",
@@ -577,6 +710,12 @@ def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
     lines.append("- " + " | ".join(meta_parts))
 
     if pmode == "dla":
+        if "head_attributions" in d and d["head_attributions"] is not None:
+            ha = _as_list(d, "head_attributions")
+            if any(not isinstance(r, list) for r in ha):
+                raise ValueError("malformed report payload: 'head_attributions' must be a 2-D list")
+        pos_h = _as_list_of_maps(d, "top_positive_heads", required="head_attributions" not in d)
+        neg_h = _as_list_of_maps(d, "top_negative_heads")
         lines += ["", "## Direct Logit Attribution Summary", ""]
         lines.append(
             ctx.table(
@@ -591,7 +730,6 @@ def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
                 ],
             )
         )
-        pos_h = d.get("top_positive_heads") or []
         if pos_h:
             lines += ["", "## Top Positive Heads", ""]
             lines.append(
@@ -600,7 +738,6 @@ def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
                     [[e.get("ref"), e.get("attribution"), e.get("layer_z"), e.get("global_z")] for e in pos_h[:12]],
                 )
             )
-        neg_h = d.get("top_negative_heads") or []
         if neg_h:
             lines += ["", "## Top Negative Heads", ""]
             lines.append(
@@ -612,6 +749,8 @@ def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
         return
 
     if pmode in ("denoise", "noise"):
+        top_c = _as_list_of_maps(d, "top_components", required=True)
+        _as_list_of_maps(d, "components")
         lines += ["", "## Activation Patching Summary", ""]
         lines.append(
             ctx.table(
@@ -630,13 +769,11 @@ def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
                 ],
             )
         )
-        top_c = d.get("top_components") or []
         if top_c:
             lines += ["", "## Top Patched Components", ""]
             rows = []
-            for c in top_c[:15]:
-                ci = c.get("ci_95")
-                ci_s = f"[{ctx.fmt(ci[0])}, {ctx.fmt(ci[1])}]" if isinstance(ci, Sequence) and len(ci) == 2 else "n/a"
+            for idx, c in enumerate(top_c[:15]):
+                ci_s = _fmt_ci(ctx, c.get("ci_95"), f"top_components[{idx}].ci_95")
                 rows.append([
                     c.get("ref"),
                     c.get("effect_score"),
@@ -652,6 +789,8 @@ def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
         return
 
     if pmode == "atp":
+        top_h = _as_list_of_maps(d, "top_heads", required=True)
+        _as_list_of_maps(d, "control_heads")
         lines += ["", "## Attribution Patching Faithfulness", ""]
         lines.append(
             ctx.table(
@@ -668,7 +807,6 @@ def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
                 ],
             )
         )
-        top_h = d.get("top_heads") or []
         if top_h:
             lines += ["", "## Verified Top Heads (AtP vs Causal)", ""]
             lines.append(
@@ -681,11 +819,10 @@ def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
         return
 
     if pmode == "mediators":
+        pairs = _as_list_of_maps(d, "pair_matrix", required=True)
+        j_ci_s = _fmt_ci(ctx, d.get("joint_effect_ci_95"), "joint_effect_ci_95")
+        s_ci_s = _fmt_ci(ctx, d.get("surplus_ci_95"), "surplus_ci_95")
         lines += ["", "## Multiple-Mediator & Backup-Head Summary", ""]
-        j_ci = d.get("joint_effect_ci_95")
-        s_ci = d.get("surplus_ci_95")
-        j_ci_s = f"[{ctx.fmt(j_ci[0])}, {ctx.fmt(j_ci[1])}]" if isinstance(j_ci, Sequence) and len(j_ci) == 2 else "n/a"
-        s_ci_s = f"[{ctx.fmt(s_ci[0])}, {ctx.fmt(s_ci[1])}]" if isinstance(s_ci, Sequence) and len(s_ci) == 2 else "n/a"
         lines.append(
             ctx.table(
                 ["Metric", "Value"],
@@ -705,7 +842,6 @@ def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
                 ],
             )
         )
-        pairs = d.get("pair_matrix") or []
         if pairs:
             lines += ["", "## Conditional Backup-Head Matrix", ""]
             lines.append(
@@ -726,19 +862,13 @@ def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
             )
         return
 
+    cheads = _as_list_of_maps(d, "circuit_heads", required=True)
+    cc = d.get("compile_check")
+    if cc is not None and not isinstance(cc, Mapping):
+        raise ValueError(f"malformed report payload: field 'compile_check' must be an object or null, got {type(cc).__name__}")
+    suff_ci_s = _fmt_ci(ctx, d.get("eval_sufficiency_ci_95"), "eval_sufficiency_ci_95")
+    nec_ci_s = _fmt_ci(ctx, d.get("eval_necessity_ci_95"), "eval_necessity_ci_95")
     lines += ["", "## Disjoint Train/Eval Circuit Verification", ""]
-    suff_ci = d.get("eval_sufficiency_ci_95")
-    nec_ci = d.get("eval_necessity_ci_95")
-    suff_ci_s = (
-        f"[{ctx.fmt(suff_ci[0])}, {ctx.fmt(suff_ci[1])}]"
-        if isinstance(suff_ci, Sequence) and len(suff_ci) == 2
-        else "n/a"
-    )
-    nec_ci_s = (
-        f"[{ctx.fmt(nec_ci[0])}, {ctx.fmt(nec_ci[1])}]"
-        if isinstance(nec_ci, Sequence) and len(nec_ci) == 2
-        else "n/a"
-    )
     summary_rows = [
         ["Discovery", d.get("discovery")],
         ["k_heads", d.get("k_heads")],
@@ -753,13 +883,11 @@ def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
         ["Eval necessity 95% CI", nec_ci_s],
         ["Necessity rank / p", f"{d.get('rank_necessity')} / {ctx.fmt(d.get('p_necessity'))}"],
     ]
-    cc = d.get("compile_check")
     if isinstance(cc, Mapping):
         summary_rows.append(["Compiled o_proj equal", cc.get("equal")])
         summary_rows.append(["Compiled max |diff|", cc.get("max_abs_diff")])
         summary_rows.append(["Weights restored bit-for-bit", cc.get("restored")])
     lines.append(ctx.table(["Metric", "Value"], summary_rows))
-    cheads = d.get("circuit_heads") or []
     if cheads:
         lines += ["", "## Discovered Circuit Heads (Frozen on TRAIN)", ""]
         lines.append(
@@ -768,13 +896,19 @@ def _render_patch_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
 
 
 def _render_features_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
-    fmode = str(d.get("features_mode", "lrh"))
+    raw_fmode = d.get("features_mode")
+    if not isinstance(raw_fmode, str) or raw_fmode not in ("sae", "lrh", "compare"):
+        raise ValueError(f"malformed report payload: invalid or missing features_mode {raw_fmode!r}")
+    fmode = raw_fmode
     lines.append(
         f"- **Model:** {ctx.code(d.get('model'))} | **Mode:** {ctx.code(fmode)} | "
         f"**Layer:** L{ctx.fmt(d.get('layer'))} | **Seed:** {ctx.fmt(d.get('seed'))}"
     )
 
     if fmode == "sae":
+        if "sae_d_sae" not in d:
+            raise ValueError("malformed report payload: features 'sae' payload missing 'sae_d_sae'")
+        sibs = _as_list_of_maps(d, "top_siblings")
         lines += ["", "## SAE Reconstruction & Causal Audit", ""]
         lines.append(
             ctx.table(
@@ -794,14 +928,13 @@ def _render_features_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str])
                 ],
             )
         )
-        sibs = d.get("top_siblings") or []
         if sibs:
             lines += ["", "## Top Decoder Siblings", ""]
             lines.append(ctx.table(["Feature", "Cosine"], [[s.get("feature_idx"), s.get("cosine")] for s in sibs[:5]]))
         return
 
     if fmode == "lrh":
-        vm = d.get("verdict_matrix") or {}
+        vm = _as_map(d, "verdict_matrix", required=True)
         lines += [
             f"- **Preset:** {ctx.code(d.get('preset', 'custom'))} | **Split hashes:** "
             f"{ctx.code(str(d.get('train_split_sha256', ''))[:16])} / {ctx.code(str(d.get('eval_split_sha256', ''))[:16])} | "
@@ -825,6 +958,11 @@ def _render_features_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str])
         return
 
     # compare (4-way basis showdown)
+    bases = _as_list_of_maps(d, "bases", required=True)
+    pcos = _as_map(d, "pairwise_cosines")
+    for bn, row_map in pcos.items():
+        if not isinstance(row_map, Mapping):
+            raise ValueError(f"malformed report payload: 'pairwise_cosines.{bn}' must be an object")
     lines += [
         f"- **Preset:** {ctx.code(d.get('preset', 'custom'))} | **Best AUROC:** {ctx.code(d.get('best_by_heldout_auroc'))} | "
         f"**Best Erasure Sel:** {ctx.code(d.get('best_by_erasure_selectivity'))} | **Best Steering KL:** {ctx.code(d.get('best_by_steering_kl'))}",
@@ -844,20 +982,31 @@ def _render_features_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str])
                     b.get("steering_kl"),
                     b.get("p_steering_kl_holm"),
                 ]
-                for b in (d.get("bases") or [])
+                for b in bases
             ],
         ),
     ]
-    pcos = d.get("pairwise_cosines") or {}
-    if isinstance(pcos, Mapping) and pcos:
+    if pcos:
         bnames = list(pcos.keys())
         lines += ["", "## Pairwise Basis Direction Cosines", ""]
         lines.append(ctx.table(["Basis", *bnames], [[bn, *(pcos[bn].get(bj) for bj in bnames)] for bn in bnames]))
 
 
 def _render_geometry_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
-    gmode = str(d.get("geometry_mode", "spectrum"))
+    raw_gmode = d.get("geometry_mode")
+    if not isinstance(raw_gmode, str) or raw_gmode not in ("spectrum", "align", "tuned_lens"):
+        raise ValueError(f"malformed report payload: invalid or missing geometry_mode {raw_gmode!r}")
+    gmode = raw_gmode
     if gmode == "align":
+        diag_d = _as_list(d, "diag_debiased_cka", required=True)
+        diag_b = _as_list(d, "diag_biased_cka")
+        peak_l = _as_list(d, "peak_target_layer")
+        shifts = _as_list(d, "depth_shifts")
+        p_raw = _as_list(d, "p_diag_cka")
+        p_holm = _as_list(d, "p_diag_cka_holm")
+        proc = d.get("diag_procrustes_r_rot")
+        if proc is not None and not isinstance(proc, list):
+            raise ValueError("malformed report payload: 'diag_procrustes_r_rot' must be a list or null")
         lines += [
             f"- **Base -> Target:** {ctx.code(d.get('model_base'))} ({ctx.fmt(d.get('n_layers_base'))}L) -> "
             f"{ctx.code(d.get('model_target'))} ({ctx.fmt(d.get('n_layers_target'))}L) | "
@@ -866,13 +1015,6 @@ def _render_geometry_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str])
             "## Diagonal Representation Alignment & Depth Shifts",
             "",
         ]
-        diag_d = d.get("diag_debiased_cka") or []
-        diag_b = d.get("diag_biased_cka") or []
-        peak_l = d.get("peak_target_layer") or []
-        shifts = d.get("depth_shifts") or []
-        p_raw = d.get("p_diag_cka") or []
-        p_holm = d.get("p_diag_cka_holm") or []
-        proc = d.get("diag_procrustes_r_rot")
         rows = []
         for L in range(len(diag_d)):
             rows.append([
@@ -889,36 +1031,11 @@ def _render_geometry_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str])
         return
 
     if gmode == "tuned_lens":
-        lines += [
-            f"- **Model:** {ctx.code(d.get('model'))} | **Mode:** {ctx.code('tuned_lens')} | "
-            f"**Ridge alpha:** {ctx.fmt(d.get('ridge_alpha'))} | **Mean KL reduction:** {ctx.fmt(d.get('mean_kl_reduction'))}",
-            f"- **Splits:** train {ctx.fmt(d.get('n_train_tokens'))} tok ({ctx.code(str(d.get('train_split_sha256', ''))[:16])}) / "
-            f"eval {ctx.fmt(d.get('n_eval_tokens'))} tok ({ctx.code(str(d.get('eval_split_sha256', ''))[:16])})",
-            "",
-            "## Closed-Form Tuned Lens vs Raw Logit Lens",
-            "",
-        ]
-        rows = []
-        for ls in d.get("layers") or []:
-            ci = ls.get("kl_reduction_ci_95")
-            ci_s = f"[{ctx.fmt(ci[0])}, {ctx.fmt(ci[1])}]" if isinstance(ci, Sequence) and len(ci) == 2 else "n/a"
-            rows.append([
-                f"L{ls.get('layer')}",
-                ls.get("raw_kl_to_final"),
-                ls.get("tuned_kl_to_final"),
-                ls.get("kl_reduction"),
-                ci_s,
-                ls.get("raw_top1_agree"),
-                ls.get("tuned_top1_agree"),
-                ls.get("p_kl_reduction"),
-                ls.get("p_kl_reduction_holm"),
-            ])
-        lines.append(
-            ctx.table(["Layer", "Raw KL", "Tuned KL", "KL Red", "95% CI", "Raw Top-1", "Tuned Top-1", "p_perm", "p_holm"], rows)
-        )
+        _render_tuned_lens_body_md(ctx, d, lines)
         return
 
     # spectrum
+    spec_layers = _as_list_of_maps(d, "layers", required=True)
     lines += [
         f"- **Model:** {ctx.code(d.get('model'))} | **Mode:** {ctx.code('spectrum')} | "
         f"**Layers:** {ctx.fmt(d.get('n_layers'))} | **Tokens:** {ctx.fmt(d.get('n_tokens'))}",
@@ -937,30 +1054,30 @@ def _render_geometry_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str])
                     ls.get("mean_pairwise_cosine"),
                     ls.get("median_resid_norm"),
                 ]
-                for ls in (d.get("layers") or [])
+                for ls in spec_layers
             ],
         ),
     ]
 
 
 def _render_compare_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
-    la = ctx.text(d.get("label_a", "A"))
-    lb = ctx.text(d.get("label_b", "B"))
+    la = d.get("label_a", "A")
+    lb = d.get("label_b", "B")
+    sdiffs = _as_list_of_maps(d, "setting_diffs", required=True)
+    vdiffs = _as_list_of_maps(d, "verdict_changes", required=True)
+    mdiffs = _as_list_of_maps(d, "metric_diffs", required=True)
     lines += [
         f"- **Kind:** {ctx.code(d.get('compared_kind'))} | **Runs:** {ctx.code(d.get('label_a'))} vs {ctx.code(d.get('label_b'))}",
         f"- **Exact match:** {ctx.fmt(d.get('exact_match'))} | **Numeric match:** {ctx.fmt(d.get('numeric_match'))} | "
         f"**Max |delta|:** {ctx.fmt(d.get('max_abs_delta'))} | **Sign changes:** {ctx.fmt(d.get('n_sign_changes', 0))} | "
         f"**Verdict changes:** {ctx.fmt(d.get('n_verdict_changes', 0))}",
     ]
-    sdiffs = d.get("setting_diffs") or []
     if sdiffs:
         lines += ["", "## Setting & Provenance Differences", ""]
         lines.append(ctx.table(["Field", la, lb], [[s.get("field"), s.get("a"), s.get("b")] for s in sdiffs]))
-    vdiffs = d.get("verdict_changes") or []
     if vdiffs:
         lines += ["", "## Verdict Changes", ""]
         lines.append(ctx.table(["Field", la, lb], [[v.get("field"), v.get("a"), v.get("b")] for v in vdiffs]))
-    mdiffs = d.get("metric_diffs") or []
     if mdiffs:
         lines += ["", "## Numeric Metric Diffs", ""]
         lines.append(
@@ -972,6 +1089,36 @@ def _render_compare_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) 
         )
 
 
+def _render_info_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
+    if "families" in d and d["families"] is not None:
+        fams = _as_list_of_maps(d, "families", required=True)
+        _as_map(d, "aliases")
+        lines.append(
+            ctx.table(
+                ["Family", "Gated", "Conv1D", "Parallel Resid", "down_attr", "Tiny Fixture"],
+                [
+                    [
+                        f.get("name"),
+                        f.get("gated"),
+                        f.get("conv1d"),
+                        f.get("parallel_residual"),
+                        f.get("down_attr"),
+                        f.get("tiny_supported"),
+                    ]
+                    for f in fams
+                ],
+            )
+        )
+        return
+    if "family" not in d and "name" not in d:
+        raise ValueError("malformed report payload: info payload missing 'family'/'name' or 'families'")
+    rows = [[k, v] for k, v in d.items() if not isinstance(v, (dict, list))]
+    lines.append(ctx.table(["Field", "Value"], rows))
+
+
+_UTILITY_REPORT_KINDS = frozenset({"info", "doctor", "cache"})
+
+
 def _render_markdown_impl(
     data: Mapping[str, Any],
     kind: str,
@@ -979,8 +1126,22 @@ def _render_markdown_impl(
     title: str | None = None,
     escape_html: bool = True,
 ) -> str:
+    raw_kind = data.get("kind")
+    utility_kind: str | None = None
+    if raw_kind is not None:
+        if not isinstance(raw_kind, str):
+            raise ValueError(f"malformed report payload: 'kind' must be a string, got {type(raw_kind).__name__}")
+        if kind == "unknown":
+            norm_raw = raw_kind.strip().lower()
+            if norm_raw in _UTILITY_REPORT_KINDS:
+                utility_kind = norm_raw
+            else:
+                raise ValueError(f"malformed report payload: unrecognized report kind {raw_kind!r}")
+    if kind == "unknown" and utility_kind is None and not data:
+        raise ValueError("malformed report payload: empty object")
     ctx = _RenderCtx(escape_html=escape_html)
-    heading = title or f"Assay Report: {kind.replace('_', ' ')}"
+    effective_kind = utility_kind or kind
+    heading = title or f"Assay Report: {effective_kind.replace('_', ' ')}"
     lines: list[str] = [f"# {ctx.text(heading)}", ""]
 
     if kind == "audit":
@@ -1017,6 +1178,8 @@ def _render_markdown_impl(
         _render_geometry_md(ctx, data, lines)
     elif kind == "compare":
         _render_compare_md(ctx, data, lines)
+    elif utility_kind == "info":
+        _render_info_md(ctx, data, lines)
     else:
         rows = [[k, v] for k, v in data.items() if not isinstance(v, (dict, list))]
         lines.append(ctx.table(["Field", "Value"], rows))
@@ -1184,4 +1347,3 @@ def render_html_report(
         "</body>\n"
         "</html>\n"
     )
-

@@ -349,20 +349,24 @@ def test_geometry_cli_all_modes_trajectory_hook_prereg_report_compare_and_export
         assert "Traceback" not in cap.err
         payload = json.loads(out_p.read_text(encoding="utf-8"))
         saved[tag] = payload
-        assert payload["kind"] == "geometry"
-        assert infer_result_kind(payload) == "geometry"
-        assert detect_report_kind(payload) == "geometry"
+        exp_kind = "trajectory" if tag == "traj_tuned" else "geometry"
+        assert payload["kind"] == exp_kind
+        assert infer_result_kind(payload) == exp_kind
+        assert detect_report_kind(payload) == exp_kind
+        if tag == "traj_tuned":
+            assert payload["trajectory_mode"] == "tuned_lens"
+            assert "geometry_mode" not in payload
 
         # Markdown & HTML rendering
         md = render_markdown_report(out_p)
         html_doc = render_html_report(out_p)
-        assert md.startswith("# Assay Report: geometry") and "| " in md, tag
+        assert md.startswith(f"# Assay Report: {exp_kind}") and "| " in md, tag
         assert html_doc.startswith("<!DOCTYPE html>") and "<script" not in html_doc.lower(), tag
 
         # Prereg check (deterministic spectrum uses n_controls=0; align & tuned-lens use n_controls=3)
         model_name = payload.get("model") or payload["model_base"]
         req_nc = 0 if tag == "spectrum" else 3
-        spec = PreregSpec(verb="geometry", model=model_name, n_controls=req_nc, seed=0)
+        spec = PreregSpec(verb=exp_kind, model=model_name, n_controls=req_nc, seed=0)
         ver = verify_result_against_prereg(payload, spec)
         assert ver.passed is True, (tag, ver.deviations)
 
@@ -377,9 +381,11 @@ def test_geometry_cli_all_modes_trajectory_hook_prereg_report_compare_and_export
     )
     assert spec_fail.passed is False
 
-    # `assay trajectory --tuned-lens` matches `assay geometry --mode tuned-lens` identically!
-    c_equiv = compare_runs(saved["tuned_lens"], saved["traj_tuned"])
-    assert c_equiv.exact_match is True and c_equiv.numeric_match is True
+    # `assay trajectory --tuned-lens` produces identical Tuned Lens numerical results under kind='trajectory'
+    assert saved["traj_tuned"]["layers"] == saved["tuned_lens"]["layers"]
+    assert saved["traj_tuned"]["mean_kl_reduction"] == saved["tuned_lens"]["mean_kl_reduction"]
+    c_traj_self = compare_runs(saved["traj_tuned"], saved["traj_tuned"])
+    assert c_traj_self.exact_match is True and c_traj_self.numeric_match is True
 
     # compare_runs detects numerical drift & mode mismatch
     spec_mut = json.loads(json.dumps(saved["spectrum"]))

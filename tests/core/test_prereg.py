@@ -346,14 +346,14 @@ def test_prereg_all_14_verbs_pass_end_to_end_via_cli(capsys, tmp_path: Path):
                                    "--text", "The quick brown fox jumps."], []),
         ("verify_zero_ctl", "verify", ["verify", "L1 N5", "--tiny", "--n-controls", "0", "--seed", "0"],
          ["--recipe", "L1 N5 add 1", "--n-controls", "0", "--seed", "0"]),
-        ("patch_dla", "patch", ["patch", "--tiny", "--mode", "dla", "--preset", "arithmetic"], []),
+        ("patch_dla", "patch", ["patch", "--tiny", "--mode", "dla", "--preset", "arithmetic"], ["--mode", "dla"]),
         ("patch_mediators", "patch", ["patch", "--tiny", "--mode", "mediators", "--preset", "arithmetic",
                                       "--k-heads", "2", "--n-controls", "1", "--seed", "0"],
-         ["--n-controls", "1", "--seed", "0"]),
+         ["--mode", "mediators", "--n-controls", "1", "--seed", "0"]),
         ("features_sae", "features", ["features", "--tiny", "--mode", "sae", "--layer", "1", "--sae", "tiny",
                                       "--feature-idx", "0", "--n-controls", "1", "--n-mixtures", "1", "--seed", "0"],
-         ["--n-controls", "1", "--seed", "0"]),
-        ("geometry_spectrum", "geometry", ["geometry", "--tiny", "--mode", "spectrum"], []),
+         ["--mode", "sae", "--n-controls", "1", "--seed", "0"]),
+        ("geometry_spectrum", "geometry", ["geometry", "--tiny", "--mode", "spectrum"], ["--mode", "spectrum"]),
     ]
 
     for tag, verb, run_argv, pre_extra in [(v, v, a, e) for v, a, e in cases] + extra_cases:
@@ -478,5 +478,126 @@ def test_prereg_all_14_verbs_pass_end_to_end_via_cli(capsys, tmp_path: Path):
     assert chk_huge.passed is False and any("threshold 'alpha' mismatch" in d for d in chk_huge.deviations)
 
 
+def test_prereg_mode_binding_trajectory_tuned_lens_extract_prompts_and_default_n_controls(capsys, tmp_path: Path):
+    import hashlib
 
+    from assay import cli
+    from assay.core.prereg import _extract_prompts
 
+    # 1. `assay trajectory --tuned-lens` stamps kind="trajectory", trajectory_mode="tuned_lens"
+    # and passes `assay prereg check` against `assay prereg create --verb trajectory` with 0 deviations!
+    traj_tl_res = tmp_path / "traj_tl_res.json"
+    traj_tl_pre = tmp_path / "traj_tl_pre.json"
+    assert cli.main(["trajectory", "--tiny", "--tuned-lens", "--n-perm", "2", "--seed", "0",
+                     "--json", "--out", str(traj_tl_res)]) == 0
+    capsys.readouterr()
+    traj_payload = json.loads(traj_tl_res.read_text(encoding="utf-8"))
+    assert traj_payload["kind"] == "trajectory"
+    assert traj_payload["trajectory_mode"] == "tuned_lens"
+    assert cli.main(["prereg", "create", "--verb", "trajectory", "--model", traj_payload["model"],
+                     "--out", str(traj_tl_pre)]) == 0
+    capsys.readouterr()
+    assert cli.main(["prereg", "check", str(traj_tl_pre), str(traj_tl_res), "--json"]) == 0
+    rec_tl = json.loads(capsys.readouterr().out)
+    assert rec_tl["passed"] is True and rec_tl["deviations"] == []
+
+    # 2. Optional `mode` field on PreregSpec: omitted when None so existing spec_sha256 hashes stay bit-identical;
+    # when set, `dla` spec passes on `dla` result and rejects `atp` result!
+    legacy_spec = _sample_spec()
+    assert legacy_spec.mode is None
+    assert "mode" not in legacy_spec.canonical_payload()
+    assert "mode" not in legacy_spec.to_dict()
+    expected_legacy_json = json.dumps(
+        {
+            "schema_version": PREREG_SCHEMA_VERSION,
+            "verb": legacy_spec.verb,
+            "model": legacy_spec.model,
+            "model_revision": legacy_spec.model_revision,
+            "recipe": legacy_spec.recipe,
+            "prompts": list(legacy_spec.prompts),
+            "thresholds": legacy_spec.thresholds,
+            "n_controls": legacy_spec.n_controls,
+            "seed": legacy_spec.seed,
+            "notes": legacy_spec.notes,
+            "created_utc": legacy_spec.created_utc,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    assert legacy_spec.spec_sha256() == hashlib.sha256(expected_legacy_json.encode("utf-8")).hexdigest()
+
+    dla_res_p = tmp_path / "patch_dla_mode.json"
+    atp_res_p = tmp_path / "patch_atp_mode.json"
+    dla_pre_p = tmp_path / "patch_dla_pre.json"
+    assert cli.main(["patch", "--tiny", "--mode", "dla", "--preset", "arithmetic", "--json", "--out", str(dla_res_p)]) == 0
+    capsys.readouterr()
+    assert cli.main(["patch", "--tiny", "--mode", "atp", "--preset", "arithmetic", "--verify-top-k", "2",
+                     "--n-controls", "1", "--seed", "0", "--json", "--out", str(atp_res_p)]) == 0
+    capsys.readouterr()
+    dla_data = json.loads(dla_res_p.read_text(encoding="utf-8"))
+    atp_data = json.loads(atp_res_p.read_text(encoding="utf-8"))
+
+    assert cli.main(["prereg", "create", "--verb", "patch", "--mode", "dla", "--model", dla_data["model"],
+                     "--out", str(dla_pre_p)]) == 0
+    capsys.readouterr()
+    loaded_dla_spec = load_prereg(dla_pre_p)
+    assert loaded_dla_spec.mode == "dla" and loaded_dla_spec.n_controls == 0
+    assert verify_result_against_prereg(dla_data, loaded_dla_spec).passed is True
+    v_atp_vs_dla = verify_result_against_prereg(atp_data, loaded_dla_spec)
+    assert v_atp_vs_dla.passed is False
+    assert v_atp_vs_dla.checks["mode"] is False
+    assert any("mode mismatch" in d for d in v_atp_vs_dla.deviations)
+
+    # 3. `_extract_prompts` recognizes n_target_texts, n_pos_eval + n_neg_eval (+ n_pos_train + n_neg_train), and n_eval_passages
+    assert _extract_prompts({"n_target_texts": 5}) == (None, 5)
+    assert _extract_prompts({"n_pos_eval": 3, "n_neg_eval": 4}) == (None, 7)
+    assert _extract_prompts({"n_pos_train": 2, "n_neg_train": 2, "n_pos_eval": 3, "n_neg_eval": 3}) == (None, 10)
+    assert _extract_prompts({"n_train_passages": 12, "n_eval_passages": 4}) == (None, 4)
+
+    # Verify prompt-count checking through verify_result_against_prereg on those schemas
+    sae_like = {"kind": "features", "features_mode": "sae", "model": "tiny-qwen3-s0", "n_controls": 2,
+                "n_mixtures": 2, "seed": 0, "n_target_texts": 2}
+    assert verify_result_against_prereg(
+        sae_like, PreregSpec(verb="features", mode="sae", model="tiny-qwen3-s0", prompts=("p1", "p2"), n_controls=2, seed=0)
+    ).passed is True
+    assert verify_result_against_prereg(
+        sae_like, PreregSpec(verb="features", mode="sae", model="tiny-qwen3-s0", prompts=("p1",), n_controls=2, seed=0)
+    ).passed is False
+
+    lrh_like = {"kind": "features", "features_mode": "lrh", "model": "tiny-qwen3-s0", "n_controls": 2, "n_perm": 5,
+                "seed": 0, "n_pos_train": 2, "n_neg_train": 2, "n_pos_eval": 2, "n_neg_eval": 2}
+    assert verify_result_against_prereg(
+        lrh_like, PreregSpec(verb="features", mode="lrh", model="tiny-qwen3-s0",
+                             prompts=tuple(f"p{i}" for i in range(8)), n_controls=2, seed=0)
+    ).passed is True
+    assert verify_result_against_prereg(
+        lrh_like, PreregSpec(verb="features", mode="lrh", model="tiny-qwen3-s0",
+                             prompts=tuple(f"e{i}" for i in range(4)), n_controls=2, seed=0)
+    ).passed is True
+    assert verify_result_against_prereg(
+        lrh_like, PreregSpec(verb="features", mode="lrh", model="tiny-qwen3-s0",
+                             prompts=tuple(f"bad{i}" for i in range(5)), n_controls=2, seed=0)
+    ).passed is False
+
+    assert verify_result_against_prereg(
+        traj_payload,
+        PreregSpec(verb="trajectory", mode="tuned-lens", model=traj_payload["model"],
+                   prompts=tuple(f"ev{i}" for i in range(traj_payload["n_eval_passages"])), n_controls=2, seed=0),
+    ).passed is True
+
+    # 4. CLI default n_controls: patch & geometry default to 19 unless --mode is dla or spectrum (which default to 0)
+    for verb, mode_arg, expected_nc in (
+        ("patch", [], 19),
+        ("patch", ["--mode", "circuit"], 19),
+        ("patch", ["--mode", "atp"], 19),
+        ("patch", ["--mode", "dla"], 0),
+        ("geometry", [], 19),
+        ("geometry", ["--mode", "align"], 19),
+        ("geometry", ["--mode", "tuned-lens"], 19),
+        ("geometry", ["--mode", "spectrum"], 0),
+    ):
+        assert cli.main(["prereg", "create", "--verb", verb, "--model", "tiny-qwen3-s0", *mode_arg, "--json"]) == 0
+        created = json.loads(capsys.readouterr().out)
+        assert created["n_controls"] == expected_nc, (verb, mode_arg, created)

@@ -233,4 +233,3 @@ def test_head_interventions_all_modes_positions_mixed_and_leak_free():
         with intervene_heads(hq35, HeadIntervention(0, 0, mode="zero")):
             pass
     assert count_hooks(hq35) == 1
-

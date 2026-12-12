@@ -12,7 +12,7 @@
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square)
 ![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2d6a4f?style=flat-square)
 ![Version v0.6.0](https://img.shields.io/badge/version-v0.6.0-1f4e79?style=flat-square)
-![Offline Tests](https://img.shields.io/badge/offline%20tests-947%20passing-2d6a4f?style=flat-square)
+![Offline Tests](https://img.shields.io/badge/offline%20tests-975%20passing-2d6a4f?style=flat-square)
 ![CPU-First · Zero Telemetry](https://img.shields.io/badge/runtime-CPU--first%20%C2%B7%20zero%20telemetry-334155?style=flat-square)
 
 <br>
@@ -170,7 +170,7 @@ The workbench runs on the Python standard library with zero build step and zero 
 - One-click **Export JSON**, **Export Markdown**, **Export HTML**, and **Export SVG**, plus a built-in **Side-by-Side Run Comparison** panel in **Runs & JSON Inspector**.
 - One job runs at a time, up to 4 queued, cooperative layer-level cancellation, and one cached model (or Base + Target pair) in memory.
 
-> **Security boundary:** `assay serve` binds only to loopback (`127.0.0.1`, `::1`, or `localhost`), enforces `Host` + `Origin`/`Sec-Fetch-Site` + per-process `X-Assay-Token` + strict CSP, and never accepts filesystem paths over HTTP. However, **any other process or user on the same machine can reach a loopback port** — read [SECURITY.md](SECURITY.md#the-local-workbench-assay-serve) before using it on a shared host.
+> **Security boundary:** `assay serve` binds only to loopback (`127.0.0.1`, `::1`, or `localhost`), enforces `Host` + `Origin`/`Sec-Fetch-Site` + per-process `X-Assay-Token` + strict CSP, refuses arbitrary input/output file paths over HTTP (`/api/compare`, `/api/report`, prompt/role/SAE/output files), and validates local model/adapter checkpoint directories through the same safetensors and config preflight as the CLI. However, **any other process or user on the same machine can reach a loopback port** (and load any local checkpoint directory the account can read) — read [SECURITY.md](SECURITY.md#the-local-workbench-assay-serve) before using it on a shared host.
 
 ## Where it fits
 
