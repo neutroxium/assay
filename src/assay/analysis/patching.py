@@ -30,7 +30,7 @@ import numpy as np
 import torch
 
 from assay.core.engine import kl_rows
-from assay.core.hooks import HeadIntervention, intervene, suspended
+from assay.core.hooks import HeadIntervention, HeadRef, intervene, suspended
 from assay.core.model import ModelHandle
 from assay.core.stats import (
     bootstrap_ci,
@@ -67,6 +67,9 @@ __all__ = [
     "CircuitCompileCheck",
     "CircuitResult",
     "discover_and_verify_circuit",
+    "MediatorPairEntry",
+    "MediatorAuditResult",
+    "mediator_interaction_audit",
 ]
 
 
@@ -2488,6 +2491,640 @@ def discover_and_verify_circuit(
         rank_necessity=rank_nec,
         p_necessity=p_nec,
         compile_check=comp_res,
+        n_controls=nc_i,
+        seed=seed_i,
+        warnings=warnings,
+        caveat=caveat,
+        preset=preset,
+    )
+
+
+# ============================================================================ Multiple-Mediator & Backup-Head Audit
+@dataclass(frozen=True)
+class MediatorPairEntry:
+    """Ordered pairwise conditional mediation and backup-head (Hydra / recanting-witness) interaction entry."""
+
+    layer_a: int
+    head_a: int
+    ref_a: str
+    layer_b: int
+    head_b: int
+    ref_b: str
+    delta_a_marginal: float
+    delta_b_marginal: float
+    delta_ab_joint: float
+    delta_b_given_not_a: float
+    delta_b_given_a_clean: float
+    pair_surplus: float
+    backup_amplification: float
+    backup_detected: bool
+    joint_std: float
+    joint_iqr: float
+    sign_consistency: float
+    joint_ci_95: tuple[float, float]
+
+
+@dataclass(frozen=True)
+class MediatorAuditResult:
+    """Multiple-mediator interaction audit: joint vs sum-of-marginals surplus, backup matrix, and null calibration."""
+
+    model: str
+    family: str
+    dtype: str
+    patch_mode: str
+    direction: str
+    discovery: str
+    heads_prespecified: bool
+    k_heads: int
+    train_frac: float | None
+    n_prompts: int
+    n_train: int
+    n_eval: int
+    effective_positions: str
+    train_split_sha256: str | None
+    eval_split_sha256: str
+    prompts: list[str]
+    corrupt_prompts: list[str]
+    target_ids: list[int]
+    foil_ids: list[int]
+    target_tokens: list[str]
+    foil_tokens: list[str]
+    candidate_heads: list[CircuitHeadEntry]
+    layer_cardinality: dict[str, int]
+    clean_logit_diff: float
+    corrupt_logit_diff: float
+    baseline_gap: float
+    baseline_kl: float
+    marginal_effects: dict[str, float]
+    sum_of_marginals: float
+    joint_effect: float
+    interaction_surplus: float
+    additivity_ratio: float | None
+    interaction_regime: str
+    joint_effect_std: float
+    joint_effect_iqr: float
+    joint_sign_consistency: float
+    joint_effect_ci_95: tuple[float, float]
+    surplus_ci_95: tuple[float, float]
+    pair_matrix: list[MediatorPairEntry]
+    n_backup_pairs: int
+    backup_heads: list[str]
+    control_surpluses: list[float]
+    rank_interaction: int
+    p_interaction: float
+    n_controls: int
+    seed: int
+    warnings: list[str]
+    caveat: str
+    preset: str = "custom"
+
+    def to_dict(self) -> dict[str, Any]:
+        d = json_safe(asdict(self))
+        d["kind"] = "patch"
+        return d
+
+
+def _parse_mediator_heads(
+    h: ModelHandle,
+    heads: Sequence[tuple[int, int] | HeadRef | str],
+) -> list[tuple[int, int]]:
+    if isinstance(heads, (str, bytes)) or not isinstance(heads, Sequence):
+        raise TypeError("heads must be a sequence of (layer, head) tuples, HeadRef objects, or 'L0 H1' strings")
+    parsed: list[tuple[int, int]] = []
+    seen: set[tuple[int, int]] = set()
+    for item in heads:
+        if isinstance(item, HeadRef):
+            coord = (item.layer, item.head)
+        elif isinstance(item, str):
+            ref = HeadRef.parse(item)
+            coord = (ref.layer, ref.head)
+        elif (
+            isinstance(item, Sequence)
+            and not isinstance(item, (str, bytes))
+            and len(item) == 2
+            and not isinstance(item[0], bool)
+            and not isinstance(item[1], bool)
+            and isinstance(item[0], (int, np.integer))
+            and isinstance(item[1], (int, np.integer))
+        ):
+            coord = (int(item[0]), int(item[1]))
+        else:
+            raise TypeError(f"invalid head specification {item!r}; expected (layer, head), HeadRef, or 'L0 H1'")
+        L, hd = coord
+        if not 0 <= L < h.n_layers:
+            raise IndexError(f"layer {L} out of range [0, {h.n_layers})")
+        h.adapter.o_proj(L)
+        nh = h.adapter.n_heads(L)
+        if not 0 <= hd < nh:
+            raise IndexError(f"head {hd} out of range [0, {nh}) at layer {L}")
+        if coord not in seen:
+            seen.add(coord)
+            parsed.append(coord)
+    if len(parsed) < 2:
+        raise ValueError(f"mediator_interaction_audit requires at least 2 distinct heads, got {len(parsed)}")
+    return parsed
+
+
+def _prompt_dispersion(values: np.ndarray, mean_val: float) -> tuple[float, float, float]:
+    """Return ``(sample_std, iqr, sign_consistency)`` over per-prompt float64 effects."""
+    n = int(values.size)
+    if n == 0:
+        return 0.0, 0.0, 0.0
+    sd = float(np.std(values, ddof=1)) if n > 1 else 0.0
+    q25, q75 = np.percentile(values, [25.0, 75.0])
+    iqr = float(q75 - q25)
+    if abs(mean_val) <= 1e-12:
+        sc = float(np.mean(np.abs(values) <= 1e-12))
+    elif mean_val > 0.0:
+        sc = float(np.mean(values > 0.0))
+    else:
+        sc = float(np.mean(values < 0.0))
+    return sd, iqr, sc
+
+
+def _classify_interaction_regime(
+    *,
+    mode: str,
+    joint_effect: float,
+    sum_of_marginals: float,
+    interaction_surplus: float,
+    baseline_gap: float,
+) -> str:
+    """Classify multi-mediator interaction regime with exact De Morgan duality between ``denoise`` and ``noise``."""
+    scale_ref = max(abs(joint_effect), abs(sum_of_marginals), 1e-9)
+    rel_surplus = abs(interaction_surplus) / scale_ref
+    if rel_surplus < 0.15 or abs(interaction_surplus) < 1e-5:
+        return "additive"
+    if abs(baseline_gap) >= 1e-9:
+        orient = 1.0 if baseline_gap > 0.0 else -1.0
+    else:
+        orient = 1.0 if joint_effect >= 0.0 else -1.0
+    signed_surplus = orient * interaction_surplus
+    if mode == "denoise":
+        return "conjunctive_AND" if signed_surplus > 0.0 else "redundant_OR"
+    return "redundant_OR" if signed_surplus > 0.0 else "conjunctive_AND"
+
+
+def mediator_interaction_audit(
+    h: ModelHandle,
+    clean_prompts: Sequence[str],
+    corrupt_prompts: Sequence[str],
+    target_tokens: Sequence[str | int],
+    foil_tokens: Sequence[str | int],
+    *,
+    heads: Sequence[tuple[int, int] | HeadRef | str] | None = None,
+    k_heads: int = 4,
+    mode: str = "denoise",
+    train_frac: float = 0.5,
+    discovery: str = "atp",
+    layers: Sequence[int] | int | None = None,
+    positions: str = "auto",
+    n_controls: int = 19,
+    seed: int = 0,
+    preset: str = "custom",
+) -> MediatorAuditResult:
+    """Audit multiple-mediator AND/OR interactions and conditional backup-head amplification.
+
+    Operationalizes the multiple-mediator identifiability audit:
+      1. If ``heads`` is ``None``, discovers top ``k_heads`` strictly on a disjoint TRAIN split and freezes them before
+         running any EVAL forwards (zero eval leakage). If ``heads`` is explicit, evaluates directly on all prompts.
+      2. Measures individual marginal effects ``Delta_u``, joint effect ``Delta_joint(C)``, interaction surplus
+         ``S = Delta_joint(C) - sum(Delta_u)``, additivity ratio ``Delta_joint(C) / sum(Delta_u)``, and classifies
+         ``interaction_regime`` (``"conjunctive_AND"`` | ``"redundant_OR"`` | ``"additive"``).
+      3. Evaluates every ordered pair ``(A, B)`` (``k*(k-1)`` pairs) to measure conditional effects
+         ``Delta(B | not A)`` vs ``Delta(B | A clean)``, exact backup amplification, and per-pair prompt dispersion.
+      4. Ranks ``|interaction_surplus|`` against ``n_controls`` matched per-layer-cardinality random head sets.
+    """
+    if mode not in ("denoise", "noise"):
+        raise ValueError(f"mode must be 'denoise' or 'noise', got {mode!r}")
+    if discovery not in ("atp", "exact"):
+        raise ValueError(f"discovery must be 'atp' or 'exact', got {discovery!r}")
+    if isinstance(n_controls, bool) or not isinstance(n_controls, (int, np.integer)) or int(n_controls) < 0:
+        raise ValueError(f"n_controls must be an integer >= 0, got {n_controls!r}")
+    if isinstance(seed, bool) or not isinstance(seed, (int, np.integer)):
+        raise ValueError(f"seed must be an integer, got {seed!r}")
+    if positions not in ("auto", "all", "last"):
+        raise ValueError(f"positions must be 'auto', 'all', or 'last', got {positions!r}")
+    if h.adapter.loop_steps > 1:
+        raise ValueError(f"mediator_interaction_audit does not support looped models (loop_steps={h.adapter.loop_steps})")
+    if isinstance(clean_prompts, (str, bytes)) or isinstance(corrupt_prompts, (str, bytes)):
+        raise TypeError("clean_prompts and corrupt_prompts must be sequences of strings, not bare strings")
+
+    clean_all = list(clean_prompts)
+    corrupt_all = list(corrupt_prompts)
+    if not clean_all or len(clean_all) != len(corrupt_all):
+        raise ValueError(
+            f"clean_prompts ({len(clean_all)}) and corrupt_prompts ({len(corrupt_all)}) must be non-empty and equal length"
+        )
+    if any(not isinstance(p, str) or not p.strip() for p in clean_all + corrupt_all):
+        raise ValueError("all clean_prompts and corrupt_prompts must be non-empty strings")
+    t_raw = list(target_tokens)
+    f_raw = list(foil_tokens)
+    if len(t_raw) != len(clean_all) or len(f_raw) != len(clean_all):
+        raise ValueError("target_tokens and foil_tokens must match the number of prompt pairs")
+
+    nc_i = int(n_controls)
+    seed_i = int(seed)
+    n_total = len(clean_all)
+    ss = np.random.SeedSequence(seed_i)
+    s_split, s_null, s_boot_joint, s_boot_surplus, s_boot_pairs = ss.spawn(5)
+
+    warnings: list[str] = []
+    prespecified = heads is not None
+
+    if prespecified:
+        assert heads is not None
+        chosen_coords = _parse_mediator_heads(h, heads)
+        k_eff = len(chosen_coords)
+        candidate_entries = [
+            CircuitHeadEntry(layer=L, head=hd, ref=f"L{L} H{hd}", train_score=0.0) for L, hd in chosen_coords
+        ]
+        ev_clean, ev_corrupt, ev_res, ev_pos, ev_warn = _validate_pair_prompts(
+            h, clean_all, corrupt_all, t_raw, f_raw, positions=positions
+        )
+        warnings.extend(ev_warn)
+        train_sha: str | None = None
+        eval_sha = _pair_split_sha(ev_clean, ev_corrupt, ev_res.target_ids, ev_res.foil_ids)
+        n_train = 0
+        eval_idx = list(range(n_total))
+        train_idx: list[int] = []
+        tr_res: ResolvedTokenPairs | None = None
+        eff_train_frac: float | None = None
+        eff_discovery = "prespecified"
+        eval_head_layers = sorted({L for L, _ in chosen_coords})
+    else:
+        if isinstance(k_heads, bool) or not isinstance(k_heads, (int, np.integer)) or int(k_heads) < 2:
+            raise ValueError(f"k_heads must be an integer >= 2 for mediator_interaction_audit, got {k_heads!r}")
+        if isinstance(train_frac, bool) or not (isinstance(train_frac, (int, float)) and 0.0 < float(train_frac) < 1.0):
+            raise ValueError(f"train_frac must lie strictly in (0, 1), got {train_frac!r}")
+        if n_total < 2:
+            raise ValueError(
+                f"mediator_interaction_audit requires at least 2 prompt pairs when heads=None (got {n_total})"
+            )
+        attn_layers = _resolve_patch_layers(h, "head", layers)
+        if not attn_layers:
+            raise ValueError(f"family {h.family!r} has no standard attention layers for mediator audit")
+        all_heads = [(L, hd) for L in attn_layers for hd in range(h.adapter.n_heads(L))]
+        k_eff = int(k_heads)
+        if k_eff > len(all_heads):
+            raise ValueError(f"k_heads={k_eff} exceeds available attention heads ({len(all_heads)})")
+
+        rng_split = np.random.default_rng(s_split)
+        perm = rng_split.permutation(n_total).tolist()
+        n_train = max(1, min(n_total - 1, int(round(n_total * float(train_frac)))))
+        train_idx = perm[:n_train]
+        eval_idx = perm[n_train:]
+
+        # Stage 1: TRAIN discovery (strictly isolated from EVAL)
+        tr_clean, tr_corrupt, tr_res, tr_pos, tr_warn = _validate_pair_prompts(
+            h,
+            [clean_all[i] for i in train_idx],
+            [corrupt_all[i] for i in train_idx],
+            [t_raw[i] for i in train_idx],
+            [f_raw[i] for i in train_idx],
+            positions=positions,
+        )
+        train_sha = _pair_split_sha(tr_clean, tr_corrupt, tr_res.target_ids, tr_res.foil_ids)
+        tr_single = _needs_unpadded_single_batches(h, tr_clean) or _needs_unpadded_single_batches(h, tr_corrupt)
+        tr_clean_run = _capture_cached_run(
+            h, _build_chunks(h, tr_clean, force_single=tr_single), tr_res.target_ids, tr_res.foil_ids, head_layers=attn_layers
+        )
+        tr_corrupt_run = _capture_cached_run(
+            h, _build_chunks(h, tr_corrupt, force_single=tr_single), tr_res.target_ids, tr_res.foil_ids, head_layers=attn_layers
+        )
+        tr_gap = float(tr_clean_run.per_prompt_ld.mean() - tr_corrupt_run.per_prompt_ld.mean())
+        tr_gap_valid = abs(tr_gap) >= 1e-9
+
+        train_head_scores: dict[tuple[int, int], float] = {}
+        if discovery == "atp":
+            tr_deltas, _ = _compute_atp_scores(
+                h,
+                tr_clean_run,
+                tr_corrupt_run,
+                attn_layers=attn_layers,
+                mlp_layers=(),
+                mode=mode,
+                effective_positions=tr_pos,
+                target_ids=tr_res.target_ids,
+                foil_ids=tr_res.foil_ids,
+            )
+            for L, hd in all_heads:
+                d_val = float(tr_deltas[L, hd])
+                train_head_scores[(L, hd)] = (d_val / tr_gap) if tr_gap_valid else d_val
+        else:
+            tr_dst, tr_src = (tr_corrupt_run, tr_clean_run) if mode == "denoise" else (tr_clean_run, tr_corrupt_run)
+            tr_base_ld = float(tr_corrupt_run.per_prompt_ld.mean() if mode == "denoise" else tr_clean_run.per_prompt_ld.mean())
+            for L, hd in all_heads:
+                per_ld, _ = _eval_patched_units(
+                    h,
+                    tr_dst,
+                    tr_src,
+                    granularity="head",
+                    units=[(L, hd)],
+                    effective_positions=tr_pos,
+                    target_ids=tr_res.target_ids,
+                    foil_ids=tr_res.foil_ids,
+                    lp_clean=tr_clean_run.logprobs_last,
+                )
+                d_val = (float(per_ld.mean()) - tr_base_ld) if mode == "denoise" else (tr_base_ld - float(per_ld.mean()))
+                train_head_scores[(L, hd)] = (d_val / tr_gap) if tr_gap_valid else d_val
+
+        ranked_train = sorted(all_heads, key=lambda c: (-train_head_scores[c], c[0], c[1]))
+        chosen_coords = ranked_train[:k_eff]
+        candidate_entries = [
+            CircuitHeadEntry(layer=L, head=hd, ref=f"L{L} H{hd}", train_score=train_head_scores[(L, hd)])
+            for L, hd in chosen_coords
+        ]
+
+        ev_clean, ev_corrupt, ev_res, ev_pos, ev_warn = _validate_pair_prompts(
+            h,
+            [clean_all[i] for i in eval_idx],
+            [corrupt_all[i] for i in eval_idx],
+            [t_raw[i] for i in eval_idx],
+            [f_raw[i] for i in eval_idx],
+            positions=positions,
+        )
+        for w in tr_warn + ev_warn:
+            if w not in warnings:
+                warnings.append(w)
+        eval_sha = _pair_split_sha(ev_clean, ev_corrupt, ev_res.target_ids, ev_res.foil_ids)
+        eff_train_frac = float(train_frac)
+        eff_discovery = discovery
+        eval_head_layers = sorted({L for L, _ in chosen_coords})
+
+    # Stage 2: Evaluate marginals, joint, pairwise backup matrix, and matched-cardinality null on EVAL
+    ev_single = _needs_unpadded_single_batches(h, ev_clean) or _needs_unpadded_single_batches(h, ev_corrupt)
+    ev_clean_run = _capture_cached_run(
+        h,
+        _build_chunks(h, ev_clean, force_single=ev_single),
+        ev_res.target_ids,
+        ev_res.foil_ids,
+        head_layers=eval_head_layers,
+    )
+    ev_corrupt_run = _capture_cached_run(
+        h,
+        _build_chunks(h, ev_corrupt, force_single=ev_single),
+        ev_res.target_ids,
+        ev_res.foil_ids,
+        head_layers=eval_head_layers,
+    )
+
+    ev_clean_ld = float(ev_clean_run.per_prompt_ld.mean())
+    ev_corrupt_ld = float(ev_corrupt_run.per_prompt_ld.mean())
+    baseline_gap = ev_clean_ld - ev_corrupt_ld
+    baseline_kl = float(kl_rows(ev_clean_run.logprobs_last, ev_corrupt_run.logprobs_last).mean())
+    _check_finite(ev_clean_ld, ev_corrupt_ld, baseline_gap, baseline_kl)
+
+    dst_run, src_run = (ev_corrupt_run, ev_clean_run) if mode == "denoise" else (ev_clean_run, ev_corrupt_run)
+    single_cache: dict[tuple[int, int], np.ndarray] = {}
+
+    def _per_prompt_delta(units: Sequence[tuple[int, int]]) -> np.ndarray:
+        if len(units) == 1 and units[0] in single_cache:
+            return single_cache[units[0]]
+        per_ld, _ = _eval_patched_units(
+            h,
+            dst_run,
+            src_run,
+            granularity="head",
+            units=units,
+            effective_positions=ev_pos,
+            target_ids=ev_res.target_ids,
+            foil_ids=ev_res.foil_ids,
+            lp_clean=ev_clean_run.logprobs_last,
+        )
+        per_d = (per_ld - ev_corrupt_run.per_prompt_ld) if mode == "denoise" else (ev_clean_run.per_prompt_ld - per_ld)
+        if not bool(np.isfinite(per_d).all()):
+            raise FloatingPointError("mediator_interaction_audit produced non-finite logit-diff deltas")
+        if len(units) == 1:
+            single_cache[units[0]] = per_d
+        return per_d
+
+    # Marginals & joint for candidate set C
+    per_marginal: dict[tuple[int, int], np.ndarray] = {}
+    marginal_effects: dict[str, float] = {}
+    for coord in chosen_coords:
+        pd = _per_prompt_delta([coord])
+        per_marginal[coord] = pd
+        marginal_effects[f"L{coord[0]} H{coord[1]}"] = float(pd.mean())
+
+    per_joint = _per_prompt_delta(chosen_coords)
+    per_sum_marg = np.sum([per_marginal[c] for c in chosen_coords], axis=0)
+    per_surplus = per_joint - per_sum_marg
+
+    joint_effect = float(per_joint.mean())
+    sum_of_marginals = float(per_sum_marg.mean())
+    interaction_surplus = float(joint_effect - sum_of_marginals)
+    additivity_ratio: float | None = (
+        float(joint_effect / sum_of_marginals) if abs(sum_of_marginals) >= 1e-9 else None
+    )
+    _check_finite(joint_effect, sum_of_marginals, interaction_surplus)
+    if additivity_ratio is not None:
+        _check_finite(additivity_ratio)
+
+    interaction_regime = _classify_interaction_regime(
+        mode=mode,
+        joint_effect=joint_effect,
+        sum_of_marginals=sum_of_marginals,
+        interaction_surplus=interaction_surplus,
+        baseline_gap=baseline_gap,
+    )
+    joint_std, joint_iqr, joint_sc = _prompt_dispersion(per_joint, joint_effect)
+    joint_ci = bootstrap_ci(per_joint, seed=int(s_boot_joint.generate_state(1)[0]))
+    surplus_ci = bootstrap_ci(per_surplus, seed=int(s_boot_surplus.generate_state(1)[0]))
+
+    # Pairwise conditional backup matrix over all k*(k-1) ordered pairs (caching unordered {A, B})
+    orient = (
+        (1.0 if baseline_gap > 0.0 else -1.0)
+        if abs(baseline_gap) >= 1e-9
+        else (1.0 if joint_effect >= 0.0 else -1.0)
+    )
+    unordered_cache: dict[tuple[tuple[int, int], tuple[int, int]], np.ndarray] = {}
+    pair_seeds = s_boot_pairs.spawn(max(1, k_eff * (k_eff - 1)))
+    pair_entries: list[MediatorPairEntry] = []
+    pair_seed_idx = 0
+
+    for i_a, c_a in enumerate(chosen_coords):
+        for i_b, c_b in enumerate(chosen_coords):
+            if i_a == i_b:
+                continue
+            key_ab = (c_a, c_b) if c_a < c_b else (c_b, c_a)
+            if key_ab not in unordered_cache:
+                unordered_cache[key_ab] = per_joint if k_eff == 2 else _per_prompt_delta([c_a, c_b])
+            per_ab = unordered_cache[key_ab]
+
+            da = float(per_marginal[c_a].mean())
+            db = float(per_marginal[c_b].mean())
+            dab = float(per_ab.mean())
+            pair_surplus = float(dab - (da + db))
+            # Exact conditional effects:
+            # - mode='noise': marginal B corrupts B while A is clean (delta_b_given_a_clean = db);
+            #   corrupting B AFTER A is corrupted gives delta_b_given_not_a = dab - da;
+            #   backup_amplification = delta_b_given_not_a - delta_b_marginal = dab - da - db.
+            # - mode='denoise': marginal B denoises B while A is corrupt (delta_b_given_not_a = db);
+            #   denoising B when A is already patched clean gives delta_b_given_a_clean = dab - da;
+            #   backup_amplification = delta_b_given_not_a - delta_b_given_a_clean = db - (dab - da).
+            if mode == "noise":
+                db_given_a_clean = db
+                db_given_not_a = float(dab - da)
+            else:
+                db_given_not_a = db
+                db_given_a_clean = float(dab - da)
+            backup_amp = float(db_given_not_a - db_given_a_clean)
+
+            amp_floor = max(0.15 * max(abs(dab), abs(db_given_not_a), 1e-9), 0.25 * abs(db_given_a_clean), 1e-5)
+            backup_det = bool(
+                (orient * backup_amp) > amp_floor and (orient * db_given_not_a) > (orient * db_given_a_clean)
+            )
+            p_std, p_iqr, p_sc = _prompt_dispersion(per_ab, dab)
+            p_ci = bootstrap_ci(per_ab, seed=int(pair_seeds[pair_seed_idx].generate_state(1)[0]))
+            pair_seed_idx += 1
+            _check_finite(da, db, dab, db_given_not_a, db_given_a_clean, pair_surplus, backup_amp, p_std, p_iqr, p_sc)
+
+            pair_entries.append(
+                MediatorPairEntry(
+                    layer_a=c_a[0],
+                    head_a=c_a[1],
+                    ref_a=f"L{c_a[0]} H{c_a[1]}",
+                    layer_b=c_b[0],
+                    head_b=c_b[1],
+                    ref_b=f"L{c_b[0]} H{c_b[1]}",
+                    delta_a_marginal=da,
+                    delta_b_marginal=db,
+                    delta_ab_joint=dab,
+                    delta_b_given_not_a=db_given_not_a,
+                    delta_b_given_a_clean=db_given_a_clean,
+                    pair_surplus=pair_surplus,
+                    backup_amplification=backup_amp,
+                    backup_detected=backup_det,
+                    joint_std=p_std,
+                    joint_iqr=p_iqr,
+                    sign_consistency=p_sc,
+                    joint_ci_95=p_ci,
+                )
+            )
+
+    n_backup_pairs = sum(1 for p in pair_entries if p.backup_detected)
+    backup_heads = list(dict.fromkeys(p.ref_b for p in pair_entries if p.backup_detected))
+
+    # Stage 3: Matched per-layer-cardinality random head-set null for |interaction_surplus|
+    layer_counts = Counter(L for L, _ in chosen_coords)
+    chosen_by_layer = {L: {hd for L2, hd in chosen_coords if L2 == L} for L in layer_counts}
+    rng_null = np.random.default_rng(s_null)
+    overlap_warned: set[int] = set()
+    ctrl_surpluses: list[float] = []
+
+    for _ in range(nc_i):
+        null_coords: list[tuple[int, int]] = []
+        for L in sorted(layer_counts):
+            cnt = layer_counts[L]
+            nh = h.adapter.n_heads(L)
+            outside = [hd for hd in range(nh) if hd not in chosen_by_layer[L]]
+            if len(outside) >= cnt:
+                picked = [int(x) for x in rng_null.choice(outside, size=cnt, replace=False)]
+            else:
+                if L not in overlap_warned:
+                    overlap_warned.add(L)
+                    warnings.append(
+                        f"Layer {L} has only {len(outside)} head(s) outside the candidate set (need {cnt}); "
+                        "matched-cardinality null head sets partially overlap on that layer."
+                    )
+                need_more = cnt - len(outside)
+                inside = sorted(chosen_by_layer[L])
+                extra = [int(x) for x in rng_null.choice(inside, size=need_more, replace=False)]
+                picked = outside + extra
+            null_coords.extend((L, hd) for hd in sorted(picked))
+
+        c_marg_sum = sum(float(_per_prompt_delta([c]).mean()) for c in null_coords)
+        c_joint = float(_per_prompt_delta(null_coords).mean())
+        c_surp = float(c_joint - c_marg_sum)
+        _check_finite(c_surp)
+        ctrl_surpluses.append(c_surp)
+
+    rank_int, p_int = empirical_p_upper(abs(interaction_surplus), [abs(s) for s in ctrl_surpluses])
+
+    # Reconstruct full resolved token info in original prompt order
+    if prespecified:
+        full_t_ids = ev_res.target_ids
+        full_f_ids = ev_res.foil_ids
+        full_t_toks = ev_res.target_tokens
+        full_f_toks = ev_res.foil_tokens
+    else:
+        assert tr_res is not None
+        full_t_ids = [0] * n_total
+        full_f_ids = [0] * n_total
+        full_t_toks = [""] * n_total
+        full_f_toks = [""] * n_total
+        for pos_i, orig_i in enumerate(train_idx):
+            full_t_ids[orig_i] = tr_res.target_ids[pos_i]
+            full_f_ids[orig_i] = tr_res.foil_ids[pos_i]
+            full_t_toks[orig_i] = tr_res.target_tokens[pos_i]
+            full_f_toks[orig_i] = tr_res.foil_tokens[pos_i]
+        for pos_i, orig_i in enumerate(eval_idx):
+            full_t_ids[orig_i] = ev_res.target_ids[pos_i]
+            full_f_ids[orig_i] = ev_res.foil_ids[pos_i]
+            full_t_toks[orig_i] = ev_res.target_tokens[pos_i]
+            full_f_toks[orig_i] = ev_res.foil_tokens[pos_i]
+
+    layer_card_str = {f"L{L}": int(layer_counts[L]) for L in sorted(layer_counts)}
+    ratio_str = "n/a" if additivity_ratio is None else f"{additivity_ratio:.3f}"
+    split_note = (
+        f"pre-specified {k_eff} head(s) on all {n_total} pair(s)"
+        if prespecified
+        else f"{eff_discovery}-discovered top {k_eff} head(s) ({n_train} TRAIN / {len(eval_idx)} EVAL)"
+    )
+    caveat = (
+        f"Multiple-mediator interaction audit ({mode}, {split_note}) on {h.name} ({h.dtype}). "
+        f"Joint effect {joint_effect:+.4g} vs sum of marginals {sum_of_marginals:+.4g} -> interaction surplus "
+        f"{interaction_surplus:+.4g} (additivity ratio {ratio_str}, regime={interaction_regime}; "
+        f"|surplus| rank {rank_int}/{nc_i + 1}, p={p_int:.3g} vs {nc_i} matched random head sets {layer_card_str}). "
+        f"Backup pairs detected: {n_backup_pairs}/{len(pair_entries)}. {EXPLORATORY}"
+    )
+
+    return MediatorAuditResult(
+        model=h.name,
+        family=h.family,
+        dtype=str(h.dtype),
+        patch_mode="mediators",
+        direction=mode,
+        discovery=eff_discovery,
+        heads_prespecified=prespecified,
+        k_heads=k_eff,
+        train_frac=eff_train_frac,
+        n_prompts=n_total,
+        n_train=n_train,
+        n_eval=len(eval_idx),
+        effective_positions=ev_pos,
+        train_split_sha256=train_sha,
+        eval_split_sha256=eval_sha,
+        prompts=clean_all,
+        corrupt_prompts=corrupt_all,
+        target_ids=full_t_ids,
+        foil_ids=full_f_ids,
+        target_tokens=full_t_toks,
+        foil_tokens=full_f_toks,
+        candidate_heads=candidate_entries,
+        layer_cardinality=layer_card_str,
+        clean_logit_diff=ev_clean_ld,
+        corrupt_logit_diff=ev_corrupt_ld,
+        baseline_gap=baseline_gap,
+        baseline_kl=baseline_kl,
+        marginal_effects=marginal_effects,
+        sum_of_marginals=sum_of_marginals,
+        joint_effect=joint_effect,
+        interaction_surplus=interaction_surplus,
+        additivity_ratio=additivity_ratio,
+        interaction_regime=interaction_regime,
+        joint_effect_std=joint_std,
+        joint_effect_iqr=joint_iqr,
+        joint_sign_consistency=joint_sc,
+        joint_effect_ci_95=joint_ci,
+        surplus_ci_95=surplus_ci,
+        pair_matrix=pair_entries,
+        n_backup_pairs=n_backup_pairs,
+        backup_heads=backup_heads,
+        control_surpluses=ctrl_surpluses,
+        rank_interaction=rank_int,
+        p_interaction=p_int,
         n_controls=nc_i,
         seed=seed_i,
         warnings=warnings,

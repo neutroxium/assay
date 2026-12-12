@@ -14,6 +14,8 @@ from assay.analysis.patching import (
     CircuitResult,
     DLAResult,
     HeadEqualityResult,
+    MediatorAuditResult,
+    MediatorPairEntry,
     PatchingResult,
     activation_patching,
     attribution_patching,
@@ -22,6 +24,7 @@ from assay.analysis.patching import (
     discover_and_verify_circuit,
     get_patching_preset,
     head_equality_check,
+    mediator_interaction_audit,
     resolve_target_foil_ids,
 )
 from assay.analysis.transplant import full_weights_sha256
@@ -567,6 +570,238 @@ def test_patch_cli_all_modes_prompts_json_prereg_report_compare_and_exports(caps
         rc = cli.main(bad_argv)
         err = capsys.readouterr().err
         assert rc == 2 and "Traceback" not in err, (bad_argv, rc, err)
+
+
+def _make_planted_redundant_or_model(target_tok: str = "A", foil_tok: str = "B"):
+    """Construct a tiny qwen3 model with two redundant backup heads (L0 H0, L0 H1) feeding a saturating RMSNorm gate.
+
+    On clean prompts (containing 'X'), both L0 H0 and L0 H1 write strongly along e_0 into the residual stream;
+    on corrupt prompts (containing 'Y'), neither writes along e_0. Final RMSNorm saturates e_0 / sqrt(e_0^2 + eps^2)
+    so knocking out either head alone barely changes the logit diff, while knocking out both collapses it.
+    """
+    h = tiny_model("qwen3", seed=11, n_layers=2, d_model=32, d_mlp=64, dtype="float64")
+    tid = h.tokenizer.encode(target_tok, add_special_tokens=False)[0]
+    fid = h.tokenizer.encode(foil_tok, add_special_tokens=False)[0]
+    x_id = h.tokenizer.encode("X", add_special_tokens=False)[0]
+
+    with torch.no_grad():
+        for p in h.model.parameters():
+            p.zero_()
+        # Small orthogonal background on all embeddings along e_2; strong clean cue on 'X' along e_1
+        emb = h.adapter.embed().weight
+        emb[:, 2] = 0.2
+        emb[x_id, 1] = 4.0
+
+        # Layer 0 input norm & final norm weights = 1 (standard 1-centered Qwen3 RMSNorm)
+        attn0 = h.adapter.attn(0)
+        h.adapter.layer(0).input_layernorm.weight.fill_(1.0)
+        h.adapter.final_norm().weight.fill_(1.0)
+
+        # Uniform attention (q_proj = k_proj = 0); v_proj maps e_1 -> first dim of every KV head
+        hd = h.adapter.head_dim(0)
+        v_w = attn0.v_proj.weight  # [n_kv_heads * hd, d_model]
+        n_kv = v_w.shape[0] // hd
+        for kv in range(n_kv):
+            v_w[kv * hd, 1] = 1.0
+
+        # Heads 0 and 1 write strongly and identically along e_0; heads 2 and 3 stay zero
+        wo = h.w_o(0)  # [d_model, n_heads * hd]
+        wo[0, 0 * hd] = 12.0
+        wo[0, 1 * hd] = 12.0
+
+        # Unembedding reads e_0 for logit[target] - logit[foil] (untie first if tied)
+        lm = h.adapter.lm_head()
+        if lm.weight.data_ptr() == emb.data_ptr():
+            lm.weight = torch.nn.Parameter(lm.weight.detach().clone())
+        lm.weight.zero_()
+        lm.weight[tid, 0] = 1.0
+        lm.weight[fid, 0] = -1.0
+    return h
+
+
+def _make_planted_conjunctive_and_model(target_tok: str = "A", foil_tok: str = "B"):
+    """Construct a tiny qwen3 model where L0 H0 (gate) and L0 H1 (up) multiply in L1 SwiGLU neuron 0 (AND gate)."""
+    h = tiny_model("qwen3", seed=13, n_layers=2, d_model=32, d_mlp=64, dtype="float64")
+    tid = h.tokenizer.encode(target_tok, add_special_tokens=False)[0]
+    fid = h.tokenizer.encode(foil_tok, add_special_tokens=False)[0]
+    x_id = h.tokenizer.encode("X", add_special_tokens=False)[0]
+
+    with torch.no_grad():
+        for p in h.model.parameters():
+            p.zero_()
+        emb = h.adapter.embed().weight
+        # Large constant anchor on e_3 so final RMSNorm stays in the linear regime for small e_2 writes
+        emb[:, 3] = 5.0
+        emb[x_id, 1] = 4.0
+
+        h.adapter.layer(0).input_layernorm.weight.fill_(1.0)
+        h.adapter.layer(1).post_attention_layernorm.weight.fill_(1.0)
+        h.adapter.final_norm().weight.fill_(1.0)
+
+        attn0 = h.adapter.attn(0)
+        hd = h.adapter.head_dim(0)
+        v_w = attn0.v_proj.weight
+        n_kv = v_w.shape[0] // hd
+        for kv in range(n_kv):
+            v_w[kv * hd, 1] = 1.0
+
+        # L0 H0 writes e_0, L0 H1 writes e_4 (orthogonal channels into L1 SwiGLU gate & up)
+        wo = h.w_o(0)
+        wo[0, 0 * hd] = 4.0
+        wo[4, 1 * hd] = 4.0
+
+        # L1 MLP neuron 0 computes silu(gate * e_0) * (up * e_4) -> writes e_2 (exact conjunctive AND!)
+        mlp1 = h.adapter.mlp(1)
+        mlp1.gate_proj.weight[0, 0] = 2.0
+        mlp1.up_proj.weight[0, 4] = 2.0
+        mlp1.down_proj.weight[2, 0] = 0.5
+
+        lm = h.adapter.lm_head()
+        if lm.weight.data_ptr() == emb.data_ptr():
+            lm.weight = torch.nn.Parameter(lm.weight.detach().clone())
+        lm.weight.zero_()
+        lm.weight[tid, 2] = 1.0
+        lm.weight[fid, 2] = -1.0
+    return h
+
+
+@pytest.mark.parametrize("mode", ("noise", "denoise"))
+def test_mediator_interaction_audit_detects_planted_redundant_or_backup_heads(mode: str):
+    h = _make_planted_redundant_or_model()
+    clean = [f"item {i} X end" for i in range(6)]
+    corrupt = [f"item {i} Y end" for i in range(6)]
+    targets = ["A"] * 6
+    foils = ["B"] * 6
+
+    hooks_before = count_hooks(h)
+    res = mediator_interaction_audit(
+        h,
+        clean,
+        corrupt,
+        targets,
+        foils,
+        heads=[(0, 0), (0, 1)],
+        mode=mode,
+        n_controls=5,
+        seed=0,
+    )
+    assert isinstance(res, MediatorAuditResult)
+    assert count_hooks(h) == hooks_before
+    assert res.patch_mode == "mediators" and res.direction == mode
+    assert res.heads_prespecified is True and res.n_train == 0 and res.n_eval == 6
+    assert res.interaction_regime == "redundant_OR"
+    assert res.baseline_gap > 1.0
+    assert len(res.pair_matrix) == 2
+    for pair in res.pair_matrix:
+        assert isinstance(pair, MediatorPairEntry)
+        assert pair.backup_amplification > 1.0
+        assert pair.backup_detected is True
+        assert pair.joint_ci_95[0] <= pair.joint_ci_95[1]
+    assert res.n_backup_pairs == 2
+    assert set(res.backup_heads) == {"L0 H0", "L0 H1"}
+    if mode == "noise":
+        # Ablating either head alone has tiny effect while ablating both collapses logit diff
+        assert abs(res.marginal_effects["L0 H0"]) < 0.05 * res.joint_effect
+        assert abs(res.marginal_effects["L0 H1"]) < 0.05 * res.joint_effect
+        assert res.interaction_surplus > 0.8 * res.joint_effect
+    else:
+        # Denoising either head alone nearly saturates, so joint is strongly subadditive
+        assert res.interaction_surplus < -0.5 * res.joint_effect
+        assert res.additivity_ratio is not None and 0.45 < res.additivity_ratio < 0.6
+    # Ranked first against matched random controls (heads L0 H2, L0 H3 have zero surplus)
+    assert res.rank_interaction == 1
+    assert res.p_interaction == pytest.approx(1.0 / 6.0, abs=1e-12)
+    d = res.to_dict()
+    assert d["kind"] == "patch"
+    json.dumps(d, allow_nan=False)
+
+
+@pytest.mark.parametrize("mode", ("denoise", "noise"))
+def test_mediator_interaction_audit_detects_planted_conjunctive_and(mode: str):
+    h = _make_planted_conjunctive_and_model()
+    clean = [f"item {i} X end" for i in range(6)]
+    corrupt = [f"item {i} Y end" for i in range(6)]
+    hooks_before = count_hooks(h)
+
+    res = mediator_interaction_audit(
+        h,
+        clean,
+        corrupt,
+        ["A"] * 6,
+        ["B"] * 6,
+        heads=["L0 H0", "L0 H1"],
+        mode=mode,
+        n_controls=3,
+        seed=0,
+    )
+    assert count_hooks(h) == hooks_before
+    assert res.interaction_regime == "conjunctive_AND"
+    assert res.n_backup_pairs == 0
+    assert all(p.backup_amplification < -0.1 for p in res.pair_matrix)
+    assert all(p.backup_detected is False for p in res.pair_matrix)
+    if mode == "denoise":
+        assert res.interaction_surplus > 0.5 * res.joint_effect
+    else:
+        assert res.interaction_surplus < -0.3 * res.joint_effect
+    json.dumps(res.to_dict(), allow_nan=False)
+
+
+def test_mediator_interaction_audit_train_eval_split_and_zero_eval_leakage():
+    h = tiny_model("qwen3", n_layers=3, d_model=48, d_mlp=96, dtype="float64")
+    ioi = get_patching_preset("ioi")
+    clean = ioi["clean_prompts"][:8]
+    corrupt = ioi["corrupt_prompts"][:8]
+    targets = ioi["targets"][:8]
+    foils = ioi["foils"][:8]
+
+    hooks_before = count_hooks(h)
+    res = mediator_interaction_audit(
+        h,
+        clean,
+        corrupt,
+        targets,
+        foils,
+        heads=None,
+        k_heads=3,
+        mode="denoise",
+        n_controls=5,
+        seed=4,
+        preset="ioi",
+    )
+    assert count_hooks(h) == hooks_before
+    assert res.heads_prespecified is False
+    assert res.n_train == 4 and res.n_eval == 4
+    assert res.train_split_sha256 is not None and res.train_split_sha256 != res.eval_split_sha256
+    assert len(res.candidate_heads) == 3
+    assert len(res.pair_matrix) == 6  # 3 * 2 ordered pairs
+    assert len(res.control_surpluses) == 5
+    assert 0.0 < res.p_interaction <= 1.0
+    assert res.joint_effect_ci_95[0] <= res.joint_effect_ci_95[1]
+    assert res.surplus_ci_95[0] <= res.surplus_ci_95[1]
+    assert 0.0 <= res.joint_sign_consistency <= 1.0
+    json.dumps(res.to_dict(), allow_nan=False)
+
+    # Zero eval leakage: mutating ONLY eval prompts leaves TRAIN split & candidate_heads bit-identical
+    perm = np.random.default_rng(np.random.SeedSequence(4).spawn(5)[0]).permutation(8).tolist()
+    eval_idx = set(perm[4:])
+    clean_mut = [f"completely mutated eval prompt {i}" if i in eval_idx else clean[i] for i in range(8)]
+    corrupt_mut = [f"short mut {i}" if i in eval_idx else corrupt[i] for i in range(8)]
+    res_mut = mediator_interaction_audit(
+        h,
+        clean_mut,
+        corrupt_mut,
+        targets,
+        foils,
+        heads=None,
+        k_heads=3,
+        mode="denoise",
+        n_controls=3,
+        seed=4,
+    )
+    assert res_mut.train_split_sha256 == res.train_split_sha256
+    assert res_mut.eval_split_sha256 != res.eval_split_sha256
+    assert res_mut.candidate_heads == res.candidate_heads
+
 
 
 
