@@ -75,6 +75,9 @@ __all__ = [
     "rotated_mixture_deltas",
     "recipe_delta_acts",
     "heldout_passages",
+    "capture_activations",
+    "check_finite",
+    "format_prompts",
     "MAX_RECIPE_CHARS",
     "MAX_JSON_BYTES",
 ]
@@ -1255,3 +1258,9 @@ def audit_recipe(
                              min_attainable_p_holm=holm_power["min_attainable_p_holm"],
                              power_sufficient=holm_power["power_sufficient"],
                              exploratory=not holm_power["power_sufficient"])
+
+
+# Clean public aliases for cross-module helpers
+capture_activations = _capture
+check_finite = _check_finite
+format_prompts = _format_prompts

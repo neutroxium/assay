@@ -30,7 +30,7 @@ import torch
 from ._passages import calibration_passages
 from .model import ModelHandle
 
-__all__ = ["residual_norms", "residual_unit", "unit", "cache_dir", "CALIB_VERSION"]
+__all__ = ["residual_norms", "residual_unit", "unit", "cache_dir", "CALIB_VERSION", "atomic_write_text"]
 
 CALIB_VERSION = 2
 
@@ -197,3 +197,4 @@ def residual_unit(h: ModelHandle, layer: int) -> float:
 
 
 unit = residual_unit
+atomic_write_text = _atomic_write_text

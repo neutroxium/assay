@@ -41,7 +41,8 @@ from .registry import Adapter, get_adapter
 __all__ = ["ModelHandle", "load_model", "wrap_model", "apply_lora_adapter", "normalize_model_source",
            "validate_chat_template", "default_hf_home", "default_hub_cache", "resolve_dtype", "repo_root",
            "auto_dtype", "estimate_params", "MAX_CONFIG_BYTES", "MAX_SAFETENSORS_HEADER_BYTES",
-           "MAX_CHAT_TEMPLATE_CHARS"]
+           "MAX_CHAT_TEMPLATE_CHARS", "check_text", "preflight_safetensors", "preflight_local_dir",
+           "read_json", "file_sha256"]
 
 
 def repo_root() -> Path:
@@ -1175,3 +1176,11 @@ def _source_dir(name_or_path: str, revision: str | None, cache_dir: str | None) 
     except Exception:  # noqa: BLE001 - provenance only: never fail a load over it
         return None
     return str(Path(f).resolve().parent) if f else None
+
+
+# Clean public aliases for cross-module internal helpers (underscore names remain for backward compatibility)
+check_text = _check_text
+preflight_safetensors = _preflight_safetensors
+preflight_local_dir = _preflight_local_dir
+read_json = _read_json
+file_sha256 = _sha256

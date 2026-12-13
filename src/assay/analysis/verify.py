@@ -34,7 +34,7 @@ from .causal import _next_logprobs
 
 __all__ = ["MODES", "Procedure", "ProcedureResult", "EqualityResult", "parse_neurons", "resolve", "as_interventions",
            "check_range", "run_procedure", "run_recipe_procedure", "weights_fingerprint", "compile_edit",
-           "compile_recipe", "tolerance", "equality_check", "recipe_equality_check"]
+           "compile_recipe", "tolerance", "equality_check", "recipe_equality_check", "prepare_recipe"]
 
 MODES = ("add", "mul", "clamp", "mean")
 
@@ -509,4 +509,7 @@ def run_recipe_procedure(
         rank=rank,
         p=p,
     )
+
+
+prepare_recipe = _prepare_recipe
 

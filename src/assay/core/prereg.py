@@ -38,6 +38,9 @@ __all__ = [
     "provenance_receipt",
     "save_prereg",
     "load_prereg",
+    "no_duplicate_object_pairs",
+    "normalize_verb",
+    "normalize_mode",
 ]
 
 PREREG_SCHEMA_VERSION = 1
@@ -1370,4 +1373,9 @@ def provenance_receipt(prereg_path: str | Path, result_path: str | Path) -> dict
             "deviations": ver.deviations,
         }
     )
+
+
+no_duplicate_object_pairs = _no_duplicate_object_pairs
+normalize_verb = _normalize_verb
+normalize_mode = _normalize_mode
 

@@ -45,6 +45,8 @@ __all__ = [
     "causal_erasure_test",
     "compile_erasure",
     "erasure_equality_check",
+    "split_sha256",
+    "capture_resid_vecs",
 ]
 
 
@@ -67,6 +69,10 @@ def _capture_resid_vecs(
         cap = _capture(h, batch, resid=[layer], clean=True)
         chunks.append(_vec_at(cap["resid"][layer], cap["mask"], position))
     return torch.cat(chunks, dim=0)
+
+
+split_sha256 = _split_sha
+capture_resid_vecs = _capture_resid_vecs
 
 
 def _safe_cohens_d(pos: np.ndarray, neg: np.ndarray) -> float:

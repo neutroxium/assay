@@ -487,7 +487,7 @@ def test_negative_scientific_notation_is_a_value_not_an_option(capsys):
 # ============================================================================ 5. hygiene and scripts
 def test_src_assay_has_no_removed_subsystem_leftovers():
     files = sorted((REPO / "src" / "assay").rglob("*.py"))
-    assert len(files) == 36  # 34 + analysis/features.py + analysis/geometry.py
+    assert len(files) == 56  # modularized patching/ (9), features/ (5), and cli/ (9) packages
     banned = ("neutrox", "gradio", "fonts.googleapis.com")
     hits = [(f.relative_to(REPO).as_posix(), b) for f in files for b in banned
             if b.lower() in f.read_text(encoding="utf-8").lower()]

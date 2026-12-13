@@ -60,6 +60,9 @@ __all__ = [
     "DEFAULT_EVAL_PROMPTS",
     "INJECTION_A",
     "INJECTION_B",
+    "is_layernorm",
+    "select_position_vecs",
+    "as_recipe_term",
 ]
 
 KL_FLOOR = 1e-4  # nats: marginal floor of the cross-potency normalisation
@@ -133,6 +136,9 @@ def _is_layernorm(mod: Any) -> bool:
         return True
     name = type(mod).__name__
     return name.endswith("LayerNorm") and "RMS" not in name and not hasattr(mod, "variance_epsilon")
+
+
+is_layernorm = _is_layernorm
 
 
 def effective_norm_gain(h: ModelHandle, mod: Any) -> torch.Tensor:
@@ -748,6 +754,9 @@ def _vec_at(r: torch.Tensor, mask: torch.Tensor, position: str) -> torch.Tensor:
     return torch.stack(out)
 
 
+select_position_vecs = _vec_at
+
+
 def _resid_at(h: ModelHandle, prompts, target: int, position: str, ivs=()) -> torch.Tensor:
     """Residual after ``target`` reduced per prompt [N, d_model] (under ``ivs`` if given, else hook-free)."""
     batch = h.model_inputs(list(prompts))
@@ -1181,3 +1190,6 @@ def split_shared_vs_specific(
     return SharedSpecificSplit(roles=roles, target_layer=ds[0].target_layer, k=k_eff, shared_min_roles=smr,
                                jaccard_matrix=J, shared_poles=shared, pole_agnostic_shared=agnostic,
                                role_specific=specific)
+
+
+as_recipe_term = _as_term
