@@ -1,18 +1,27 @@
 # Assay architecture
 
-The package is `assay` (Python >= 3.11, `src/` layout). It has 36 Python modules plus 4 static workbench assets.
+The package is `assay` (Python >= 3.11, `src/` layout). It has 56 Python modules plus 4 static workbench assets.
 `core/` loads checkpoints and LoRA adapters, resolves model families, hooks MLP neurons, attention heads, and residual
 streams, runs the chunked forward engine, checks pre-registration integrity digests, and holds all statistical
-estimators. `analysis/` has one module per instrument, each coded against `core.model.ModelHandle`. `cli.py` is the
-command line, and `web/` is a local loopback workbench that runs the same commands. Method definitions live in
-[docs/METHODS.md](docs/METHODS.md).
+estimators. `analysis/` contains one module or subpackage per instrument, each coded against `core.model.ModelHandle`.
+`cli/` is the command line, and `web/` is a local loopback workbench that runs the same commands. Method definitions
+live in [docs/METHODS.md](docs/METHODS.md) and the full Python API reference lives in [docs/API.md](docs/API.md).
 
 ## Layout
 
 ```text
 src/assay/
   __init__.py          public API (lazy re-exports via __getattr__; __version__)
-  cli.py               the `assay` CLI: 22 top-level commands (26 subcommands), strict RFC 8259 JSON, exit codes 0 / 1 / 2
+  cli/                 the `assay` CLI: 22 top-level commands (26 subcommands), strict RFC 8259 JSON, exit codes 0 / 1 / 2
+    __init__.py        main(), public/compat re-exports, 22-command docstring
+    __main__.py        `python -m assay.cli` entrypoint
+    common.py          argument types, model/pair loaders, file readers, _emit()
+    formatters.py      human-readable text formatters (audit, decompose, transplant)
+    commands_core.py   audit, ablate, steer, phase, interactions, decompose, oscilloscope, verify, transplant
+    commands_v05.py    scan, erase, trajectory, report, compare, prereg
+    commands_v06.py    patch, features, geometry
+    commands_ops.py    info, doctor, cache, serve
+    parsers.py         build_parser() with per-group registration helpers
   core/
     __init__.py        lazy re-exports of the core names
     _passages.py       120 built-in passages; calibration slots 0-4, evaluation slots 5-9 per category
@@ -26,7 +35,7 @@ src/assay/
     prereg.py          PreregSpec, verify_result_against_prereg, provenance_receipt (canonical SHA-256 integrity digest)
     ram.py             ram_gb: RAM budget (ASSAY_RAM_GB, host total, cgroup limit, free memory)
     registry.py        FamilySpec, Adapter, 12 registered families (including looped `ouro`), detect_family
-    stats.py           empirical_p_{upper,lower,two_sided}, holm_bonferroni, benjamini_hochberg,
+    stats.py           empirical_p_{upper,lower,two_sided}, holm_bonferroni, assess_holm_power, benjamini_hochberg,
                        bootstrap_ci, bootstrap_diff_ci, cohens_d, cliffs_delta, spearman_rho,
                        effective_rank, stable_rank, loo_zscores, robust_zscore, wilson_ci, auroc, json_safe
     store.py           ActivationStore: per-neuron statistics and top-k contexts for both poles
@@ -38,17 +47,27 @@ src/assay/
     compare.py         compare_runs, RunComparison (exact reproducibility, setting/verdict/metric diffs)
     erasure.py         extract_concept_direction, causal_erasure_test (Haar orthogonal null), compile_erasure,
                        erasure_equality_check
-    features.py        SAEWeights / load_sae / save_sae / tiny_sae (safetensors only), audit_sae_feature (5-axis,
-                       error-term-preserving ablation), audit_linear_representation (4-axis LRH), fit_fastica,
-                       compare_concept_bases (4-way Probe / MLP / FastICA / SAE showdown)
+    features/          SAE falsification, 4-axis LRH, FastICA & basis showdown (5 modules):
+      __init__.py      public re-exports
+      sae.py           SAEWeights / load_sae / save_sae / tiny_sae (safetensors only), sae_ablate_residual, audit_sae_feature
+      lrh.py           LRH_PRESETS, get_lrh_preset, audit_linear_representation (4-axis LRH)
+      ica.py           FastICAResult, fit_fastica (pure-NumPy float64)
+      compare.py       BasisScoreEntry, BasisShowdownResult, compare_concept_bases (Probe / MLP / ICA / SAE)
     geometry.py        debiased_linear_cka (Song et al. unbiased HSIC), layer_spectral_profile (effective/stable rank,
                        participation ratio, O(Nd) anisotropy), representation_alignment_matrix, fit_tuned_lens,
                        evaluate_tuned_lens (closed-form primal/dual ridge)
     interactions.py    find_coupled_pairs, measure_pair_synergy, decompose_persona_vector, privilege_gate
     oscilloscope.py    inspect_neuron_oscilloscope, gate/up selectivity, unembedding meter, logit_lens
-    patching.py        compile_head_edit, head_equality_check (o_proj parity), direct_logit_attribution (DLA),
-                       activation_patching, attribution_patching (AtP + faithfulness), discover_and_verify_circuit,
-                       mediator_interaction_audit (joint vs marginals & backup-head amplification)
+    patching/          head verification, DLA, patching, AtP, circuits & mediators (9 modules):
+      __init__.py      public re-exports
+      presets.py       PATCHING_PRESETS, get_patching_preset, resolve_target_foil_ids
+      compile.py       compile_head_edit, head_equality_check (o_proj parity)
+      dla.py           direct_logit_attribution, frozen-norm linearization
+      cache.py         counterfactual run caching, unit patching, deduplication, null samplers
+      activation.py    activation_patching (split train/eval & exploratory)
+      atp.py           attribution_patching (zero-param-grad AtP + causal faithfulness check)
+      circuit.py       discover_and_verify_circuit (disjoint EVAL + dual circuit/token nulls)
+      mediators.py     mediator_interaction_audit (joint vs marginals & backup-head matrix)
     phase.py           sweep_dose_phase (p_sweep, Holm, JS), sweep_pair_landscape (p_grid, Holm)
     procrustes.py      fit_orthogonal_procrustes (minimum-norm polar completion), evaluate_procrustes,
                        layerwise_procrustes_profile (drift-permutation null + Holm)

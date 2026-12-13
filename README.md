@@ -1,13 +1,14 @@
 # Assay
 
-Assay tests mechanistic claims on open-weight language models against matched null controls.
-Every causal metric reports an empirical p-value, Holm-Bonferroni correction, and 95% bootstrap confidence intervals.
-Every command runs offline on a CPU, emits strict RFC 8259 JSON, and sends zero telemetry.
+Assay is a Python library and CLI for mechanistic interpretability research on open-weight language models.
+Given a claim about neurons, attention heads, directions, or weight diffs, Assay tests it against matched null controls and outputs empirical p-values, Holm-Bonferroni corrections, power checks, and 95% bootstrap confidence intervals.
+
+Assay runs offline on CPU (or GPU when available), emits strict RFC 8259 JSON, and sends zero telemetry.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/neutroxium/assay/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/neutroxium/assay/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square)
 ![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2d6a4f?style=flat-square)
-![Offline Tests](https://img.shields.io/badge/offline%20tests-1011%20passing-2d6a4f?style=flat-square)
+![Offline Tests](https://img.shields.io/badge/offline%20tests-1016%20passing-2d6a4f?style=flat-square)
 
 ## Install
 
@@ -43,7 +44,7 @@ assay report audit.json --format html --out audit_report.html
 
 ## Python API
 
-`import assay` loads lazily and exports all public symbols in `assay.__all__`.
+`import assay` loads submodules lazily and exports every public symbol in `assay.__all__` (see [docs/API.md](docs/API.md) for recommended entry points, signatures, and the full module reference).
 
 ```python
 import assay
@@ -73,17 +74,17 @@ Seven offline runnable scripts live in [examples/](examples/) and run in CI.
 
 ## Commands and nulls
 
-Assay provides 22 top-level CLI commands (26 subcommands) across 36 Python modules.
+Assay provides 22 top-level CLI commands (26 subcommands) across 56 Python modules.
 Model commands accept `--model` (Hub ID, HF URL, or folder), `--revision`, `--adapter`, `--family`, `--device`, `--dtype`, `--json`, and `--out`.
 Exit codes are `0` for success, `1` for a failed run or check, and `2` for invalid arguments.
 
 | Command | Purpose | Matched null or check |
 |---|---|---|
-| `assay audit RECIPE` | 4-axis MLP neuron recipe audit | Random neurons, Haar mixtures, Holm p-values, 95% CIs |
+| `assay audit RECIPE` | 4-axis MLP neuron recipe audit | Random neurons, Haar mixtures, 5-test joint Holm + power check, 95% CIs |
 | `assay ablate SPEC` | Own-top-K neuron ablation KL | Random active same-layer neurons |
 | `assay steer SPEC` | Signed dose steering and top-k shifts | Descriptive (no null) |
-| `assay phase curve RECIPE` | 1D dose-response sweep | Rotated mixtures, LOO max-stat `p_sweep`, Holm |
-| `assay phase landscape A B` | 2D pair dose grid | Random pairs per cell, `p_grid`, Holm |
+| `assay phase curve RECIPE` | 1D dose-response sweep | Rotated mixtures, LOO max-stat `p_sweep`, Holm + power check |
+| `assay phase landscape A B` | 2D pair dose grid | Random pairs per cell, `p_grid`, Holm + power check |
 | `assay interactions coupled` | Weight-space layer coupling leads | Within-layer robust z-scores |
 | `assay interactions synergy A B` | Causal pair non-additivity | Double-gated random same-layer pairs |
 | `assay decompose` | Sparse neuron vector decomposition | Haar-rotated basis, random neurons, privilege gate |
@@ -104,30 +105,30 @@ Exit codes are `0` for success, `1` for a failed run or check, and `2` for inval
 
 ## Local workbench
 
+Assay ships with a web UI for local use: `assay serve` (alias `assay ui`).
+
 ```bash
 assay serve                                                    # opens http://127.0.0.1:7860/
 assay serve --port 0 --no-browser --preload transplant.json    # preload a saved JSON run
 ```
 
-The workbench runs on the Python standard library with zero build step and zero external assets.
-It exposes 18 analysis verbs through the CLI parsers and renders pure DOM/SVG charts.
-It exports JSON, Markdown, HTML, and SVG files and compares saved runs side by side.
-One job runs at a time with up to 4 queued jobs and cooperative cancellation.
+It has no npm dependencies, no build step, and no external assets—only the Python standard library.
+It exposes 18 analysis verbs through the same CLI parsers, renders all plots as pure DOM and SVG, compares saved runs side by side, and exports results to JSON, Markdown, HTML, and SVG.
+One job runs at a time (up to 4 in queue) with cooperative cancellation.
 
 ![Assay local workbench rendering an offline transplant audit](assets/workbench-preview.png)
 
 > **Security boundary:** `assay serve` binds only to loopback (`127.0.0.1`, `::1`, or `localhost`).
-> The server checks `Host`, `Origin`, `Sec-Fetch-Site`, a per-process `X-Assay-Token` header, and a strict Content-Security-Policy.
-> HTTP endpoints reject file paths and run safetensors header preflight checks on local checkpoints.
-> Any local user or process can still reach the loopback port.
-> Read [SECURITY.md](SECURITY.md#the-local-workbench-assay-serve) before you run `assay serve` on a shared machine.
+> It checks `Host`, `Origin`, and `Sec-Fetch-Site` headers, a per-process `X-Assay-Token` header, and a strict Content-Security-Policy, refuses arbitrary file paths over HTTP, and runs safetensors header preflight on local checkpoints.
+> Any user or process on the same machine can still reach the loopback port—read [SECURITY.md](SECURITY.md#the-local-workbench-assay-serve) before running on a shared host.
 
 ## L4 benchmark results
 
-We ran the pre-registered `v0.6.0` benchmark on `Qwen/Qwen3-0.6B` and `Qwen/Qwen3-1.7B` (`NVIDIA L4 22.03 GB`, `bfloat16`, `seed = 0`, `38.4 min`).
-All 10 jobs finished cleanly, all 10 provenance receipts passed, and all 42 artifact SHA-256 digests matched.
-Job completion does not mean every hypothesis passed; the table below separates verified passes from nulls and regressions.
-Full tables, secondary presets, hashes, and confounds live in [docs/EMPIRICAL_BENCHMARKS_V06.md](docs/EMPIRICAL_BENCHMARKS_V06.md).
+This table summarizes the pre-registered `v0.6.0` validation suite on `Qwen/Qwen3-0.6B` and `Qwen/Qwen3-1.7B` (`NVIDIA L4 22.03 GB`, `bfloat16`, `seed = 0`, taking `38.4 minutes total` across all 10 jobs).
+
+All 10 jobs completed cleanly, all 10 cryptographic provenance receipts passed, and all 42 artifact SHA-256 hashes matched.
+Finishing cleanly does not mean every hypothesis passed: the table below separates verified passes from nulls, regressions, and confounds.
+Full tables, secondary presets, hashes, and confounds live in [docs/EMPIRICAL_BENCHMARKS_V06.md](docs/EMPIRICAL_BENCHMARKS_V06.md), and the complete 43-file artifact bundle is committed in [benchmarks/v06_l4/](benchmarks/v06_l4/) (verify offline with `python scripts/verify_v06_benchmark_bundle.py`).
 
 | Study | Verdict | `Qwen3-0.6B` | `Qwen3-1.7B` | Key caveat |
 |---|---|---|---|---|
@@ -139,23 +140,27 @@ Full tables, secondary presets, hashes, and confounds live in [docs/EMPIRICAL_BE
 
 ## Supported models and scope
 
-Assay supports 12 dense model families: `qwen3`, `qwen3_5`, `qwen2`, `llama`, `mistral`, `olmo`, `gemma`, `gemma2`, `gemma3`, `gpt2`, `gpt_neox`, and looped `ouro`.
-Eleven families have CLI `--tiny` fixtures, and `ouro` provides `tiny_looped_model()` for `transplant --ut-step`.
-Pass `--adapter` to merge pure-safetensors PEFT LoRA adapters without `peft`, or wrap models via `assay.wrap_model`.
-See [ARCHITECTURE.md](ARCHITECTURE.md#supported-model-families) for the full family table, module tree, and invariants.
+Assay supports 12 dense model families (see the [family table, invariants, and module tree](ARCHITECTURE.md#supported-model-families)):
 
-Assay focuses narrowly on falsification-first hypothesis testing on native weights and activations.
-It complements general hooking tools ([TransformerLens](https://github.com/TransformerLensOrg/TransformerLens), [nnsight](https://nnsight.net)), transcoder tracers ([circuit-tracer](https://github.com/safety-research/circuit-tracer)), and feature dashboards ([Neuronpedia](https://www.neuronpedia.org)).
+`qwen3`, `qwen3_5`, `qwen2`, `llama`, `mistral`, `olmo`, `gemma`, `gemma2`, `gemma3`, `gpt2`, `gpt_neox`, and `ouro` (looped).
+
+Eleven families ship with `--tiny` CLI fixtures for offline testing, and `ouro` provides `tiny_looped_model()` for `transplant --ut-step`.
+Pass `--adapter` to merge pure-safetensors PEFT LoRA weights (without installing `peft`), or wrap an in-memory PyTorch model with `assay.wrap_model`.
+
+Assay focuses narrowly on falsification-first hypothesis tests on native weights and activations.
+It complements general-purpose hooking libraries like [TransformerLens](https://github.com/TransformerLensOrg/TransformerLens) and [nnsight](https://nnsight.net), transcoder attribution tools like [circuit-tracer](https://github.com/safety-research/circuit-tracer), and feature dashboards like [Neuronpedia](https://www.neuronpedia.org).
+
+![Assay architecture diagram](assets/architecture.svg)
 
 ## Limits and caveats
 
-- **Holm power floor:** Empirical p-values use `p = (1 + #{c >= T - 1e-12}) / (n + 1)`. Use `n_null >= ceil(m / alpha) - 1` for `m` tests (`19` controls fail Holm when `m >= 2`).
-- **Compiled weight parity:** Neuron, recipe, and `o_proj` head edits match hooked logits within dtype tolerance and restore bit-for-bit. `compile_erasure` edits only layer `L`'s `down_proj` write. In `bfloat16`, it passes KL parity (`<= 0.01`) but fails raw-logit `0.05` tolerance. Run `assay erase --compile-check` in `float32` or `float64` to exit `0`.
-- **Pre-registration integrity:** `assay prereg` checks an unkeyed canonical `spec_sha256` digest on load. Commit or timestamp `spec_sha256` externally before running to make the file tamper-evident.
-- **Small built-in corpora:** Built-in passages split cleanly into 60 calibration and 60 evaluation slots, but they are small. Supply domain prompts with `--text` or `--prompt` for substantive studies.
-- **Dense models only:** Assay explicitly rejects routed MoE models. Gemma2, Gemma3, OLMo2, and OLMo3 apply post-MLP norms. Their doses are exact at MLP output and approximate in the residual stream.
-- **Descriptive vs. causal tools:** Weight scans, raw logit-lens curves, low-`rho` AtP (`< 0.7`), high CKA, and `tiny_sae` do not prove causal circuits.
-- **Security defaults:** Assay sets `trust_remote_code=False`, loads safetensors weights only, and refuses pickled `.bin` adapters.
+- **Holm power floor:** Empirical p-values use `p = (1 + #{c >= T - 1e-12}) / (n + 1)`. To reach significance `alpha` across `m` simultaneous tests under Holm-Bonferroni, you need `n_null >= ceil(m / alpha) - 1` (`19` controls cannot pass Holm when `m >= 2`). Use `assay.assess_holm_power(m, n_null)` to check before running.
+- **Compiled weight parity:** Neuron, recipe, and `o_proj` head edits match hooked logits within dtype tolerance and restore weights bit-for-bit. `compile_erasure` edits only layer `L`'s `down_proj` write, so in `bfloat16` it passes distributional KL parity (`<= 0.01`) but fails raw-logit parity (tolerance `0.05`). Run `assay erase --compile-check` in `float32` or `float64` to exit `0`.
+- **Pre-registration integrity:** `assay prereg` verifies an unkeyed canonical `spec_sha256` on load. Commit or timestamp `spec_sha256` externally before running to make the file tamper-evident.
+- **Small built-in corpora:** Built-in passages split cleanly into 60 calibration and 60 evaluation slots, which is small. Pass domain prompts with `--text` or `--prompt` for substantive studies.
+- **Dense models only:** Routed MoE models are explicitly rejected. Gemma2, Gemma3, OLMo2, and OLMo3 apply norms after the MLP, so doses are exact at MLP output and approximate in the residual stream.
+- **Descriptive vs. causal tools:** Weight scans, raw logit-lens curves, AtP runs with `rho < 0.7`, high debiased CKA, and synthetic `tiny_sae` fixtures are descriptive and do not establish causal circuits.
+- **Security defaults:** `trust_remote_code=False` and safetensors-only loading are enabled by default, and pickled `.bin` adapters are refused.
 
 ## Development
 
@@ -163,11 +168,13 @@ It complements general hooking tools ([TransformerLens](https://github.com/Trans
 pip install -e ".[dev]"
 ruff check src tests scripts examples
 node --check src/assay/web/static/app.js && node --check src/assay/web/static/charts.js
+python scripts/verify_v06_benchmark_bundle.py
+python scripts/build_v06_colab_notebook.py --check
 pytest
 ```
 
-All 1,011 tests run offline on random-weight tiny models (`HF_HUB_OFFLINE=1`, `OMP_NUM_THREADS=1`).
-See [ARCHITECTURE.md](ARCHITECTURE.md), [docs/METHODS.md](docs/METHODS.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CHANGELOG.md](CHANGELOG.md).
+All 1,016 tests run offline on random-weight tiny models (`HF_HUB_OFFLINE=1`, `OMP_NUM_THREADS=1`).
+See [docs/API.md](docs/API.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/METHODS.md](docs/METHODS.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), and [project banner](assets/assay-banner.svg).
 
 ## Citing and license
 

@@ -10,13 +10,16 @@ Every study below reports passing results, null results, regressions, and sample
 |---|---|
 | Protocol | [`docs/PREREG_V06_EMPIRICAL_BENCHMARK.md`](PREREG_V06_EMPIRICAL_BENCHMARK.md) |
 | Audited code commit | `284109cf4b331a7fb0047e26e3c71c5e5c478c66` (`assay==0.6.0`) |
-| Notebook (`notebooks/assay_v06_real_models_colab.ipynb`) | SHA-256 `0d83eb7e3304fd4df8eff736abdc3800168568c58e54d665855e5f33dd5b2f77` |
+| Notebook at L4 run (`notebooks/assay_v06_real_models_colab.ipynb`) | SHA-256 `0d83eb7e3304fd4df8eff736abdc3800168568c58e54d665855e5f33dd5b2f77` |
 | Study driver (`scripts/v06_colab_study.py`) | SHA-256 `d48bc6ad8b24197352efe8c64c7150af30a06918ae26a117d13787015bdbdc08` |
-| Staged wheel (`assay-0.6.0-py3-none-any.whl`) | SHA-256 `1d58127537829c50f9266df65601964ea80672a718c984d30bb297f4abe120ea` |
+| Staged wheel at L4 run (`assay-0.6.0-py3-none-any.whl`) | SHA-256 `1d58127537829c50f9266df65601964ea80672a718c984d30bb297f4abe120ea` |
+| Committed full artifact bundle (`benchmarks/v06_l4/`) | `43` files (`manifest.json` + `42/42` SHA-256 verified artifacts, `10/10` receipts) |
 | Committed manifest (`benchmarks/v06_l4_manifest.json`) | SHA-256 `4cba9a38f97bea30c2f7155543ed106351f95dfa06a2b17d9b9d4560b4933793` |
 | Committed summary (`benchmarks/v06_l4_summary.json`) | SHA-256 `33e39a701527ac6e738dc375e85badcd7fa83cec40afbce5a4003423a36985cb` |
 | Hardware and stack | `NVIDIA L4` (`22.03 GB` VRAM), `torch 2.14.1+cu130`, `transformers 5.24.1`, `numpy 2.4.6` |
 | Run settings | `CANARY = 0`, `bfloat16`, `seed = 0`, `2,242.44 s` script (`2,303.75 s` session, `38.4 min`) |
+
+> **Commit vs. notebook pin provenance:** The L4 validation run recorded here executed on audited commit `284109cf4b331a7fb0047e26e3c71c5e5c478c66` (using the staged wheel and notebook hashes listed in the table above). Subsequent maintenance commits refresh the deterministic pins inside `notebooks/assay_v06_real_models_colab.ipynb` to track current `HEAD` (verified via `python scripts/build_v06_colab_notebook.py --check`), while the committed 43-file L4 artifact bundle in [`benchmarks/v06_l4/`](../benchmarks/v06_l4/) remains verbatim and cryptographically verifiable offline.
 
 Pinned Hugging Face checkpoint revisions:
 
@@ -160,11 +163,15 @@ Aggregate mean KL reduction (`raw_kl - tuned_kl`) reached `+1.924` nats on `0.6B
 ## 4. Reproducing locally or on Colab
 
 ```bash
+# Offline cryptographic verification of the committed 43-file L4 bundle (42/42 SHA-256 hashes + 10/10 receipts)
+python scripts/verify_v06_benchmark_bundle.py
+
 # Offline zero-download rehearsal (CPU, ~1 min)
 python scripts/v06_colab_study.py --tiny-rehearsal --out-dir /tmp/assay_v06_tiny
 
-# Verify notebook and driver SHA-256 pins before any GPU run
+# Verify current HEAD notebook, wheel, and driver SHA-256 pins before any GPU run
 python scripts/build_v06_colab_notebook.py --check
 ```
 
+The complete 43-file L4 output bundle (`manifest.json`, `summary.json`, `benchmark_report.md`, and all 10 studies' `prereg`, `result`, `extras`, and `receipt` JSON files) lives verbatim in [`benchmarks/v06_l4/`](../benchmarks/v06_l4/).
 See [`docs/PREREG_V06_EMPIRICAL_BENCHMARK.md`](PREREG_V06_EMPIRICAL_BENCHMARK.md) and [`notebooks/assay_v06_real_models_colab.ipynb`](../notebooks/assay_v06_real_models_colab.ipynb) for the pinned execution protocol.

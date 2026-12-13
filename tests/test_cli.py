@@ -496,4 +496,4 @@ def test_version_is_in_sync_everywhere():
     changelog = (root / "CHANGELOG.md").read_text(encoding="utf-8")
     assert pyproject["name"] == "assay" and pyproject["scripts"] == {"assay": "assay.cli:main"}
     assert assay.__version__ == pyproject["version"] == cff[0] == "0.6.0" and len(cff) == 1
-    assert "## [0.6.0] - 2026-12-11" in changelog
+    assert "## [0.6.0] - 2026-12-12" in changelog

@@ -7,6 +7,18 @@ contain breaking changes.
 
 ## [Unreleased]
 
+### Added
+
+- **Statistical power metadata & unified Holm reporting:** Added `assay.assess_holm_power` (`assay.core.stats`), wired `min_attainable_p_holm`, `power_sufficient`, and explicit `UNDERPOWERED` warnings into `audit_recipe`, `sweep_dose_phase`, `sweep_pair_landscape`, `audit_transplant`, `evaluate_tuned_lens`, and `representation_alignment_matrix`, and unified 5-test joint Holm reporting across CLI, Markdown/HTML reports, and the local workbench (`charts.js`).
+- **Complete 43-file L4 benchmark bundle & offline verifier:** Committed all 43 verbatim L4 validation artifacts in `benchmarks/v06_l4/` alongside `scripts/verify_v06_benchmark_bundle.py` (`42/42` SHA-256 hash checks + `10/10` fresh cryptographic `provenance_receipt` and `extended_receipt_sha256` verification).
+- **Curated Python API reference & packaging metadata:** Added `docs/API.md` covering recommended entry points, all 153 symbols in `assay.__all__`, and the pre-1.0 stability policy; added `[project.urls]` to `pyproject.toml`.
+- **Cross-OS & wheel CI:** Expanded `.github/workflows/ci.yml` to run on both `ubuntu-latest` and `windows-latest` (Python 3.11 and 3.12), verify Colab notebook pins and the L4 benchmark bundle, and run an end-to-end `wheel-smoke` job testing the built `.whl` CLI and local workbench HTTP API.
+
+### Changed
+
+- **Modularized `patching`, `features`, and `cli` into packages:** Split `src/assay/analysis/patching.py` (9 modules), `src/assay/analysis/features.py` (5 modules), and `src/assay/cli.py` (9 modules, including `__main__.py`) with 100% backward-compatible imports, no private cross-module imports, and an updated 22-command (26-subcommand) CLI docstring.
+- Refreshed `notebooks/assay_v06_real_models_colab.ipynb` deterministic pins for the modularized package layout and polished `README.md`, `ARCHITECTURE.md`, and `docs/EMPIRICAL_BENCHMARKS_V06.md`.
+
 ## [0.6.0] - 2026-12-12
 
 Release `0.6.0` expands Assay to 36 Python modules, 22 top-level CLI commands (26 subcommands), and 18 workbench verbs.

@@ -638,3 +638,14 @@ def test_all_examples_and_cli_commands_registered():
         "report", "compare", "info", "doctor", "cache",
     }
     assert expected_cmds <= set(sub.choices)
+
+
+def test_api_doc_matches_assay_all():
+    import re
+
+    import assay
+
+    api_doc = (REPO / "docs" / "API.md").read_text(encoding="utf-8")
+    _, full_section = api_doc.split("## Full Public API by Module", 1)
+    documented = set(re.findall(r"^\|\s*`([^`]+)`\s*\|\s*(?:function|class|constant)\s*\|", full_section, re.M))
+    assert documented == set(assay.__all__)
