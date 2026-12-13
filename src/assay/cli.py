@@ -239,16 +239,38 @@ def _single_term(s: str, what: str):
 # ============================================================================ 1. audit
 def _audit_text(r) -> str:
     d, rn, rm, ps = r.dose_audit, r.random_neuron_controls, r.rotated_mixture_controls, r.position_split
-    lines = [f"Recipe {r.recipe.canonical_str} on {r.model}", "",
-             f"(a) natural range: worst regime {d.overall_ood_regime}, max |da|/peak {d.max_abs_ratio:.3g} "
-             f"(median {d.median_abs_ratio:.3g}) over {d.n_calib_tokens} calibration tokens ({d.calib_source})"]
+    hj = getattr(r, "holm_p_values", None) or {}
+    hp_rp = hj.get("random_prompt_kl", rn.p_prompt_kl_holm)
+    hp_re = hj.get("random_eval_kl", rn.p_eval_kl_holm)
+    hp_rl = hj.get("random_abs_delta_loss", rn.p_abs_delta_loss_holm)
+    hp_mp = hj.get("mixture_prompt_kl", rm.p_prompt_kl_holm)
+    hp_me = hj.get("mixture_eval_kl", rm.p_eval_kl_holm)
+    lines = [f"Recipe {r.recipe.canonical_str} on {r.model}"]
+    pwr = getattr(r, "power_sufficient", None)
+    exp = getattr(r, "exploratory", None)
+    min_p_h = getattr(r, "min_attainable_p_holm", None)
+    if pwr is False or exp is True:
+        min_txt = f"{min_p_h:.4g}" if isinstance(min_p_h, (int, float)) else "n/a"
+        lines.append(
+            f"EXPLORATORY / UNDERPOWERED (min attainable p_Holm = {min_txt} > alpha = 0.05; 5-test joint Holm)"
+        )
+    lines += [
+        "",
+        f"(a) natural range: worst regime {d.overall_ood_regime}, max |da|/peak {d.max_abs_ratio:.3g} "
+        f"(median {d.median_abs_ratio:.3g}) over {d.n_calib_tokens} calibration tokens ({d.calib_source})",
+    ]
     for t in d.terms:
         lines.append(f"    {t.term:<16} dose {t.dose_resid:+.4g} resid  da {t.delta_act_raw:+.4g}  natural |a| peak "
                      f"{t.natural_abs_peak:.4g}  ratio {t.abs_dose_to_abs_peak_ratio:.3g}  {t.ood_regime}")
-    lines += [f"(b) random neurons ({rn.n_controls}): prompt KL {rn.prompt_kl_recipe:.4g} p={rn.p_prompt_kl:.3g}; "
-              f"eval KL {rn.kl_recipe:.4g} p={rn.p_eval_kl:.3g}; delta loss {rn.delta_loss_recipe:+.4f} "
-              f"p={rn.p_abs_delta_loss:.3g}",
-              f"(c) rotated mixtures ({rm.n_mixtures}): prompt KL p={rm.p_prompt_kl:.3g}; eval KL p={rm.p_eval_kl:.3g}"]
+    lines += [
+        f"(b) random neurons ({rn.n_controls}): "
+        f"prompt KL {rn.prompt_kl_recipe:.4g} p_Holm (5-test joint)={hp_rp:.3g} (raw p={rn.p_prompt_kl:.3g}); "
+        f"eval KL {rn.kl_recipe:.4g} p_Holm (5-test joint)={hp_re:.3g} (raw p={rn.p_eval_kl:.3g}); "
+        f"delta loss {rn.delta_loss_recipe:+.4f} p_Holm (5-test joint)={hp_rl:.3g} (raw p={rn.p_abs_delta_loss:.3g})",
+        f"(c) rotated mixtures ({rm.n_mixtures}): "
+        f"prompt KL p_Holm (5-test joint)={hp_mp:.3g} (raw p={rm.p_prompt_kl:.3g}); "
+        f"eval KL p_Holm (5-test joint)={hp_me:.3g} (raw p={rm.p_eval_kl:.3g})",
+    ]
     if ps is not None:
         lines.append(f"(d) position split: KL from clean all {ps.kl_all_from_clean:.4g}, prefix only "
                      f"{ps.kl_prefix_from_clean:.4g}, generation only {ps.kl_gen_from_clean:.4g}; prefix persistence "
@@ -256,7 +278,7 @@ def _audit_text(r) -> str:
     f = r.verdict_flags
     lines.append(f"flags: ood_free={f['ood_free']} beats_random_neurons={f['beats_random_neurons_prompt']} "
                  f"beats_rotated_mixtures={f['beats_rotated_mixtures_prompt']} "
-                 f"prefix_sufficient={f['prefix_sufficient']}")
+                 f"prefix_sufficient={f['prefix_sufficient']} power_sufficient={pwr}")
     lines += [f"warning: {w}" for w in r.warnings]
     lines += ["", r.caveat]
     return "\n".join(lines)

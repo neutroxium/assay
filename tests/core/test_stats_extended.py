@@ -10,6 +10,7 @@ import torch
 
 from assay.core.stats import (
     TIE_TOL,
+    assess_holm_power,
     auroc,
     benjamini_hochberg,
     bootstrap_ci,
@@ -316,6 +317,7 @@ def test_public_exports_for_stats_and_engine_divergences():
         "empirical_p_lower",
         "empirical_p_two_sided",
         "holm_bonferroni",
+        "assess_holm_power",
         "benjamini_hochberg",
         "bootstrap_ci",
         "bootstrap_diff_ci",
@@ -341,3 +343,59 @@ def test_public_exports_for_stats_and_engine_divergences():
     for name in engine_names:
         assert name in assay.__all__ and name in assay.core.__all__
         assert getattr(assay, name) is getattr(assay.core, name) is getattr(engine, name)
+
+
+def test_assess_holm_power_thresholds_warnings_and_validation():
+    # Default 5-test audit family with 19 controls -> min attainable Holm p = 5 / 20 = 0.25 (underpowered)
+    p_under = assess_holm_power(5, 19)
+    assert p_under["m_tests"] == 5
+    assert p_under["min_n_null"] == 19
+    assert p_under["alpha"] == 0.05
+    assert p_under["min_attainable_p_holm"] == pytest.approx(0.25, abs=1e-12)
+    assert p_under["power_sufficient"] is False
+    assert p_under["recommended_min_n_null"] == 99
+    assert isinstance(p_under["warning"], str) and p_under["warning"].startswith("UNDERPOWERED:")
+    assert "99" in p_under["warning"]
+
+    # Boundary: 99 null draws makes 5 / 100 = 0.05 <= alpha -> powered, no warning
+    p_ok = assess_holm_power(5, 99)
+    assert p_ok["min_attainable_p_holm"] == pytest.approx(0.05, abs=1e-12)
+    assert p_ok["power_sufficient"] is True
+    assert p_ok["recommended_min_n_null"] == 99
+    assert p_ok["warning"] is None
+
+    # 98 null draws -> 5 / 99 > 0.05 -> underpowered
+    p_98 = assess_holm_power(5, 98)
+    assert p_98["power_sufficient"] is False
+    assert p_98["warning"] is not None
+
+    # min_n_null = 0 caps min_attainable_p_holm at 1.0
+    p_zero = assess_holm_power(4, 0, alpha=0.05)
+    assert p_zero["min_attainable_p_holm"] == 1.0
+    assert p_zero["power_sufficient"] is False
+    assert p_zero["recommended_min_n_null"] == 79
+    assert p_zero["warning"] is not None and p_zero["warning"].startswith("UNDERPOWERED:")
+
+    # Single test with 19 nulls is exactly powered at alpha = 0.05
+    p_single = assess_holm_power(1, 19, alpha=0.05)
+    assert p_single["min_attainable_p_holm"] == pytest.approx(0.05, abs=1e-12)
+    assert p_single["power_sufficient"] is True
+    assert p_single["recommended_min_n_null"] == 19
+    assert p_single["warning"] is None
+
+    # Custom alpha
+    p_custom = assess_holm_power(3, 29, alpha=0.10)
+    assert p_custom["min_attainable_p_holm"] == pytest.approx(0.10, abs=1e-12)
+    assert p_custom["power_sufficient"] is True
+    assert p_custom["recommended_min_n_null"] == 29
+
+    # Input validation
+    for bad_m in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="m_tests"):
+            assess_holm_power(bad_m, 19)  # type: ignore[arg-type]
+    for bad_n in (-1, True, 1.5):
+        with pytest.raises(ValueError, match="min_n_null"):
+            assess_holm_power(1, bad_n)  # type: ignore[arg-type]
+    for bad_a in (0.0, 1.0, -0.05, 1.5, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="alpha"):
+            assess_holm_power(1, 19, alpha=bad_a)  # type: ignore[arg-type]

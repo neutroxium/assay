@@ -52,7 +52,14 @@ from assay.core.engine import (
     unembed_rows,
 )
 from assay.core.hooks import suspended
-from assay.core.stats import effective_rank, empirical_p_upper, holm_bonferroni, json_safe, spearman_rho
+from assay.core.stats import (
+    assess_holm_power,
+    effective_rank,
+    empirical_p_upper,
+    holm_bonferroni,
+    json_safe,
+    spearman_rho,
+)
 from assay.core.stats import rankdata as _rankdata
 
 __all__ = [
@@ -1145,6 +1152,8 @@ class TransplantAuditResult:
     layer_profile: list[LayerTransplantAudit] | None = None
     component_synergy: ComponentSynergy | None = None
     procrustes: Any | None = None
+    min_attainable_p_holm: float | None = None
+    power_sufficient: bool | None = None
 
     @property
     def restored(self) -> bool:
@@ -1545,8 +1554,17 @@ def audit_transplant(
 
     # 3. top-k% neuron transplants vs two nulls
     nts: list[NeuronTransplant] = []
+    active_holm_powers: list[dict[str, Any]] = []
     if run_neuron_transplant:
         nts = _neuron_transplants(h_base, h_target, wd, sc, fracs, n_controls, seed, check_budget=check_budget)
+        if nts:
+            nt_power = assess_holm_power(len(nts), n_controls, alpha=0.05)
+            active_holm_powers.append(nt_power)
+            if nt_power["warning"] is not None:
+                warnings.append(
+                    f"UNDERPOWERED: neuron subsets ({len(nts)} k-fractions, n_controls={n_controls}) — "
+                    + nt_power["warning"].removeprefix("UNDERPOWERED: ")
+                )
 
     # 4. recruitment
     rec = None
@@ -1571,6 +1589,23 @@ def audit_transplant(
             seed=seed,
             check_budget=check_budget,
         )
+        if proc.layers:
+            m_proc = max(
+                sum(1 for r_l in proc.layers if r_l.eval.p_heldout_r_rot is not None),
+                sum(1 for r_l in proc.layers if r_l.eval.p_heldout_centered_r_rot is not None),
+            ) or len(proc.layers)
+            proc_power = assess_holm_power(m_proc, proc.n_permutations, alpha=0.05)
+            active_holm_powers.append(proc_power)
+            if proc_power["warning"] is not None:
+                warnings.append(
+                    f"UNDERPOWERED: Procrustes anchors ({m_proc} layers, n_permutations={proc.n_permutations}) — "
+                    + proc_power["warning"].removeprefix("UNDERPOWERED: ")
+                )
+
+    min_p_holm_overall = (
+        max(float(p["min_attainable_p_holm"]) for p in active_holm_powers) if active_holm_powers else None
+    )
+    power_ok_overall = all(bool(p["power_sufficient"]) for p in active_holm_powers) if active_holm_powers else None
 
     sha_b1, sha_t1 = full_weights_sha256(h_base), full_weights_sha256(h_target)
     integrity = {"base_sha256_before": sha_b0, "base_sha256_after": sha_b1, "target_sha256_before": sha_t0,
@@ -1598,7 +1633,9 @@ def audit_transplant(
         n_forward_passes=sc.n_passes,
         layer_profile=layer_prof,
         component_synergy=comp_syn,
-        procrustes=proc)
+        procrustes=proc,
+        min_attainable_p_holm=min_p_holm_overall,
+        power_sufficient=power_ok_overall)
 
 
 # ============================================================================ neuron transplants

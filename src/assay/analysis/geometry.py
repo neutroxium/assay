@@ -26,6 +26,7 @@ from assay.core.engine import UNEMBED_ROW_CHUNK, _check_chunk_rows, kl_rows
 from assay.core.hooks import suspended
 from assay.core.model import ModelHandle
 from assay.core.stats import (
+    assess_holm_power,
     bootstrap_ci,
     effective_rank,
     empirical_p_upper,
@@ -431,6 +432,8 @@ class AlignmentMatrixResult:
     warnings: list[str]
     caveat: str
     bos_tokens_skipped: int = 0
+    min_attainable_p_holm: float | None = None
+    power_sufficient: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
@@ -576,12 +579,12 @@ def representation_alignment_matrix(
     diag_bia = [bia_mat[L][L] for L in range(n_diag)]
     p_diag: list[float | None] = [None] * n_diag
     p_diag_holm: list[float | None] = [None] * n_diag
+    valid_diag_layers: list[int] = []
 
     if np_i > 0:
         ss = np.random.SeedSequence(seed_i)
         rng = np.random.default_rng(ss)
         perms = [rng.permutation(n_tok_b) for _ in range(np_i)]
-        valid_diag_layers: list[int] = []
         valid_raw_ps: list[float] = []
         for L in range(n_diag):
             if check_budget is not None:
@@ -637,6 +640,11 @@ def representation_alignment_matrix(
             else:
                 warnings.append("Skipped diagonal Procrustes because too few tokens exist for a train/test split.")
 
+    m_align = len(valid_diag_layers) if (np_i > 0 and valid_diag_layers) else n_diag
+    align_power = assess_holm_power(m_align, np_i, alpha=0.05) if m_align >= 1 else None
+    if align_power is not None and align_power["warning"] is not None:
+        warnings.append(align_power["warning"])
+
     valid_d = [v for v in diag_deb if v is not None]
     mean_diag = float(np.mean(valid_d)) if valid_d else 0.0
     caveat = (
@@ -675,6 +683,8 @@ def representation_alignment_matrix(
         warnings=warnings,
         caveat=caveat,
         bos_tokens_skipped=bos_skipped_b,
+        min_attainable_p_holm=None if align_power is None else align_power["min_attainable_p_holm"],
+        power_sufficient=None if align_power is None else align_power["power_sufficient"],
     )
 
 
@@ -924,6 +934,8 @@ class TunedLensResult:
     bos_tokens_skipped: int = 0
     exploratory: bool = False
     passes: bool = False
+    min_attainable_p_holm: float | None = None
+    power_sufficient: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         d = json_safe(asdict(self))
@@ -1346,6 +1358,10 @@ def evaluate_tuned_lens(
     inter_stats = [ls for ls in layer_stats if ls.layer != last_l]
     inter_reds = [ls.kl_reduction for ls in inter_stats]
     mean_red = float(np.mean(inter_reds)) if inter_reds else 0.0
+    m_tl = len(inter_layers) if (np_i > 0 and inter_layers) else len(inter_stats)
+    tl_power = assess_holm_power(m_tl, np_i, alpha=0.05) if m_tl >= 1 else None
+    if tl_power is not None and tl_power["warning"] is not None:
+        warnings.append(tl_power["warning"])
     passes = (
         False
         if exploratory or np_i == 0
@@ -1387,4 +1403,6 @@ def evaluate_tuned_lens(
         bos_tokens_skipped=bos_skipped_tr + bos_skipped_ev,
         exploratory=exploratory,
         passes=passes,
+        min_attainable_p_holm=None if tl_power is None else tl_power["min_attainable_p_holm"],
+        power_sufficient=None if tl_power is None else tl_power["power_sufficient"],
     )

@@ -536,3 +536,156 @@ def test_audit_bootstrap_ci_and_holm_bonferroni_p_values():
     assert "prompt_kl_ci_95" in d and "holm_p_values" in d
     json.dumps(d, allow_nan=False)
 
+
+def test_audit_holm_power_metadata_warnings_and_unified_interfaces():
+    import shutil
+    import subprocess
+
+    from assay import cli
+    from assay.analysis.geometry import evaluate_tuned_lens, representation_alignment_matrix
+    from assay.analysis.phase import sweep_dose_phase, sweep_pair_landscape
+    from assay.analysis.report import render_html_report, render_markdown_report
+    from assay.analysis.transplant import audit_transplant
+    from assay.core.testing import tiny_transplant_pair
+    from assay.web import server as server_mod
+
+    h = tiny_model("qwen3", dtype="float32", n_layers=2, d_model=16, d_mlp=32)
+    eval_texts = ["The quick brown fox jumps over the lazy dog.", "A quiet river runs through the valley."]
+
+    # 1. Default n_controls=19, n_mixtures=19 -> 5-test joint Holm floor is 5/20 = 0.25 (underpowered)
+    r_under = A.audit_recipe(
+        h, "L0 N5 +1.0", prompts=["Who are you?"], eval_texts=eval_texts,
+        n_controls=19, n_mixtures=19, run_position_split=False, condition_batch_size=32, seed=0,
+    )
+    assert r_under.min_attainable_p_holm == pytest.approx(0.25, abs=1e-12)
+    assert r_under.power_sufficient is False
+    assert r_under.exploratory is True
+    assert any(w.startswith("UNDERPOWERED:") for w in r_under.warnings)
+    d_under = r_under.to_dict()
+    assert d_under["min_attainable_p_holm"] == pytest.approx(0.25, abs=1e-12)
+    assert d_under["power_sufficient"] is False
+    assert d_under["exploratory"] is True
+    assert d_under["verdict_flags"]["power_sufficient"] is False
+    assert d_under["verdict_flags"]["min_attainable_p_holm"] == pytest.approx(0.25, abs=1e-12)
+
+    # 2. Powered budget n_controls=99, n_mixtures=99 -> min_attainable_p_holm = 0.05 -> power_sufficient=True
+    r_ok = A.audit_recipe(
+        h, "L0 N5 +1.0", prompts=["Who are you?"], eval_texts=eval_texts,
+        n_controls=99, n_mixtures=99, run_position_split=False, condition_batch_size=32, seed=0,
+    )
+    assert r_ok.min_attainable_p_holm == pytest.approx(0.05, abs=1e-12)
+    assert r_ok.power_sufficient is True
+    assert r_ok.exploratory is False
+    assert not any(w.startswith("UNDERPOWERED:") for w in r_ok.warnings)
+
+    # 3. Unified CLI, Markdown, HTML, and Web charts.js reporting for audit
+    txt_under = cli._audit_text(r_under)
+    assert "p_Holm (5-test joint)" in txt_under and "raw p=" in txt_under
+    assert "EXPLORATORY / UNDERPOWERED" in txt_under and "0.25" in txt_under
+
+    txt_ok = cli._audit_text(r_ok)
+    assert "p_Holm (5-test joint)" in txt_ok and "raw p=" in txt_ok
+    assert "EXPLORATORY / UNDERPOWERED" not in txt_ok
+
+    md_under = render_markdown_report(r_under)
+    html_under = render_html_report(r_under)
+    for rendered in (md_under, html_under):
+        assert "p_Holm (5-test joint)" in rendered
+        assert "raw p" in rendered
+        assert "EXPLORATORY / UNDERPOWERED" in rendered
+
+    md_ok = render_markdown_report(r_ok)
+    assert "p_Holm (5-test joint)" in md_ok and "raw p" in md_ok
+    assert "EXPLORATORY / UNDERPOWERED" not in md_ok
+
+    node = shutil.which("node")
+    if node is not None:
+        charts_js = Path(server_mod.__file__).parent / "static" / "charts.js"
+        chk = subprocess.run([node, "--check", str(charts_js)], capture_output=True, text=True, check=False)
+        assert chk.returncode == 0, chk.stderr
+        js_script = (
+            "const fs = require('fs');\n"
+            "class FakeNode {\n"
+            "  constructor(tag) { this.tag = tag; this.attrs = {}; this.children = []; this.textContent = ''; }\n"
+            "  setAttribute(k, v) { this.attrs[k] = String(v); }\n"
+            "  appendChild(c) { this.children.push(c); return c; }\n"
+            "  replaceChildren(...cs) { this.children = cs; }\n"
+            "  addEventListener() {}\n"
+            "  allText() {\n"
+            "    let s = this.textContent || '';\n"
+            "    for (const c of this.children) s += ' ' + (c instanceof FakeNode ? c.allText() : String(c));\n"
+            "    return s;\n"
+            "  }\n"
+            "}\n"
+            "global.Node = FakeNode;\n"
+            "global.window = {};\n"
+            "global.document = {\n"
+            "  documentElement: { clientWidth: 1000 },\n"
+            "  createElement: (t) => new FakeNode(t),\n"
+            "  createElementNS: (_ns, t) => new FakeNode(t),\n"
+            "  createTextNode: (t) => { const n = new FakeNode('#text'); n.textContent = String(t); return n; },\n"
+            "};\n"
+            f"eval(fs.readFileSync({json.dumps(str(charts_js))}, 'utf8'));\n"
+            "const data = JSON.parse(fs.readFileSync(0, 'utf8'));\n"
+            "const out = {};\n"
+            "for (const [k, v] of Object.entries(data)) {\n"
+            "  out[k] = window.AssayViews.renderResult(v).allText();\n"
+            "}\n"
+            "process.stdout.write(JSON.stringify(out));\n"
+        )
+        run_js = subprocess.run(
+            [node, "-e", js_script],
+            input=json.dumps({"under": d_under, "ok": r_ok.to_dict()}, allow_nan=False),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run_js.returncode == 0, run_js.stderr
+        rendered_js = json.loads(run_js.stdout)
+        assert "p_Holm (5-test joint)" in rendered_js["under"]
+        assert "raw p" in rendered_js["under"]
+        assert "EXPLORATORY / UNDERPOWERED" in rendered_js["under"]
+        assert "p_Holm (5-test joint)" in rendered_js["ok"]
+        assert "EXPLORATORY / UNDERPOWERED" not in rendered_js["ok"]
+
+    # 4. Power metadata wired across phase, transplant, and geometry Holm families
+    ph = sweep_dose_phase(h, "L0 N5 +1.0", scales=(-1.0, 1.0), prompts=["Who are you?"],
+                          eval_texts=eval_texts, n_mixtures=5)
+    assert ph.min_attainable_p_holm == pytest.approx(2.0 / 6.0, abs=1e-12)
+    assert ph.power_sufficient is False
+    assert any(w.startswith("UNDERPOWERED:") for w in ph.warnings)
+
+    ls = sweep_pair_landscape(h, "L0 N2 +1.0", "L1 N3 -1.0", eval_texts,
+                              doses_a=(0.0, 1.0), doses_b=(0.0, 1.0), n_controls=5)
+    assert ls.min_attainable_p_holm == pytest.approx(1.0 / 6.0, abs=1e-12)
+    assert ls.power_sufficient is False
+    assert any(w.startswith("UNDERPOWERED:") for w in ls.warnings)
+
+    hb, ht = tiny_transplant_pair("qwen3", n_layers=2, d_model=16, d_mlp=32, dtype="float32")
+    tp = audit_transplant(
+        hb, ht, k_fracs=(0.05, 0.10), n_controls=3, run_necessity=False,
+        run_norm_matched_channels=False, run_depth_quartiles=False, run_recruitment=False,
+        run_procrustes=True, procrustes_permutations=3,
+    )
+    assert tp.min_attainable_p_holm == pytest.approx(2.0 / 4.0, abs=1e-12)
+    assert tp.power_sufficient is False
+    assert any("UNDERPOWERED:" in w and "neuron subsets" in w for w in tp.warnings)
+    assert any("UNDERPOWERED:" in w and "Procrustes anchors" in w for w in tp.warnings)
+    assert tp.procrustes is not None and tp.procrustes.power_sufficient is False
+
+    al = representation_alignment_matrix(hb, ht, texts=eval_texts, n_perm=3, seed=0, include_procrustes=False)
+    assert al.min_attainable_p_holm == pytest.approx(2.0 / 4.0, abs=1e-12)
+    assert al.power_sufficient is False
+    assert any(w.startswith("UNDERPOWERED:") for w in al.warnings)
+
+    tl = evaluate_tuned_lens(
+        h,
+        train_texts=["Train sentence one for lens.", "Train sentence two for lens."],
+        eval_texts=eval_texts,
+        n_perm=3,
+        seed=0,
+    )
+    assert tl.min_attainable_p_holm == pytest.approx(1.0 / 4.0, abs=1e-12)
+    assert tl.power_sufficient is False
+    assert any(w.startswith("UNDERPOWERED:") for w in tl.warnings)
+

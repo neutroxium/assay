@@ -22,6 +22,7 @@ __all__ = [
     "empirical_p_lower",
     "empirical_p_two_sided",
     "holm_bonferroni",
+    "assess_holm_power",
     "benjamini_hochberg",
     "bootstrap_ci",
     "bootstrap_diff_ci",
@@ -138,6 +139,49 @@ def holm_bonferroni(p_values: Sequence[float] | np.ndarray) -> list[float]:
     out = np.empty(m, dtype=np.float64)
     out[order] = adj_sorted
     return [float(x) for x in out]
+
+
+def assess_holm_power(m_tests: int, min_n_null: int, alpha: float = 0.05) -> dict[str, Any]:
+    """Assess whether an ``m_tests``-test Holm-Bonferroni family can reach ``alpha`` with ``min_n_null`` null draws.
+
+    Under conservative empirical p-values ``p_min = 1 / (min_n_null + 1)``, the smallest attainable Holm-adjusted
+    p-value is ``min(1.0, m_tests / (min_n_null + 1))``. Significance at ``alpha`` is mathematically reachable iff
+    ``min_attainable_p_holm <= alpha`` (requiring at least ``ceil(m_tests / alpha) - 1`` null draws).
+    """
+    if isinstance(m_tests, bool) or not isinstance(m_tests, (int, np.integer)) or int(m_tests) < 1:
+        raise ValueError(f"m_tests must be an integer >= 1, got {m_tests!r}")
+    if isinstance(min_n_null, bool) or not isinstance(min_n_null, (int, np.integer)) or int(min_n_null) < 0:
+        raise ValueError(f"min_n_null must be an integer >= 0, got {min_n_null!r}")
+    if isinstance(alpha, bool) or not isinstance(alpha, (int, float, np.integer, np.floating)):
+        raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}")
+    alpha_f = float(alpha)
+    if not (math.isfinite(alpha_f) and 0.0 < alpha_f < 1.0):
+        raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}")
+    m_i = int(m_tests)
+    n_i = int(min_n_null)
+    min_p_holm = min(1.0, float(m_i) / float(n_i + 1))
+    power_sufficient = bool(min_p_holm <= alpha_f + 1e-12)
+    recommended = max(0, math.ceil(float(m_i) / alpha_f - 1e-12) - 1)
+    if float(m_i) / float(recommended + 1) > alpha_f + 1e-12:
+        recommended += 1
+    warning = (
+        None
+        if power_sufficient
+        else (
+            f"UNDERPOWERED: {m_i}-test Holm-Bonferroni family with min_n_null={n_i} has "
+            f"min_attainable_p_holm={min_p_holm:.4g} > alpha={alpha_f:g}; significance at alpha={alpha_f:g} is "
+            f"unreachable (use at least {recommended} null draws)."
+        )
+    )
+    return {
+        "m_tests": m_i,
+        "min_n_null": n_i,
+        "alpha": alpha_f,
+        "min_attainable_p_holm": float(min_p_holm),
+        "power_sufficient": power_sufficient,
+        "recommended_min_n_null": int(recommended),
+        "warning": warning,
+    }
 
 
 def benjamini_hochberg(p_values: Sequence[float] | np.ndarray) -> list[float]:

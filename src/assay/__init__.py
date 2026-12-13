@@ -54,6 +54,7 @@ _EXPORTS: dict[str, str] = {
     "empirical_p_lower": "assay.core.stats",
     "empirical_p_two_sided": "assay.core.stats",
     "holm_bonferroni": "assay.core.stats",
+    "assess_holm_power": "assay.core.stats",
     "benjamini_hochberg": "assay.core.stats",
     "bootstrap_ci": "assay.core.stats",
     "bootstrap_diff_ci": "assay.core.stats",
@@ -193,7 +194,7 @@ __all__ = [
     "PositionGate", "NeuronRef", "HeadRef", "residual_unit", "residual_norms", "Corpus", "ActivationStore",
     "ConditionRunner", "kl_rows", "entropy_rows", "jensen_shannon_rows", "tv_distance_rows", "topk_overlap_rows",
     "rank_shift_rows", "top1_flip_rows", "empirical_p_upper", "empirical_p_lower", "empirical_p_two_sided",
-    "holm_bonferroni", "benjamini_hochberg", "bootstrap_ci", "bootstrap_diff_ci", "cohens_d", "cliffs_delta",
+    "holm_bonferroni", "assess_holm_power", "benjamini_hochberg", "bootstrap_ci", "bootstrap_diff_ci", "cohens_d", "cliffs_delta",
     "rankdata", "spearman_rho", "effective_rank", "stable_rank", "wilson_ci", "json_safe",
     "PreregSpec", "PreregVerification", "verify_result_against_prereg", "provenance_receipt", "parse_recipe",
     "RecipeSpec", "RecipeTerm",
@@ -371,6 +372,7 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
     from assay.core.norms import residual_norms, residual_unit
     from assay.core.prereg import PreregSpec, PreregVerification, provenance_receipt, verify_result_against_prereg
     from assay.core.stats import (
+        assess_holm_power,
         benjamini_hochberg,
         bootstrap_ci,
         bootstrap_diff_ci,

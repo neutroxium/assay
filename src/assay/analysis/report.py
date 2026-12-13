@@ -229,6 +229,15 @@ def _render_audit_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
     if ps is not None and not isinstance(ps, Mapping):
         raise ValueError(f"malformed report payload: field 'position_split' must be an object or null, got {type(ps).__name__}")
     flags = _as_map(d, "verdict_flags")
+    hj = _as_map(d, "holm_p_values")
+    pwr = d.get("power_sufficient") if d.get("power_sufficient") is not None else flags.get("power_sufficient")
+    exp = d.get("exploratory")
+    min_p_h = (
+        d.get("min_attainable_p_holm")
+        if d.get("min_attainable_p_holm") is not None
+        else flags.get("min_attainable_p_holm")
+    )
+    alpha_val = flags.get("alpha", 0.05)
     lines += [
         f"- **Model:** {ctx.code(d.get('model', 'unknown'))}",
         f"- **Recipe:** {ctx.code(rec.get('canonical', 'n/a'))} (`sha256`: {ctx.code(str(rec.get('sha256', ''))[:16])})",
@@ -237,6 +246,16 @@ def _render_audit_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
         f"beats_rotated_mixtures_prompt={ctx.fmt(flags.get('beats_rotated_mixtures_prompt'))}, "
         f"prefix_sufficient={ctx.fmt(flags.get('prefix_sufficient'))}",
     ]
+    if pwr is False or exp is True:
+        lines.append(
+            f"- **Statistical power:** EXPLORATORY / UNDERPOWERED "
+            f"(min attainable p_Holm (5-test joint) = {ctx.fmt(min_p_h)} > alpha = {ctx.fmt(alpha_val)})"
+        )
+    elif pwr is True:
+        lines.append(
+            f"- **Statistical power:** powered "
+            f"(min attainable p_Holm (5-test joint) = {ctx.fmt(min_p_h)} <= alpha = {ctx.fmt(alpha_val)})"
+        )
     ci = d.get("prompt_kl_ci_95") if d.get("prompt_kl_ci_95") is not None else rn.get("prompt_kl_ci_95")
     if ci is not None:
         lines.append(f"- **Prompt KL 95% bootstrap CI:** {_fmt_ci(ctx, ci, 'prompt_kl_ci_95')}")
@@ -262,13 +281,28 @@ def _render_audit_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) ->
     lines += ["", "## Axes (b) & (c) Null-Calibrated Controls", ""]
     lines.append(
         ctx.table(
-            ["Axis", "Metric", "Recipe", "Rank", "p-value", "Holm p"],
+            ["Axis", "Metric", "Recipe", "Rank", "p_Holm (5-test joint)", "raw p", "p_Holm (within-axis)"],
             [
-                ["Random neurons", "Eval KL", rn.get("kl_recipe"), rn.get("rank_eval_kl"), rn.get("p_eval_kl"), rn.get("p_eval_kl_holm")],
-                ["Random neurons", "Prompt KL", rn.get("prompt_kl_recipe"), rn.get("rank_prompt_kl"), rn.get("p_prompt_kl"), rn.get("p_prompt_kl_holm")],
-                ["Random neurons", "|Delta loss|", rn.get("delta_loss_recipe"), rn.get("rank_abs_delta_loss"), rn.get("p_abs_delta_loss"), rn.get("p_abs_delta_loss_holm")],
-                ["Rotated mixtures", "Eval KL", rm.get("kl_recipe"), rm.get("rank_eval_kl"), rm.get("p_eval_kl"), rm.get("p_eval_kl_holm")],
-                ["Rotated mixtures", "Prompt KL", rm.get("prompt_kl_recipe"), rm.get("rank_prompt_kl"), rm.get("p_prompt_kl"), rm.get("p_prompt_kl_holm")],
+                [
+                    "Random neurons", "Eval KL", rn.get("kl_recipe"), rn.get("rank_eval_kl"),
+                    hj.get("random_eval_kl"), rn.get("p_eval_kl"), rn.get("p_eval_kl_holm"),
+                ],
+                [
+                    "Random neurons", "Prompt KL", rn.get("prompt_kl_recipe"), rn.get("rank_prompt_kl"),
+                    hj.get("random_prompt_kl"), rn.get("p_prompt_kl"), rn.get("p_prompt_kl_holm"),
+                ],
+                [
+                    "Random neurons", "|Delta loss|", rn.get("delta_loss_recipe"), rn.get("rank_abs_delta_loss"),
+                    hj.get("random_abs_delta_loss"), rn.get("p_abs_delta_loss"), rn.get("p_abs_delta_loss_holm"),
+                ],
+                [
+                    "Rotated mixtures", "Eval KL", rm.get("kl_recipe"), rm.get("rank_eval_kl"),
+                    hj.get("mixture_eval_kl"), rm.get("p_eval_kl"), rm.get("p_eval_kl_holm"),
+                ],
+                [
+                    "Rotated mixtures", "Prompt KL", rm.get("prompt_kl_recipe"), rm.get("rank_prompt_kl"),
+                    hj.get("mixture_prompt_kl"), rm.get("p_prompt_kl"), rm.get("p_prompt_kl_holm"),
+                ],
             ],
         )
     )

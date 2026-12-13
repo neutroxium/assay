@@ -30,7 +30,7 @@ import torch
 
 from assay.core._passages import calibration_passages, evaluation_passages
 from assay.core.hooks import record_residual
-from assay.core.stats import empirical_p_upper, holm_bonferroni, json_safe
+from assay.core.stats import assess_holm_power, empirical_p_upper, holm_bonferroni, json_safe
 
 __all__ = [
     "ZERO_DIFF_FLOOR",
@@ -551,6 +551,8 @@ class ProcrustesProfile:
     n_permutations: int
     seed: int
     layers: list[LayerProcrustes]
+    min_attainable_p_holm: float | None = None
+    power_sufficient: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return json_safe(asdict(self))
@@ -662,6 +664,9 @@ def layerwise_procrustes_profile(
         for i, q in zip(c_idx, adj_c):
             rows[i].p_heldout_centered_r_rot_holm = q
 
+    m_proc = max(len(u_idx), len(c_idx)) or len(rows)
+    proc_power = assess_holm_power(m_proc, int(n_permutations), alpha=0.05) if m_proc >= 1 else None
+
     return ProcrustesProfile(
         model_base=h_base.name,
         model_target=h_target.name,
@@ -676,4 +681,6 @@ def layerwise_procrustes_profile(
         n_permutations=int(n_permutations),
         seed=int(seed),
         layers=rows,
+        min_attainable_p_holm=None if proc_power is None else proc_power["min_attainable_p_holm"],
+        power_sufficient=None if proc_power is None else proc_power["power_sufficient"],
     )

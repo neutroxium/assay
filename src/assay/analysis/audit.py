@@ -55,7 +55,7 @@ from assay.core.engine import (
 )
 from assay.core.hooks import Intervention, PositionGate, intervene, suspended
 from assay.core.model import ModelHandle
-from assay.core.stats import bootstrap_ci, empirical_p_upper, holm_bonferroni, json_safe
+from assay.core.stats import assess_holm_power, bootstrap_ci, empirical_p_upper, holm_bonferroni, json_safe
 from assay.core.store import ActivationStore
 
 __all__ = [
@@ -615,6 +615,9 @@ class RecipeAuditResult:
     settings: dict[str, Any] = field(default_factory=dict)
     prompt_kl_ci_95: tuple[float, float] = (0.0, 0.0)
     holm_p_values: dict[str, float] = field(default_factory=dict)
+    min_attainable_p_holm: float = 1.0
+    power_sufficient: bool = False
+    exploratory: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """JSON-safe dict (non-finite floats become the strings "inf", "-inf", "nan")."""
@@ -629,6 +632,9 @@ class RecipeAuditResult:
             "verdict_flags": json_safe(self.verdict_flags),
             "prompt_kl_ci_95": json_safe(self.prompt_kl_ci_95),
             "holm_p_values": json_safe(self.holm_p_values),
+            "min_attainable_p_holm": json_safe(self.min_attainable_p_holm),
+            "power_sufficient": bool(self.power_sufficient),
+            "exploratory": bool(self.exploratory),
             "settings": json_safe(self.settings),
             "caveat": self.caveat,
         }
@@ -1207,6 +1213,9 @@ def audit_recipe(
         "mixture_eval_kl": joint_h[3],
         "mixture_prompt_kl": joint_h[4],
     }
+    holm_power = assess_holm_power(len(holm_joint), min(n_controls, n_mixtures), alpha=ALPHA)
+    if holm_power["warning"] is not None:
+        warnings.append(holm_power["warning"])
 
     # ---- axis (d)
     split = _position_split(h, recipe, prompts_fmt, gen_tokens) if run_position_split else None
@@ -1224,6 +1233,8 @@ def audit_recipe(
         "alpha": ALPHA,
         "min_attainable_p_random_neurons": 1.0 / (1 + n_controls),
         "min_attainable_p_rotated_mixtures": 1.0 / (1 + n_mixtures),
+        "min_attainable_p_holm": holm_power["min_attainable_p_holm"],
+        "power_sufficient": holm_power["power_sufficient"],
     }
     caveat = (
         f"Sample sizes: {len(prompts)} prompt(s), {len(eval_texts)} evaluation passages ({ev.n_pred} predicted "
@@ -1240,4 +1251,7 @@ def audit_recipe(
     return RecipeAuditResult(model=h.name, recipe=recipe, dose_audit=dose, random_neuron_controls=rand,
                              rotated_mixture_controls=rot, position_split=split, warnings=warnings,
                              verdict_flags=flags, caveat=caveat, settings=settings,
-                             prompt_kl_ci_95=prompt_ci, holm_p_values=holm_joint)
+                             prompt_kl_ci_95=prompt_ci, holm_p_values=holm_joint,
+                             min_attainable_p_holm=holm_power["min_attainable_p_holm"],
+                             power_sufficient=holm_power["power_sufficient"],
+                             exploratory=not holm_power["power_sufficient"])

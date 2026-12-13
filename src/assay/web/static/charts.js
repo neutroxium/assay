@@ -823,42 +823,74 @@
     const ps = isObj(d.position_split) ? d.position_split : null;
     const flags = obj(d.verdict_flags);
     const settings = obj(d.settings);
+    const hj = obj(d.holm_p_values);
+    const minPHolm = d.min_attainable_p_holm !== undefined ? d.min_attainable_p_holm : flags.min_attainable_p_holm;
+    const powerSufficient = d.power_sufficient !== undefined ? d.power_sufficient : flags.power_sufficient;
+    const isUnderpowered = powerSufficient === false || d.exploratory === true;
+    const jpRp = hj.random_prompt_kl !== undefined ? hj.random_prompt_kl : rn.p_prompt_kl_holm;
+    const jpRe = hj.random_eval_kl !== undefined ? hj.random_eval_kl : rn.p_eval_kl_holm;
+    const jpRl = hj.random_abs_delta_loss !== undefined ? hj.random_abs_delta_loss : rn.p_abs_delta_loss_holm;
+    const jpMp = hj.mixture_prompt_kl !== undefined ? hj.mixture_prompt_kl : rm.p_prompt_kl_holm;
+    const jpMe = hj.mixture_eval_kl !== undefined ? hj.mixture_eval_kl : rm.p_eval_kl_holm;
     const ratio = num(dose.max_abs_ratio);
     const strip = tiles(
       tile("(a) Natural range", text(dose.overall_ood_regime).replace(/_/g, " "),
         `max |Δa| / natural peak ${fmt(ratio)} (warn > ${fmt(settings.ood_warn_ratio)}, severe > `
         + `${fmt(settings.ood_severe_ratio)})`),
-      tile("(b) Random neurons: prompt KL p", fmt(rn.p_prompt_kl),
-        `rank ${fmt(rn.rank_prompt_kl)} of ${fmt(num(rn.n_controls) + 1)}`),
-      tile("(c) Rotated mixtures: prompt KL p", fmt(rm.p_prompt_kl),
-        `rank ${fmt(rm.rank_prompt_kl)} of ${fmt(num(rm.n_mixtures) + 1)}`),
+      tile("(b) Random neurons: prompt KL p_Holm (5-test joint)", fmt(jpRp),
+        `raw p ${fmt(rn.p_prompt_kl)} · rank ${fmt(rn.rank_prompt_kl)} of ${fmt(num(rn.n_controls) + 1)}`),
+      tile("(c) Rotated mixtures: prompt KL p_Holm (5-test joint)", fmt(jpMp),
+        `raw p ${fmt(rm.p_prompt_kl)} · rank ${fmt(rm.rank_prompt_kl)} of ${fmt(num(rm.n_mixtures) + 1)}`),
       tile("(d) Prefix persistence share", ps ? pct(ps.prefix_persistence_share) : "skipped"));
-    const flagRow = h("div", { class: "badges" },
-      [["ood_free", "in natural range"], ["beats_random_neurons_prompt", "beats random neurons"],
-        ["beats_rotated_mixtures_prompt", "beats rotated mixtures"], ["prefix_sufficient", "prefix sufficient"]]
-        .filter(([k]) => typeof flags[k] === "boolean")
-        .map(([k, label]) => badge((flags[k] ? "✓ " : "✗ ") + label, flags[k] ? "good" : "bad")));
+    const flagBadges = [];
+    if (isUnderpowered) {
+      const floorTxt = Number.isFinite(num(minPHolm)) ? ` (min p_Holm ${fmt(minPHolm)})` : "";
+      flagBadges.push(badge("EXPLORATORY / UNDERPOWERED" + floorTxt, "warn"));
+    }
+    for (const [k, label] of [["ood_free", "in natural range"],
+      ["beats_random_neurons_prompt", "beats random neurons"],
+      ["beats_rotated_mixtures_prompt", "beats rotated mixtures"],
+      ["prefix_sufficient", "prefix sufficient"]]) {
+      if (typeof flags[k] === "boolean") {
+        flagBadges.push(badge((flags[k] ? "✓ " : "✗ ") + label, flags[k] ? "good" : "bad"));
+      }
+    }
+    const flagRow = h("div", { class: "badges" }, flagBadges);
     const meter = hbars({ title: "Natural range per term",
       subtitle: "|dose in activation units| / largest natural |a|; past 1 the push leaves the observed range.",
       series: [{ cls: "fill-s1", label: "dose / natural peak" }],
       rows: arr(dose.terms).map((t) => ({ label: text(t.term), values: [num(t.abs_dose_to_abs_peak_ratio)],
         note: text(t.ood_regime) })),
       refs: [{ v: 1, label: "peak" }, { v: num(settings.ood_severe_ratio) || 3, label: "severe" }] });
-    const nulls = (title, ctl, controlKeys, pKeys, controlLabel) => stripPlot({ title, controlLabel,
+    const nulls = (title, ctl, controlKeys, pKeys, jointPs, controlLabel) => stripPlot({ title, controlLabel,
       targetLabel: "recipe",
       groups: [
         { label: "prompt KL", target: num(ctl.prompt_kl_recipe), controls: nums(ctl[controlKeys[0]]),
-          note: P_NOTE(ctl[pKeys[0]]) },
+          note: `p_H ${fmt(jointPs[0])}` },
         { label: "eval KL", target: num(ctl.kl_recipe), controls: nums(ctl[controlKeys[1]]),
-          note: P_NOTE(ctl[pKeys[1]]) },
+          note: `p_H ${fmt(jointPs[1])}` },
       ] });
+    const nullTable = table(
+      ["axis", "metric", "recipe", "rank", "p_Holm (5-test joint)", "raw p"],
+      [
+        ["random neurons", "eval KL", fmt(rn.kl_recipe), fmt(rn.rank_eval_kl), fmt(jpRe), fmt(rn.p_eval_kl)],
+        ["random neurons", "prompt KL", fmt(rn.prompt_kl_recipe), fmt(rn.rank_prompt_kl), fmt(jpRp),
+          fmt(rn.p_prompt_kl)],
+        ["random neurons", "|Δ loss|", fmt(rn.delta_loss_recipe), fmt(rn.rank_abs_delta_loss), fmt(jpRl),
+          fmt(rn.p_abs_delta_loss)],
+        ["rotated mixtures", "eval KL", fmt(rm.kl_recipe), fmt(rm.rank_eval_kl), fmt(jpMe), fmt(rm.p_eval_kl)],
+        ["rotated mixtures", "prompt KL", fmt(rm.prompt_kl_recipe), fmt(rm.rank_prompt_kl), fmt(jpMp),
+          fmt(rm.p_prompt_kl)],
+      ],
+      [2, 3, 4, 5]);
     const out = [section(null, h("h2", { text: `Audit of ${text(obj(d.recipe).canonical)}` }),
       h("p", { class: "subtitle", text: text(d.model) }), strip, flagRow, warnings(d.warnings), meter),
       section("Against matched nulls",
+        nullTable,
         nulls("(b) Random same-layer neurons", rn, ["control_prompt_kls", "control_kls"], ["p_prompt_kl", "p_eval_kl"],
-          "random neurons"),
+          [jpRp, jpRe], "random neurons"),
         nulls("(c) Haar-rotated, write-norm-matched mixtures", rm, ["mixture_prompt_kls", "mixture_kls"],
-          ["p_prompt_kl", "p_eval_kl"], "rotated mixtures"))];
+          ["p_prompt_kl", "p_eval_kl"], [jpMp, jpMe], "rotated mixtures"))];
     if (ps) {
       const gens = (k) => arr(ps[k]).map((g) => shown(g));
       out.push(section("(d) Position split", splitBar("Share of the effect carried from the prompt", [

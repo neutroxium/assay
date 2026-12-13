@@ -42,7 +42,7 @@ from assay.core.engine import (
 )
 from assay.core.hooks import NeuronRef, neuron_dose_scale
 from assay.core.model import ModelHandle
-from assay.core.stats import empirical_p_upper, holm_bonferroni, json_safe
+from assay.core.stats import assess_holm_power, empirical_p_upper, holm_bonferroni, json_safe
 from assay.core.store import ActivationStore
 
 from .audit import (
@@ -202,6 +202,8 @@ class DosePhaseResult:
     caveat: str
     use_chat_template: bool = False
     dtype: str = ""  # the model's weight dtype, e.g. "float32" ("" for results saved before v0.3.0)
+    min_attainable_p_holm: float = 1.0
+    power_sufficient: bool = False
 
     @property
     def scales(self) -> list[float]:
@@ -524,6 +526,9 @@ def sweep_dose_phase(
     if 1.0 / (1 + M) > sig_alpha:
         warnings.append(f"{M} mixtures give a smallest possible p of {1 / (1 + M):.3g} > sig_alpha {sig_alpha:g}: "
                         "no dose can break out of the null (use >= 19 mixtures).")
+    holm_power = assess_holm_power(len(nz), M, alpha=sig_alpha)
+    if holm_power["warning"] is not None:
+        warnings.append(holm_power["warning"])
     caveat = (f"{len(prompts)} prompt(s), {len(eval_texts)} evaluation passages ({int(esel.sum())} predicted tokens), "
               f"{M} rotated mixtures per dose (smallest possible p {1 / (1 + M):.3g}), {len(alphas)} doses, "
               f"{n_cal} calibration tokens for natural peaks. The same {M} directions are scaled at every dose, so "
@@ -549,6 +554,8 @@ def sweep_dose_phase(
         regime_scale=regime_scale, best_scale=best, best_scale_regime=best_regime, rank_sweep=int(rank_sweep),
         p_sweep=float(p_sweep), points=points, warnings=warnings, caveat=caveat,
         use_chat_template=bool(use_chat_template), dtype=str(h.dtype).replace("torch.", ""),
+        min_attainable_p_holm=holm_power["min_attainable_p_holm"],
+        power_sufficient=holm_power["power_sufficient"],
     )
 
 
@@ -614,6 +621,8 @@ class PairPhaseLandscapeResult:
     warnings: list[str]
     caveat: str
     dtype: str = ""  # the model's weight dtype ("" for results saved before v0.3.0)
+    min_attainable_p_holm: float = 1.0
+    power_sufficient: bool = False
 
     @property
     def neuron_a_ref(self) -> str:
@@ -944,6 +953,9 @@ def sweep_pair_landscape(
         warnings.append(f"{n_controls} control pairs give a smallest possible p of {1 / (1 + n_controls):.3g} > "
                         f"alpha {alpha:g}: no cell can be called synergistic or antagonistic (use >= 19 control "
                         "pairs).")
+    holm_power = assess_holm_power(len(off_keys), n_controls, alpha=alpha)
+    if holm_power["warning"] is not None:
+        warnings.append(holm_power["warning"])
     if focus == "last":
         warnings.append("focus='last': perplexity ratios come from 4 held-out passages, not the evaluation texts.")
     n_off = len(off)
@@ -970,4 +982,6 @@ def sweep_pair_landscape(
         regime_varies_with_dose=bool(len(classes) >= 2), rank_grid=int(rank_grid), p_grid=float(p_grid),
         regime_counts=counts, cells=cells, warnings=warnings,
         caveat=caveat, dtype=str(h.dtype).replace("torch.", ""),
+        min_attainable_p_holm=holm_power["min_attainable_p_holm"],
+        power_sufficient=holm_power["power_sufficient"],
     )

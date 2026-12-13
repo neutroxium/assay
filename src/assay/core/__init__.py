@@ -42,6 +42,7 @@ _EXPORTS = {
     "empirical_p_lower": "stats",
     "empirical_p_two_sided": "stats",
     "holm_bonferroni": "stats",
+    "assess_holm_power": "stats",
     "benjamini_hochberg": "stats",
     "bootstrap_ci": "stats",
     "bootstrap_diff_ci": "stats",
