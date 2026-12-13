@@ -1,0 +1,299 @@
+{
+  "spectral_profile": {
+    "bos_tokens_skipped": 0,
+    "caveat": "Layerwise spectral & anisotropy profile across 28 layer(s) on Qwen/Qwen3-1.7B (torch.bfloat16), 8 passage(s) (224 tokens, skip_bos=True). Effective rank, stable rank, participation ratio, and top-1 variance share describe centered residual geometry; mean_pairwise_cosine measures raw-vector anisotropy. Exploratory unless the recipe, prompts, thresholds and controls were frozen in a pre-registration before this run.",
+    "d_model": 2048,
+    "dtype": "bfloat16",
+    "family": "qwen3",
+    "geometry_mode": "spectrum",
+    "kind": "geometry",
+    "layers": [
+      {
+        "effective_rank": 106.23154096377179,
+        "layer": 0,
+        "mean_pairwise_cosine": 0.3716161070286613,
+        "median_resid_norm": 16.24406763555571,
+        "n_tokens": 224,
+        "participation_ratio": 60.49910659031284,
+        "stable_rank": 12.462491730225079,
+        "top1_variance_share": 0.08024077541208843
+      },
+      {
+        "effective_rank": 8.86242398558689,
+        "layer": 1,
+        "mean_pairwise_cosine": 0.38649237908254486,
+        "median_resid_norm": 22.897645106714158,
+        "n_tokens": 224,
+        "participation_ratio": 2.52732460848383,
+        "stable_rank": 1.60340123366454,
+        "top1_variance_share": 0.623674211422752
+      },
+      {
+        "effective_rank": 1.001603077236593,
+        "layer": 2,
+        "mean_pairwise_cosine": 0.3201625533764729,
+        "median_resid_norm": 27.123262451255925,
+        "n_tokens": 224,
+        "participation_ratio": 1.0002228116426268,
+        "stable_rank": 1.0001113998326712,
+        "top1_variance_share": 0.9998886125758693
+      },
+      {
+        "effective_rank": 1.0020832797648607,
+        "layer": 3,
+        "mean_pairwise_cosine": 0.3609717701385958,
+        "median_resid_norm": 34.07710065750831,
+        "n_tokens": 224,
+        "participation_ratio": 1.0002905846375498,
+        "stable_rank": 1.0001452820203072,
+        "top1_variance_share": 0.9998547390834926
+      },
+      {
+        "effective_rank": 1.0025583873462083,
+        "layer": 4,
+        "mean_pairwise_cosine": 0.3696046630825979,
+        "median_resid_norm": 39.741709400878264,
+        "n_tokens": 224,
+        "participation_ratio": 1.0003591468564068,
+        "stable_rank": 1.0001795576125212,
+        "top1_variance_share": 0.9998204746226266
+      },
+      {
+        "effective_rank": 1.0035591924898755,
+        "layer": 5,
+        "mean_pairwise_cosine": 0.3341396108327938,
+        "median_resid_norm": 48.1064345618108,
+        "n_tokens": 224,
+        "participation_ratio": 1.0005068305560842,
+        "stable_rank": 1.0002533836328646,
+        "top1_variance_share": 0.999746680554137
+      },
+      {
+        "effective_rank": 1.004432513226714,
+        "layer": 6,
+        "mean_pairwise_cosine": 0.3015842030927117,
+        "median_resid_norm": 53.9462661484077,
+        "n_tokens": 224,
+        "participation_ratio": 1.0006416532804026,
+        "stable_rank": 1.000320775900818,
+        "top1_variance_share": 0.9996793269633641
+      },
+      {
+        "effective_rank": 1.005555940246279,
+        "layer": 7,
+        "mean_pairwise_cosine": 0.2990454648544132,
+        "median_resid_norm": 61.33901899728565,
+        "n_tokens": 224,
+        "participation_ratio": 1.000825610612191,
+        "stable_rank": 1.0004127216922518,
+        "top1_variance_share": 0.9995874485766699
+      },
+      {
+        "effective_rank": 1.0066411179317465,
+        "layer": 8,
+        "mean_pairwise_cosine": 0.33177253228740944,
+        "median_resid_norm": 69.81021114935824,
+        "n_tokens": 224,
+        "participation_ratio": 1.0009922427031812,
+        "stable_rank": 1.0004960000654166,
+        "top1_variance_share": 0.9995042458286847
+      },
+      {
+        "effective_rank": 1.009173834449287,
+        "layer": 9,
+        "mean_pairwise_cosine": 0.3336289792084953,
+        "median_resid_norm": 84.70568140047018,
+        "n_tokens": 224,
+        "participation_ratio": 1.0014140277137267,
+        "stable_rank": 1.0007067682349524,
+        "top1_variance_share": 0.9992937309335893
+      },
+      {
+        "effective_rank": 1.014176397378306,
+        "layer": 10,
+        "mean_pairwise_cosine": 0.3901001339763398,
+        "median_resid_norm": 113.35613152995313,
+        "n_tokens": 224,
+        "participation_ratio": 1.0022927130824497,
+        "stable_rank": 1.0011457169819198,
+        "top1_variance_share": 0.9988555941832586
+      },
+      {
+        "effective_rank": 1.021456969683088,
+        "layer": 11,
+        "mean_pairwise_cosine": 0.34964835849952414,
+        "median_resid_norm": 136.66780053720692,
+        "n_tokens": 224,
+        "participation_ratio": 1.0036231955828598,
+        "stable_rank": 1.0018100167555306,
+        "top1_variance_share": 0.9981932534859321
+      },
+      {
+        "effective_rank": 1.0248466584115008,
+        "layer": 12,
+        "mean_pairwise_cosine": 0.3599266729528063,
+        "median_resid_norm": 152.64178816966623,
+        "n_tokens": 224,
+        "participation_ratio": 1.004223363021196,
+        "stable_rank": 1.0021095235686017,
+        "top1_variance_share": 0.997894917153277
+      },
+      {
+        "effective_rank": 1.0293190925887745,
+        "layer": 13,
+        "mean_pairwise_cosine": 0.365570342738322,
+        "median_resid_norm": 168.0398603555525,
+        "n_tokens": 224,
+        "participation_ratio": 1.00502736202297,
+        "stable_rank": 1.0025106132402286,
+        "top1_variance_share": 0.9974956741533992
+      },
+      {
+        "effective_rank": 1.032815904683512,
+        "layer": 14,
+        "mean_pairwise_cosine": 0.3916389009209529,
+        "median_resid_norm": 182.85518145045467,
+        "n_tokens": 224,
+        "participation_ratio": 1.0055587201879,
+        "stable_rank": 1.0027755629943325,
+        "top1_variance_share": 0.9972321194325431
+      },
+      {
+        "effective_rank": 1.043948376900459,
+        "layer": 15,
+        "mean_pairwise_cosine": 0.4177800751382516,
+        "median_resid_norm": 220.68501021912545,
+        "n_tokens": 224,
+        "participation_ratio": 1.0076360152521664,
+        "stable_rank": 1.0038108551562583,
+        "top1_variance_share": 0.9962036123272796
+      },
+      {
+        "effective_rank": 1.0800128357008054,
+        "layer": 16,
+        "mean_pairwise_cosine": 0.3647575155906013,
+        "median_resid_norm": 285.5227996929832,
+        "n_tokens": 224,
+        "participation_ratio": 1.014519994660699,
+        "stable_rank": 1.0072341866604912,
+        "top1_variance_share": 0.9928177709252743
+      },
+      {
+        "effective_rank": 1.1232408281615511,
+        "layer": 17,
+        "mean_pairwise_cosine": 0.3869435204175337,
+        "median_resid_norm": 370.5070246886782,
+        "n_tokens": 224,
+        "participation_ratio": 1.0230825882316457,
+        "stable_rank": 1.0114763822480617,
+        "top1_variance_share": 0.98865383072756
+      },
+      {
+        "effective_rank": 1.200406718575254,
+        "layer": 18,
+        "mean_pairwise_cosine": 0.4039316271940504,
+        "median_resid_norm": 486.4203636137262,
+        "n_tokens": 224,
+        "participation_ratio": 1.0386740193172996,
+        "stable_rank": 1.0191563023086907,
+        "top1_variance_share": 0.9812037640690678
+      },
+      {
+        "effective_rank": 1.3490862827605123,
+        "layer": 19,
+        "mean_pairwise_cosine": 0.3782224728552609,
+        "median_resid_norm": 628.0641458124069,
+        "n_tokens": 224,
+        "participation_ratio": 1.0685223323949777,
+        "stable_rank": 1.0337016828876142,
+        "top1_variance_share": 0.9673970900449058
+      },
+      {
+        "effective_rank": 1.6038492894197707,
+        "layer": 20,
+        "mean_pairwise_cosine": 0.4055876652500456,
+        "median_resid_norm": 830.8446819537937,
+        "n_tokens": 224,
+        "participation_ratio": 1.1190546865491429,
+        "stable_rank": 1.0578796859513517,
+        "top1_variance_share": 0.9452870806387583
+      },
+      {
+        "effective_rank": 1.9291766996535107,
+        "layer": 21,
+        "mean_pairwise_cosine": 0.4319551180699007,
+        "median_resid_norm": 1030.2279771761644,
+        "n_tokens": 224,
+        "participation_ratio": 1.180852713481519,
+        "stable_rank": 1.0867316059790775,
+        "top1_variance_share": 0.9201904080990284
+      },
+      {
+        "effective_rank": 2.416925853930185,
+        "layer": 22,
+        "mean_pairwise_cosine": 0.45682560109561654,
+        "median_resid_norm": 1274.6397613699446,
+        "n_tokens": 224,
+        "participation_ratio": 1.2706978139949563,
+        "stable_rank": 1.1274132639030705,
+        "top1_variance_share": 0.8869861939871371
+      },
+      {
+        "effective_rank": 3.0721494718647393,
+        "layer": 23,
+        "mean_pairwise_cosine": 0.4876791332721867,
+        "median_resid_norm": 1520.1946165127597,
+        "n_tokens": 224,
+        "participation_ratio": 1.383857342971367,
+        "stable_rank": 1.1767243005955876,
+        "top1_variance_share": 0.8498167323423673
+      },
+      {
+        "effective_rank": 3.9279921082930436,
+        "layer": 24,
+        "mean_pairwise_cosine": 0.5682387877563015,
+        "median_resid_norm": 1888.0548049858394,
+        "n_tokens": 224,
+        "participation_ratio": 1.522606289075036,
+        "stable_rank": 1.2345946457379466,
+        "top1_variance_share": 0.8099824533114482
+      },
+      {
+        "effective_rank": 5.110585563565687,
+        "layer": 25,
+        "mean_pairwise_cosine": 0.6658700981448726,
+        "median_resid_norm": 2416.6157153390704,
+        "n_tokens": 224,
+        "participation_ratio": 1.7002294589793474,
+        "stable_rank": 1.3050228310224368,
+        "top1_variance_share": 0.7662701189806287
+      },
+      {
+        "effective_rank": 6.1703166527717475,
+        "layer": 26,
+        "mean_pairwise_cosine": 0.7510113715836251,
+        "median_resid_norm": 2986.0852260033016,
+        "n_tokens": 224,
+        "participation_ratio": 1.8637951797049395,
+        "stable_rank": 1.3669690140757897,
+        "top1_variance_share": 0.7315454774050616
+      },
+      {
+        "effective_rank": 60.46420523329054,
+        "layer": 27,
+        "mean_pairwise_cosine": 0.683404937935174,
+        "median_resid_norm": 3003.901553588069,
+        "n_tokens": 224,
+        "participation_ratio": 17.78701154127069,
+        "stable_rank": 4.8189948341809385,
+        "top1_variance_share": 0.20751215438270237
+      }
+    ],
+    "model": "Qwen/Qwen3-1.7B",
+    "n_layers": 28,
+    "n_passages": 8,
+    "n_tokens": 224,
+    "skip_bos": true,
+    "warnings": []
+  }
+}

@@ -835,7 +835,7 @@ def test_v06_colab_budget_enforcement_mid_study_and_final_overrun(tmp_path: Path
     assert disk_manifest["status"] == "stopped_budget"
 
     # 4. Final-study overrun hitting STOP_CU (stop_cu <= est_cu < cap_cu and elapsed < max_wall_s)
-    #    MUST also reconcile final status to "stopped_budget" (Astra B3 regression guard)
+    #    MUST also reconcile final status to "stopped_budget" (tail budget-reconciliation guard)
     now_d = {"t": 0.0}
     runners_d = _make_fast_compliant_runners(study)
     orig_d5 = runners_d["study5_tuned_lens"]

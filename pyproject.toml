@@ -25,6 +25,13 @@ corpus = ["datasets"]
 [project.scripts]
 assay = "assay.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/neutroxium/assay"
+Repository = "https://github.com/neutroxium/assay"
+Issues = "https://github.com/neutroxium/assay/issues"
+Changelog = "https://github.com/neutroxium/assay/blob/main/CHANGELOG.md"
+Documentation = "https://github.com/neutroxium/assay/blob/main/docs/API.md"
+
 [tool.hatch.build.targets.wheel]
 # Hatch ships every non-ignored file under the package, so the workbench's web/static/ files need no extra entry.
 packages = ["src/assay"]

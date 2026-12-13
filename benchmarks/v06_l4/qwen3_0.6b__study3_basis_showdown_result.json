@@ -1,0 +1,103 @@
+{
+  "bases": [
+    {
+      "basis": "linear_probe",
+      "erasure_collateral_kl": 0.5113458633422852,
+      "erasure_proj_drop": 0.999370874729487,
+      "erasure_selectivity": 3.405259378759197,
+      "erasure_target_kl": 1.7412652969360352,
+      "heldout_auroc": 1.0,
+      "heldout_cohens_d": 4.553118316070153,
+      "p_erasure_selectivity": 0.016666666666666666,
+      "p_erasure_selectivity_holm": 0.05,
+      "p_erasure_target": 0.016666666666666666,
+      "p_steering_kl": 0.75,
+      "p_steering_kl_holm": 1.0,
+      "selection_info": "L14 mean-diff",
+      "steering_kl": 2.9114851653575897,
+      "train_auroc": 1.0,
+      "train_cohens_d": 13.895901236232024
+    },
+    {
+      "basis": "native_mlp_neuron",
+      "erasure_collateral_kl": 0.2748773396015167,
+      "erasure_proj_drop": 0.9974857407331509,
+      "erasure_selectivity": 1.4249190072200424,
+      "erasure_target_kl": 0.39167794585227966,
+      "heldout_auroc": 1.0,
+      "heldout_cohens_d": 3.1522746277895415,
+      "p_erasure_selectivity": 0.38333333333333336,
+      "p_erasure_selectivity_holm": 0.38333333333333336,
+      "p_erasure_target": 0.016666666666666666,
+      "p_steering_kl": 0.16666666666666666,
+      "p_steering_kl_holm": 0.5,
+      "selection_info": "L14 N2639 +",
+      "steering_kl": 4.0726133406162255,
+      "train_auroc": 0.92,
+      "train_cohens_d": 2.2056861675561112
+    },
+    {
+      "basis": "fastica",
+      "erasure_collateral_kl": 0.3956857919692993,
+      "erasure_proj_drop": 0.9991655587245845,
+      "erasure_selectivity": 1.8984220244735788,
+      "erasure_target_kl": 0.7511786222457886,
+      "heldout_auroc": 1.0,
+      "heldout_cohens_d": 4.036331124192323,
+      "p_erasure_selectivity": 0.15,
+      "p_erasure_selectivity_holm": 0.3,
+      "p_erasure_target": 0.016666666666666666,
+      "p_steering_kl": 0.5833333333333334,
+      "p_steering_kl_holm": 1.0,
+      "selection_info": "IC3 (-, m=8)",
+      "steering_kl": 3.1536755740642546,
+      "train_auroc": 1.0,
+      "train_cohens_d": 6.018542579526979
+    }
+  ],
+  "best_by_erasure_selectivity": "linear_probe",
+  "best_by_heldout_auroc": "linear_probe",
+  "best_by_steering_kl": "native_mlp_neuron",
+  "caveat": "Concept-basis showdown at L14 (factual_vs_math, last, dose=1 resid) over shared split (5+5 TRAIN / 5+5 EVAL) on Qwen/Qwen3-0.6B (torch.bfloat16). Results: linear_probe(AUROC=1.00, er_sel=3.4, st_KL=2.91), native_mlp_neuron(AUROC=1.00, er_sel=1.4, st_KL=4.07), fastica(AUROC=1.00, er_sel=1.9, st_KL=3.15). Exploratory unless the recipe, prompts, thresholds and controls were frozen in a pre-registration before this run.",
+  "dose": 1.0,
+  "dtype": "bfloat16",
+  "eval_split_sha256": "04ef14e871ea819e95e8932aa24d0368dea028f392566237f9e6498cf08043f9",
+  "family": "qwen3",
+  "features_mode": "compare",
+  "has_sae": false,
+  "ica_converged": true,
+  "kind": "features",
+  "layer": 14,
+  "model": "Qwen/Qwen3-0.6B",
+  "model_revision": "c1899de289a04d12100db370d81485cdf75e47ca",
+  "n_controls": 59,
+  "n_ica_components": 8,
+  "n_neg_eval": 5,
+  "n_neg_train": 5,
+  "n_pos_eval": 5,
+  "n_pos_train": 5,
+  "pairwise_cosines": {
+    "fastica": {
+      "fastica": 1.0,
+      "linear_probe": 0.8184798974673612,
+      "native_mlp_neuron": 0.047293792278430474
+    },
+    "linear_probe": {
+      "fastica": 0.8184798974673612,
+      "linear_probe": 1.0,
+      "native_mlp_neuron": 0.0437660217369657
+    },
+    "native_mlp_neuron": {
+      "fastica": 0.047293792278430474,
+      "linear_probe": 0.0437660217369657,
+      "native_mlp_neuron": 1.0
+    }
+  },
+  "position": "last",
+  "preset": "factual_vs_math",
+  "sae_source": null,
+  "seed": 0,
+  "train_frac": 0.5,
+  "train_split_sha256": "ece847fd5e87e6f9874bfc98f49b2ebc315fb1ad5a5f32df19ea2bdf80b1e5b1",
+  "warnings": []
+}

@@ -1,0 +1,155 @@
+{
+  "bos_tokens_skipped": 0,
+  "caveat": "Closed-form ridge Tuned Lens (alpha=1) on Qwen/Qwen3-1.7B (torch.bfloat16): fit strictly on 12 TRAIN passage(s) (489 tokens) and scored on 8 disjoint EVAL passage(s) (216 tokens). Mean intermediate-layer KL reduction = +3.294 nats (139 row-shuffled target permutations, Holm-Bonferroni adjusted). Exploratory unless the recipe, prompts, thresholds and controls were frozen in a pre-registration before this run.",
+  "chunk_rows": 64,
+  "d_model": 2048,
+  "dtype": "bfloat16",
+  "eval_split_sha256": "aae4754762fdfa5f5a2ffd727f74ac3db2d85d1c7bef75d445a1bc79d9931753",
+  "exploratory": false,
+  "family": "qwen3",
+  "geometry_mode": "tuned_lens",
+  "kind": "geometry",
+  "layers": [
+    {
+      "kl_reduction": 7.644668536225832,
+      "kl_reduction_ci_95": [
+        5.3049391171461435,
+        8.756349179790982
+      ],
+      "layer": 0,
+      "p_kl_reduction": 0.007142857142857143,
+      "p_kl_reduction_holm": 0.049999999999999996,
+      "rank_kl_reduction": 1,
+      "raw_kl_to_final": 14.511389427739106,
+      "raw_nll": 16.248448820318956,
+      "raw_top1_agree": 0.0,
+      "translator_frob_norm": 6131.11443782973,
+      "tuned_kl_to_final": 6.866720891513274,
+      "tuned_nll": 9.318434424685485,
+      "tuned_top1_agree": 0.16203703703703703
+    },
+    {
+      "kl_reduction": 6.0963334515220815,
+      "kl_reduction_ci_95": [
+        3.426582340273436,
+        7.408337898760149
+      ],
+      "layer": 4,
+      "p_kl_reduction": 0.007142857142857143,
+      "p_kl_reduction_holm": 0.049999999999999996,
+      "rank_kl_reduction": 1,
+      "raw_kl_to_final": 12.138682589327164,
+      "raw_nll": 14.157495461596042,
+      "raw_top1_agree": 0.0,
+      "translator_frob_norm": 2135.7842958508054,
+      "tuned_kl_to_final": 6.042349137805083,
+      "tuned_nll": 8.489942390320518,
+      "tuned_top1_agree": 0.1527777777777778
+    },
+    {
+      "kl_reduction": 3.7970453531676327,
+      "kl_reduction_ci_95": [
+        1.8924648022975548,
+        4.854770546532536
+      ],
+      "layer": 9,
+      "p_kl_reduction": 0.007142857142857143,
+      "p_kl_reduction_holm": 0.049999999999999996,
+      "rank_kl_reduction": 1,
+      "raw_kl_to_final": 9.012204539256812,
+      "raw_nll": 11.578192145291135,
+      "raw_top1_agree": 0.013888888888888888,
+      "translator_frob_norm": 929.8828401509516,
+      "tuned_kl_to_final": 5.2151591860891795,
+      "tuned_nll": 7.959144105056047,
+      "tuned_top1_agree": 0.20833333333333334
+    },
+    {
+      "kl_reduction": 1.9172634154073203,
+      "kl_reduction_ci_95": [
+        -0.02666871301314061,
+        2.9954291994291733
+      ],
+      "layer": 13,
+      "p_kl_reduction": 0.007142857142857143,
+      "p_kl_reduction_holm": 0.049999999999999996,
+      "rank_kl_reduction": 1,
+      "raw_kl_to_final": 7.146037126541071,
+      "raw_nll": 9.701298783210532,
+      "raw_top1_agree": 0.06018518518518518,
+      "translator_frob_norm": 488.00264665542244,
+      "tuned_kl_to_final": 5.2287737111337504,
+      "tuned_nll": 7.8841803224228615,
+      "tuned_top1_agree": 0.22685185185185186
+    },
+    {
+      "kl_reduction": 1.4878612337461878,
+      "kl_reduction_ci_95": [
+        0.15901291532080228,
+        2.390585099223829
+      ],
+      "layer": 17,
+      "p_kl_reduction": 0.007142857142857143,
+      "p_kl_reduction_holm": 0.049999999999999996,
+      "rank_kl_reduction": 1,
+      "raw_kl_to_final": 5.369789605159292,
+      "raw_nll": 8.012686616212491,
+      "raw_top1_agree": 0.1388888888888889,
+      "translator_frob_norm": 189.76442038238574,
+      "tuned_kl_to_final": 3.8819283714131045,
+      "tuned_nll": 6.654085758299762,
+      "tuned_top1_agree": 0.33796296296296297
+    },
+    {
+      "kl_reduction": 1.9357499243469434,
+      "kl_reduction_ci_95": [
+        1.0576879993286052,
+        2.686363307392906
+      ],
+      "layer": 22,
+      "p_kl_reduction": 0.007142857142857143,
+      "p_kl_reduction_holm": 0.049999999999999996,
+      "rank_kl_reduction": 1,
+      "raw_kl_to_final": 3.326126399265874,
+      "raw_nll": 6.505764120797755,
+      "raw_top1_agree": 0.42592592592592593,
+      "translator_frob_norm": 43.08673085934423,
+      "tuned_kl_to_final": 1.3903764749189307,
+      "tuned_nll": 4.525579881309794,
+      "tuned_top1_agree": 0.5787037037037037
+    },
+    {
+      "kl_reduction": 0.1768303328386793,
+      "kl_reduction_ci_95": [
+        0.1360997298183634,
+        0.2598460615484264
+      ],
+      "layer": 26,
+      "p_kl_reduction": 0.007142857142857143,
+      "p_kl_reduction_holm": 0.049999999999999996,
+      "rank_kl_reduction": 1,
+      "raw_kl_to_final": 0.3999697740264757,
+      "raw_nll": 3.3544306889544604,
+      "raw_top1_agree": 0.7962962962962963,
+      "translator_frob_norm": 18.96810861448475,
+      "tuned_kl_to_final": 0.2231394411877964,
+      "tuned_nll": 3.497685023889527,
+      "tuned_top1_agree": 0.8564814814814815
+    }
+  ],
+  "mean_kl_reduction": 3.293678892464954,
+  "model": "Qwen/Qwen3-1.7B",
+  "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "n_eval_passages": 8,
+  "n_eval_tokens": 216,
+  "n_layers": 28,
+  "n_perm": 139,
+  "n_train_passages": 12,
+  "n_train_tokens": 489,
+  "passes": true,
+  "ridge_alpha": 1.0,
+  "seed": 0,
+  "skip_bos": true,
+  "train_split_sha256": "c09804c27557dac5b8daf3416d6bd47a79e03148ef43592d094d2fb72778b361",
+  "warnings": []
+}

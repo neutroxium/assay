@@ -710,7 +710,7 @@ def test_prereg_verifies_realized_control_counts_and_rejects_collapsed_pools_and
 
     spec_39 = PreregSpec(verb="patch", mode="circuit", model=h.name, n_controls=39, seed=0)
 
-    # 1. Astra case A: k_heads=8, n_controls=39 -> selects all 8 heads -> n_unique_null_circuits == 0 -> False!
+    # 1. Exhausted pool case: k_heads=8, n_controls=39 -> selects all 8 heads -> n_unique_null_circuits == 0 -> False!
     cir_all = discover_and_verify_circuit(
         h, clean, corrupt, targets, foils, k_heads=8, train_frac=0.5, n_controls=39, seed=0
     )
@@ -722,7 +722,7 @@ def test_prereg_verifies_realized_control_counts_and_rejects_collapsed_pools_and
     spoofed_all = {**cir_all.to_dict(), "n_controls": 39}
     assert verify_result_against_prereg(spoofed_all, spec_39).passed is False
 
-    # 2. Astra case B: k_heads=1 on 4-head layer -> pool=3 < n_controls=39 -> False!
+    # 2. Collapsed pool case: k_heads=1 on 4-head layer -> pool=3 < n_controls=39 -> False!
     cir_pool3 = discover_and_verify_circuit(
         h, clean, corrupt, targets, foils, k_heads=1, train_frac=0.5, n_controls=39, seed=0
     )

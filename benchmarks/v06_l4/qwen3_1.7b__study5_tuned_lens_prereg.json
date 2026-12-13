@@ -1,0 +1,19 @@
+{
+  "created_utc": "2026-12-12T23:43:03Z",
+  "mode": "tuned_lens",
+  "model": "Qwen/Qwen3-1.7B",
+  "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "n_controls": 139,
+  "notes": "Study 5 (full) closed-form Tuned Lens anchors=[0, 4, 9, 13, 17, 22, 26] + all-layer spectral anisotropy",
+  "prompts": [],
+  "recipe": null,
+  "recipe_canonical": null,
+  "recipe_sha256": null,
+  "schema_version": 1,
+  "seed": 0,
+  "spec_sha256": "95c3539068518089f89c1e7e68a243e16a0713626fd93ad23a4880f57cda0170",
+  "thresholds": {
+    "ridge_alpha": 1.0
+  },
+  "verb": "geometry"
+}

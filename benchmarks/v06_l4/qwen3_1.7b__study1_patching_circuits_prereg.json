@@ -1,0 +1,20 @@
+{
+  "created_utc": "2026-12-12T23:23:31Z",
+  "mode": "circuit",
+  "model": "Qwen/Qwen3-1.7B",
+  "model_revision": "70d244cc86ccca08cf5af4e1e306ecf908b1ad5e",
+  "n_controls": 39,
+  "notes": "Study 1 (full) patching/circuits/mediators presets=['ioi', 'factual', 'syntax'] k_heads_circuit=4 k_heads_mediators=3 compile_check=True",
+  "prompts": [],
+  "recipe": null,
+  "recipe_canonical": null,
+  "recipe_sha256": null,
+  "schema_version": 1,
+  "seed": 0,
+  "spec_sha256": "c0555a229439006cbf89cd0cf70c5c9dcf2b0fc68d414526249770a388f000ef",
+  "thresholds": {
+    "k_heads": 4,
+    "train_frac": 0.5
+  },
+  "verb": "patch"
+}

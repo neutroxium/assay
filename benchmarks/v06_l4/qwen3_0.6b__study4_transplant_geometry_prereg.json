@@ -1,0 +1,36 @@
+{
+  "created_utc": "2026-12-12T23:15:11Z",
+  "model": "Qwen/Qwen3-0.6B-Base",
+  "model_revision": "da87bfb608c14b7cf20ba1ce41287e8de496c0cd",
+  "n_controls": 79,
+  "notes": "Study 4 (full) Base->Target transplant (layer_profile=True, procrustes_layers=[0, 4, 9, 14, 18, 22, 27], procrustes_corpus=6x140c, n_perm_cka=599)",
+  "prompts": [],
+  "recipe": null,
+  "recipe_canonical": null,
+  "recipe_sha256": null,
+  "schema_version": 1,
+  "seed": 0,
+  "spec_sha256": "35dd768178fba7652ad4ea89768b819501d21bfc65ba6b18aa53bac89a01fee1",
+  "thresholds": {
+    "k_fracs": [
+      0.01,
+      0.05,
+      0.1,
+      0.25
+    ],
+    "procrustes_layers": [
+      0,
+      4,
+      9,
+      14,
+      18,
+      22,
+      27
+    ],
+    "procrustes_permutations": 139,
+    "run_component_synergy": true,
+    "run_layer_profile": true,
+    "run_procrustes": true
+  },
+  "verb": "transplant"
+}
