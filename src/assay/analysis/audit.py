@@ -1216,7 +1216,12 @@ def audit_recipe(
         "mixture_eval_kl": joint_h[3],
         "mixture_prompt_kl": joint_h[4],
     }
-    holm_power = assess_holm_power(len(holm_joint), min(n_controls, n_mixtures), alpha=ALPHA)
+    holm_power = assess_holm_power(
+        len(holm_joint),
+        min(n_controls, n_mixtures),
+        alpha=ALPHA,
+        per_test_n_null=(n_controls, n_controls, n_controls, n_mixtures, n_mixtures),
+    )
     if holm_power["warning"] is not None:
         warnings.append(holm_power["warning"])
 

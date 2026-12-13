@@ -141,12 +141,21 @@ def holm_bonferroni(p_values: Sequence[float] | np.ndarray) -> list[float]:
     return [float(x) for x in out]
 
 
-def assess_holm_power(m_tests: int, min_n_null: int, alpha: float = 0.05) -> dict[str, Any]:
-    """Assess whether an ``m_tests``-test Holm-Bonferroni family can reach ``alpha`` with ``min_n_null`` null draws.
+def assess_holm_power(
+    m_tests: int,
+    min_n_null: int,
+    alpha: float = 0.05,
+    *,
+    per_test_n_null: Sequence[int] | None = None,
+) -> dict[str, Any]:
+    """Assess Holm-Bonferroni significance attainability for an ``m_tests``-test family.
 
-    Under conservative empirical p-values ``p_min = 1 / (min_n_null + 1)``, the smallest attainable Holm-adjusted
-    p-value is ``min(1.0, m_tests / (min_n_null + 1))``. Significance at ``alpha`` is mathematically reachable iff
-    ``min_attainable_p_holm <= alpha`` (requiring at least ``ceil(m_tests / alpha) - 1`` null draws).
+    For equal null budgets (``per_test_n_null=None``), every test has best raw p-value ``1 / (min_n_null + 1)``, so
+    the smallest attainable Holm-adjusted p-value is ``min(1.0, m_tests / (min_n_null + 1))`` and significance at
+    ``alpha`` requires at least ``ceil(m_tests / alpha) - 1`` null draws. When ``per_test_n_null`` supplies exact
+    per-test null budgets (length ``m_tests``), step-down :func:`holm_bonferroni` is evaluated on the exact best-case
+    raw p-value vector ``[1 / (n_i + 1)]`` so unequal budgets report exact attainability without false warnings.
+    Note: attainability of ``p_Holm <= alpha`` on the discrete null grid is not statistical power ``1 - beta``.
     """
     if isinstance(m_tests, bool) or not isinstance(m_tests, (int, np.integer)) or int(m_tests) < 1:
         raise ValueError(f"m_tests must be an integer >= 1, got {m_tests!r}")
@@ -158,26 +167,52 @@ def assess_holm_power(m_tests: int, min_n_null: int, alpha: float = 0.05) -> dic
     if not (math.isfinite(alpha_f) and 0.0 < alpha_f < 1.0):
         raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha!r}")
     m_i = int(m_tests)
-    n_i = int(min_n_null)
-    min_p_holm = min(1.0, float(m_i) / float(n_i + 1))
-    power_sufficient = bool(min_p_holm <= alpha_f + 1e-12)
+    if per_test_n_null is not None:
+        if len(per_test_n_null) != m_i:
+            raise ValueError(
+                f"per_test_n_null length ({len(per_test_n_null)}) must equal m_tests ({m_i})"
+            )
+        ns: list[int] = []
+        for idx, n in enumerate(per_test_n_null):
+            if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or int(n) < 0:
+                raise ValueError(f"per_test_n_null[{idx}] must be an integer >= 0, got {n!r}")
+            ns.append(int(n))
+        n_i = min(ns)
+        best_holm = holm_bonferroni([1.0 / float(n + 1) for n in ns])
+    else:
+        n_i = int(min_n_null)
+        best_holm = [min(1.0, float(m_i) / float(n_i + 1))] * m_i
+
+    min_p_holm = float(min(best_holm))
+    max_min_p_holm = float(max(best_holm))
+    n_reachable = int(sum(1 for q in best_holm if q <= alpha_f + 1e-12))
+    power_sufficient = bool(n_reachable == m_i)
     recommended = max(0, math.ceil(float(m_i) / alpha_f - 1e-12) - 1)
     if float(m_i) / float(recommended + 1) > alpha_f + 1e-12:
         recommended += 1
-    warning = (
-        None
-        if power_sufficient
-        else (
+    if power_sufficient:
+        warning = None
+    elif n_reachable == 0:
+        warning = (
             f"UNDERPOWERED: {m_i}-test Holm-Bonferroni family with min_n_null={n_i} has "
             f"min_attainable_p_holm={min_p_holm:.4g} > alpha={alpha_f:g}; significance at alpha={alpha_f:g} is "
-            f"unreachable (use at least {recommended} null draws)."
+            f"unreachable (use at least {recommended} equal null draws)."
         )
-    )
+    else:
+        warning = (
+            f"UNDERPOWERED: only {n_reachable}/{m_i} tests in the {m_i}-test Holm-Bonferroni family can reach "
+            f"alpha={alpha_f:g} (min_attainable_p_holm={min_p_holm:.4g}, worst-test floor={max_min_p_holm:.4g} "
+            f"with min_n_null={n_i}; raise budgets so all tests reach alpha={alpha_f:g}, "
+            f"e.g. >= {recommended} equal null draws)."
+        )
     return {
         "m_tests": m_i,
         "min_n_null": n_i,
         "alpha": alpha_f,
-        "min_attainable_p_holm": float(min_p_holm),
+        "min_attainable_p_holm": min_p_holm,
+        "max_min_attainable_p_holm": max_min_p_holm,
+        "n_reachable": n_reachable,
+        "per_test_min_attainable_p_holm": best_holm,
         "power_sufficient": power_sufficient,
         "recommended_min_n_null": int(recommended),
         "warning": warning,

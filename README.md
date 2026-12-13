@@ -8,7 +8,7 @@ Assay runs offline on CPU (or GPU when available), emits strict RFC 8259 JSON, a
 [![CI](https://img.shields.io/github/actions/workflow/status/neutroxium/assay/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/neutroxium/assay/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square)
 ![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2d6a4f?style=flat-square)
-![Offline Tests](https://img.shields.io/badge/offline%20tests-1016%20passing-2d6a4f?style=flat-square)
+![Offline Tests](https://img.shields.io/badge/offline%20tests-1017%20passing-2d6a4f?style=flat-square)
 
 ## Install
 
@@ -154,7 +154,7 @@ It complements general-purpose hooking libraries like [TransformerLens](https://
 
 ## Limits and caveats
 
-- **Holm power floor:** Empirical p-values use `p = (1 + #{c >= T - 1e-12}) / (n + 1)`. To reach significance `alpha` across `m` simultaneous tests under Holm-Bonferroni, you need `n_null >= ceil(m / alpha) - 1` (`19` controls cannot pass Holm when `m >= 2`). Use `assay.assess_holm_power(m, n_null)` to check before running.
+- **Holm attainability floor:** Empirical p-values use `p = (1 + #{c >= T - 1e-12}) / (n + 1)`. For equal null budgets across `m` simultaneous tests under Holm-Bonferroni, significance at `alpha` requires `n_null >= ceil(m / alpha) - 1` (`19` equal controls cannot reach `0.05` when `m >= 2`; unequal budgets depend on the per-test step-down floor). Note that grid attainability is not statistical power `1 - beta`; use `assay.assess_holm_power(m, n_null, per_test_n_null=...)` to check before running.
 - **Compiled weight parity:** Neuron, recipe, and `o_proj` head edits match hooked logits within dtype tolerance and restore weights bit-for-bit. `compile_erasure` edits only layer `L`'s `down_proj` write, so in `bfloat16` it passes distributional KL parity (`<= 0.01`) but fails raw-logit parity (tolerance `0.05`). Run `assay erase --compile-check` in `float32` or `float64` to exit `0`.
 - **Pre-registration integrity:** `assay prereg` verifies an unkeyed canonical `spec_sha256` on load. Commit or timestamp `spec_sha256` externally before running to make the file tamper-evident.
 - **Small built-in corpora:** Built-in passages split cleanly into 60 calibration and 60 evaluation slots, which is small. Pass domain prompts with `--text` or `--prompt` for substantive studies.
@@ -173,7 +173,7 @@ python scripts/build_v06_colab_notebook.py --check
 pytest
 ```
 
-All 1,016 tests run offline on random-weight tiny models (`HF_HUB_OFFLINE=1`, `OMP_NUM_THREADS=1`).
+All 1,017 tests run offline on random-weight tiny models (`HF_HUB_OFFLINE=1`, `OMP_NUM_THREADS=1`).
 See [docs/API.md](docs/API.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/METHODS.md](docs/METHODS.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), and [project banner](assets/assay-banner.svg).
 
 ## Citing and license

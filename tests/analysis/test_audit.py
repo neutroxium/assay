@@ -689,3 +689,27 @@ def test_audit_holm_power_metadata_warnings_and_unified_interfaces():
     assert tl.power_sufficient is False
     assert any(w.startswith("UNDERPOWERED:") for w in tl.warnings)
 
+
+def test_audit_unequal_budgets_holm_attainability():
+    """Unequal budgets (99 controls, 19 mixtures) report exact step-down Holm floor 0.05 (3/5 reachable), not 0.25."""
+    h = tiny_model("qwen3", dtype="float32", n_layers=2, d_model=16, d_mlp=32)
+    eval_texts = ["Short eval passage one.", "Short eval passage two."]
+    r = A.audit_recipe(
+        h,
+        "L0 N5 +1.0",
+        prompts=["Who are you?"],
+        eval_texts=eval_texts,
+        n_controls=99,
+        n_mixtures=19,
+        run_position_split=False,
+        seed=0,
+    )
+    assert r.min_attainable_p_holm == pytest.approx(0.05, abs=1e-12)
+    assert r.verdict_flags["min_attainable_p_holm"] == pytest.approx(0.05, abs=1e-12)
+    assert r.power_sufficient is False
+    assert r.exploratory is True
+    under_warnings = [w for w in r.warnings if w.startswith("UNDERPOWERED:")]
+    assert len(under_warnings) == 1
+    assert "3/5" in under_warnings[0]
+    assert "unreachable" not in under_warnings[0]
+    assert "0.25" not in under_warnings[0]

@@ -389,6 +389,26 @@ def test_assess_holm_power_thresholds_warnings_and_validation():
     assert p_custom["power_sufficient"] is True
     assert p_custom["recommended_min_n_null"] == 29
 
+    # Unequal per-test null budgets (e.g., 3 tests with 99 controls + 2 tests with 19 mixtures)
+    # Exact best raw p = [0.01, 0.01, 0.01, 0.05, 0.05] -> Holm = [0.05, 0.05, 0.05, 0.10, 0.10]
+    p_unequal = assess_holm_power(5, 19, alpha=0.05, per_test_n_null=(99, 99, 99, 19, 19))
+    assert p_unequal["min_attainable_p_holm"] == pytest.approx(0.05, abs=1e-12)
+    assert p_unequal["max_min_attainable_p_holm"] == pytest.approx(0.10, abs=1e-12)
+    assert p_unequal["n_reachable"] == 3
+    assert p_unequal["per_test_min_attainable_p_holm"] == pytest.approx([0.05, 0.05, 0.05, 0.10, 0.10], abs=1e-12)
+    assert p_unequal["power_sufficient"] is False
+    assert p_unequal["warning"] is not None
+    assert "3/5" in p_unequal["warning"]
+    assert "unreachable" not in p_unequal["warning"]
+
+    # Unequal budgets where step-down Holm reaches alpha on all 5 tests: (99, 99, 99, 39, 39)
+    p_unequal_all = assess_holm_power(5, 39, alpha=0.05, per_test_n_null=(99, 99, 99, 39, 39))
+    assert p_unequal_all["min_attainable_p_holm"] == pytest.approx(0.05, abs=1e-12)
+    assert p_unequal_all["max_min_attainable_p_holm"] == pytest.approx(0.05, abs=1e-12)
+    assert p_unequal_all["n_reachable"] == 5
+    assert p_unequal_all["power_sufficient"] is True
+    assert p_unequal_all["warning"] is None
+
     # Input validation
     for bad_m in (0, -1, True, 1.5):
         with pytest.raises(ValueError, match="m_tests"):
@@ -399,3 +419,7 @@ def test_assess_holm_power_thresholds_warnings_and_validation():
     for bad_a in (0.0, 1.0, -0.05, 1.5, float("nan"), float("inf"), True):
         with pytest.raises(ValueError, match="alpha"):
             assess_holm_power(1, 19, alpha=bad_a)  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match="per_test_n_null length"):
+        assess_holm_power(5, 19, per_test_n_null=(99, 19))
+    with pytest.raises(ValueError, match="per_test_n_null"):
+        assess_holm_power(2, 19, per_test_n_null=(99, -1))
