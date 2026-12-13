@@ -12,7 +12,7 @@ command line, and `web/` is a local loopback workbench that runs the same comman
 ```text
 src/assay/
   __init__.py          public API (lazy re-exports via __getattr__; __version__)
-  cli.py               the `assay` CLI: 22 commands, strict RFC 8259 JSON, exit codes 0 / 1 / 2
+  cli.py               the `assay` CLI: 22 top-level commands (26 subcommands), strict RFC 8259 JSON, exit codes 0 / 1 / 2
   core/
     __init__.py        lazy re-exports of the core names
     _passages.py       120 built-in passages; calibration slots 0-4, evaluation slots 5-9 per category
@@ -30,7 +30,7 @@ src/assay/
                        bootstrap_ci, bootstrap_diff_ci, cohens_d, cliffs_delta, spearman_rho,
                        effective_rank, stable_rank, loo_zscores, robust_zscore, wilson_ci, auroc, json_safe
     store.py           ActivationStore: per-neuron statistics and top-k contexts for both poles
-    testing.py         tiny_model (11 offline random-weight fixtures), tiny_transplant_pair, byte tokenizer
+    testing.py         tiny_model (11 --tiny CLI families + tiny_looped_model), tiny_transplant_pair, byte tokenizer
   analysis/
     __init__.py        module index
     audit.py           parse_recipe, audit_recipe (4 axes, prompt bootstrap CIs, Holm p-values), heldout_passages
@@ -190,10 +190,13 @@ are cached only in memory.
 All invariants below are enforced by automated offline tests in `tests/`:
 
 - **Hooks equal weight edits.** Single-layer (`equality_check`), multi-layer recipe (`recipe_equality_check`),
-  directional erasure (`erasure_equality_check`), and attention-head zeroing/scaling (`head_equality_check` and
+  and attention-head zeroing/scaling (`head_equality_check` and
   `discover_and_verify_circuit(..., compile_check=True)`) compiled edits match hooked forwards within
   `verify.tolerance` across both `nn.Linear` and GPT-2 `Conv1D` layouts, and raw weight SHA-256 fingerprints match
-  bit-for-bit before and after.
+  bit-for-bit before and after. Directional erasure (`erasure_equality_check`) orthogonalizes layer `L`'s `down_proj`
+  MLP write and satisfies raw-logit `verify.tolerance` in `float32`/`float64`, while satisfying distributional parity
+  (`distribution_equal`: `mlp_hook_kl <= 0.01` and `>= 98%` write-leakage drop) and bit-for-bit restoration in
+  `bfloat16`.
 - **Exact DLA, error-term-preserving SAE ablation, debiased CKA & closed-form Tuned Lens.** `direct_logit_attribution`
   reconstructs exact `logit[target] - logit[foil]` to float precision; `sae_ablate_residual` satisfies exact error-term
   identity `x_hat(z) + e == x` with zero drift when no feature is ablated; `debiased_linear_cka` eliminates finite-sample
@@ -219,6 +222,25 @@ All invariants below are enforced by automated offline tests in `tests/`:
 - **Strict output & security boundaries.** Strict RFC 8259 JSON (`allow_nan=False`), zero tracebacks on CLI/HTTP
   errors, `trust_remote_code=False` and safetensors-only by default, strict CSP with zero inline scripts/styles or
   external resources in the workbench, and zero telemetry (`HF_HUB_OFFLINE=1` across the entire test suite).
+
+## Supported model families
+
+| family | Hugging Face `model_type` | offline tiny fixture | notes |
+|---|---|---|---|
+| `qwen3` | `qwen3` | `tiny_model("qwen3")` | default model `Qwen/Qwen3-0.6B`; no BOS token |
+| `qwen3_5` | `qwen3_5`, `qwen3_5_text` | `tiny_model("qwen3_5")` | requires `transformers>=5.2` |
+| `qwen2` | `qwen2` | `tiny_model("qwen2")` | Llama-style SwiGLU path |
+| `llama` | `llama` | `tiny_model("llama")` | standard RMSNorm + SwiGLU |
+| `mistral` | `mistral` | `tiny_model("mistral")` | standard RMSNorm + SwiGLU |
+| `olmo` | `olmo`, `olmo2`, `olmo3` | `tiny_model("olmo")` | OLMo2/3 include a post-MLP norm |
+| `gemma` | `gemma` | `tiny_model("gemma")` | gated GELU MLP |
+| `gemma2` | `gemma2` | `tiny_model("gemma2")` | post-MLP norm; logit softcap |
+| `gemma3` | `gemma3`, `gemma3_text` | `tiny_model("gemma3")` | post-MLP norm |
+| `gpt2` | `gpt2` | `tiny_model("gpt2")` | `Conv1D` weights; non-gated MLP |
+| `gpt_neox` | `gpt_neox` (Pythia) | `tiny_model("gpt_neox")` | non-gated MLP; parallel residual |
+| `ouro` | `ouro` (looped transformer) | `tiny_looped_model()` | recurrent `total_ut_steps > 1`; `transplant --ut-step` only |
+
+Only dense MLPs are supported; routed MoE references (`L0E2N3`) are rejected explicitly.
 
 ## Adding a model family
 

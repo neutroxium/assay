@@ -1,82 +1,51 @@
 # Changelog
 
-All notable changes to **Assay** are documented here. The format follows
-[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project follows
+This file documents all notable changes to **Assay**. It follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html). Before 1.0, minor versions may
 contain breaking changes.
 
 ## [Unreleased]
 
-## [0.6.0] - 2026-12-11
+## [0.6.0] - 2026-12-12
 
-A major release expanding Assay to 36 Python modules, 22 CLI commands, and 18 local workbench verbs, adding
-attention-head patching, Attribution Patching (AtP) with faithfulness checks, disjoint train/eval circuit discovery
-with compiled `o_proj` parity and multiple-mediator backup-head audits, 4-axis LRH decomposition, 5-axis
-pure-safetensors SAE feature falsification, 4-way FastICA/Probe/MLP/SAE concept-basis showdowns, exact debiased
-linear CKA, spectral anisotropy profiles, closed-form ridge Tuned Lens, and a pre-registered real-model GPU
-benchmark suite.
+Release `0.6.0` expands Assay to 36 Python modules, 22 top-level CLI commands (26 subcommands), and 18 workbench verbs.
+New modules add attention-head patching, Attribution Patching faithfulness checks, disjoint circuit discovery with `o_proj` parity, and mediator audits.
+Feature and geometry modules add 4-axis LRH audits, 5-axis safetensors SAE audits, basis comparisons, debiased CKA, and ridge Tuned Lens.
+This release includes pre-registered NVIDIA L4 validation results on `Qwen3-0.6B` and `Qwen3-1.7B`.
 
 ### Added
 
-- **Attention-head hooks, DLA, activation patching, AtP, circuits & mediators (`assay patch`, `assay.analysis.patching`, `assay.core.hooks`):**
-  - `HeadRef`, `HeadIntervention`, `record_heads`, and `intervene_heads` supporting `nn.Linear` and GPT-2 `Conv1D`
-    `o_proj` layouts cleanly across registered attention families.
-  - `compile_head_edit` and `head_equality_check`: reversible `o_proj` column zeroing/scaling proving hook-level head
-    edits match compiled weights within dtype tolerance with bit-for-bit `full_weights_sha256` restoration.
-  - `PATCHING_PRESETS` (`ioi`, `factual`, `arithmetic`, `syntax`), exact `direct_logit_attribution` (DLA),
-    null-calibrated `activation_patching` (`denoise` / `noise` across `head`, `mlp`, `resid` with 95% CIs and Holm
-    FWER control), and O(2)-forward / O(1)-backward `attribution_patching` (AtP) with mandatory empirical faithfulness
-    verification (Spearman rho, Pearson r, max abs error).
-  - `discover_and_verify_circuit`: strict disjoint TRAIN/EVAL circuit discovery with SHA-256 split digests, matched
-    per-layer-cardinality random-circuit nulls, and optional multi-layer `o_proj` `--compile-check`.
-  - `mediator_interaction_audit`: joint-vs-sum-of-marginals non-additivity audit and conditional backup-head
-    amplification matrix (`Delta(B | !A)` vs `Delta(B)`).
-- **4-axis LRH decomposition, 5-axis SAE falsification & 4-way basis showdown (`assay features`, `assay.analysis.features`):**
-  - Pure-safetensors `SAEWeights`, `load_sae`, `save_sae`, and synthetic `tiny_sae` supporting ReLU, TopK, and JumpReLU
-    activations under Assay's security boundary (source allowlist, pickle refusal, 2 MiB config cap, 100 MiB header
-    preflight).
-  - `audit_sae_feature`: 5-axis SAE feature falsification audit (reconstruction L0 / R^2 / KL, decoder sibling
-    absorption check, error-term-preserving ablation `sae_ablate_residual` against active SAE features, matched SAE &
-    Haar steering nulls, and native MLP alignment / `eta_U`).
-  - `audit_linear_representation` & `LRH_PRESETS` (`factual_vs_math`, `formal_vs_casual`, `sentiment`): 4-axis LRH
-    decomposition (`READ | ERASE | STEER | CROSS-TEMPLATE`) with Holm-adjusted p-values and explicit `lrh_dissociation`
-    flagging.
-  - Pure-NumPy `fit_fastica` and `compare_concept_bases`: 4-way concept-basis showdown (`linear_probe`,
-    `native_mlp_neuron`, `fastica`, `sae_feature`) fit strictly on TRAIN and scored on the identical disjoint EVAL split.
-- **Debiased linear CKA, spectral anisotropy & closed-form Tuned Lens (`assay geometry`, `assay trajectory --tuned-lens`, `assay.analysis.geometry`):**
-  - `debiased_linear_cka`: exact Song et al. (2012) unbiased HSIC linear CKA alongside biased linear CKA in float64,
-    eliminating finite-sample upward bias when `N < d`.
-  - `layer_spectral_profile`: per-layer effective rank, stable rank, participation ratio, top-1 variance share, exact
-    O(Nd) mean pairwise cosine (anisotropy), and median residual norm.
-  - `representation_alignment_matrix`: full `L x L` Base x Target debiased CKA matrix with depth-shift detection,
-    diagonal row-permutation nulls (Holm-adjusted), and optional held-out diagonal Procrustes `R_rot`.
-  - `fit_tuned_lens`, `evaluate_tuned_lens`, and `trace_tuned_lens_trajectory`: closed-form primal/dual ridge affine
-    translators fit strictly on TRAIN and evaluated on disjoint EVAL against Raw Logit Lens with 95% bootstrap CIs and
-    Holm-adjusted row-permutation nulls.
-- **Workbench v0.6 (`assay.web`), reports, comparison & prereg:**
-  - Wired `patch`, `features`, and `geometry` into `assay.web.runner` (`15 -> 18` verbs) with strict no-file-path HTTP
-    contracts (inline `pos_texts`/`neg_texts`, boolean `use_tiny_sae`, `_check_source` allowlist on `target_model`).
-  - Added pure DOM/SVG workbench renderers (`charts.js`), tabs, forms, and `--tiny` quick-fill demo presets for
-    `patch` (layer x head heatmap, AtP-vs-causal scatter, circuit null strip, backup-head table), `features` (4-axis
-    LRH verdict badges, 4-way basis showdown bars, SAE audit cards/strips), and `geometry` (`L x L` debiased CKA
-    heatmap with diagonal/depth-shift markers, spectral anisotropy curves, Tuned Lens vs Raw Logit Lens curves).
-  - Extended `assay prereg`, `assay report` (MD + HTML), and `assay compare` to cover `patch`, `features`, and `geometry`.
-- **Offline examples, extended benchmark & pre-registered Colab GPU benchmark suite:**
-  - Added runnable offline examples `examples/05_head_patching_and_circuit.py`, `examples/06_lrh_and_sae_ica_showdown.py`,
-    and `examples/07_tuned_lens_and_cka_geometry.py`.
-  - Extended `scripts/benchmark_qwen3.py` from 13 to 16 instruments (`patch`, `features`, `geometry`).
-  - Added `scripts/v06_colab_study.py`, deterministic builder `scripts/build_v06_colab_notebook.py`,
-    `notebooks/assay_v06_real_models_colab.ipynb` (pinned driver SHA-256, zero outputs, strict LF),
-    `docs/PREREG_V06_EMPIRICAL_BENCHMARK.md`, and offline rehearsal suite `tests/test_v06_colab_rehearsal.py`.
-  - Completed the pre-registered `10/10` NVIDIA L4 real-model validation suite (`Qwen/Qwen3-0.6B` and
-    `Qwen/Qwen3-1.7B`, `bfloat16`, `seed=0`, `42/42` verified artifacts) and added
-    `docs/EMPIRICAL_BENCHMARKS_V06.md`, `benchmarks/v06_l4_manifest.json`, and `benchmarks/v06_l4_summary.json`
-    documenting exact raw metrics and caveats.
+- **Attention-head hooks, patching, circuits, and mediators (`assay patch`, `assay.analysis.patching`, `assay.core.hooks`):**
+  - Add `HeadRef`, `HeadIntervention`, `record_heads`, and `intervene_heads` for `nn.Linear` and GPT-2 `Conv1D` `o_proj` layers.
+  - Add `compile_head_edit` and `head_equality_check` to compile head edits into `o_proj` weights and verify SHA-256 restoration.
+  - Add `PATCHING_PRESETS` (`ioi`, `factual`, `arithmetic`, `syntax`), exact `direct_logit_attribution`, and null-calibrated `activation_patching`.
+  - Add `attribution_patching` (AtP) with mandatory empirical faithfulness checks against exact patching (`Spearman rho`, `Pearson r`, max error).
+  - Add `discover_and_verify_circuit` with disjoint TRAIN/EVAL splits, random-circuit and random-token nulls, and optional `o_proj` `--compile-check`.
+  - Add `mediator_interaction_audit` to test joint-vs-marginal non-additivity and conditional backup-head amplification.
+- **4-axis LRH, 5-axis SAE falsification, and basis comparison (`assay features`, `assay.analysis.features`):**
+  - Add safetensors-only `SAEWeights`, `load_sae`, `save_sae`, and synthetic `tiny_sae` for ReLU, TopK, and JumpReLU SAEs.
+  - Add `audit_sae_feature` with reconstruction metrics, sibling absorption checks, error-term-preserving ablation, and matched steering nulls.
+  - Add `audit_linear_representation` and `LRH_PRESETS` for 4-axis LRH testing (`READ`, `ERASE`, `STEER`, `CROSS-TEMPLATE`) with `lrh_dissociation` flags.
+  - Add pure-NumPy `fit_fastica` and `compare_concept_bases` to score Probe, MLP, FastICA, and SAE directions on one held-out split.
+- **Debiased linear CKA, spectral anisotropy, and ridge Tuned Lens (`assay geometry`, `assay trajectory --tuned-lens`, `assay.analysis.geometry`):**
+  - Add `debiased_linear_cka` (Song et al. unbiased HSIC) alongside biased CKA in float64 to remove `N < d` inflation.
+  - Add `layer_spectral_profile` for effective rank, stable rank, participation ratio, top-1 variance share, and `O(Nd)` anisotropy.
+  - Add `representation_alignment_matrix` for `L x L` Base-to-Target debiased CKA, depth shifts, diagonal permutation nulls, and Procrustes `R_rot`.
+  - Add `fit_tuned_lens`, `evaluate_tuned_lens`, and `trace_tuned_lens_trajectory` using closed-form primal/dual ridge regression on disjoint splits.
+- **Workbench v0.6 (`assay.web`), reports, comparison, and prereg:**
+  - Wire `patch`, `features`, and `geometry` into `assay.web.runner` (`15 -> 18` verbs) with strict no-file-path HTTP inputs.
+  - Add pure DOM/SVG workbench charts, forms, and `--tiny` demo presets for `patch`, `features`, and `geometry`.
+  - Extend `assay prereg`, `assay report` (Markdown and HTML), and `assay compare` to support `patch`, `features`, and `geometry`.
+- **Examples and pre-registered L4 validation suite:**
+  - Add offline examples `examples/05_head_patching_and_circuit.py`, `examples/06_lrh_and_sae_ica_showdown.py`, and `examples/07_tuned_lens_and_cka_geometry.py`.
+  - Extend `scripts/benchmark_qwen3.py` from 13 to 16 instruments (`patch`, `features`, `geometry`).
+  - Add `scripts/v06_colab_study.py`, `scripts/build_v06_colab_notebook.py`, `notebooks/assay_v06_real_models_colab.ipynb`, `docs/PREREG_V06_EMPIRICAL_BENCHMARK.md`, and `tests/test_v06_colab_rehearsal.py`.
+  - Complete the pre-registered NVIDIA L4 validation run (`Qwen3-0.6B` and `Qwen3-1.7B`, `42/42` verified artifacts) and add `docs/EMPIRICAL_BENCHMARKS_V06.md`, `benchmarks/v06_l4_manifest.json`, and `benchmarks/v06_l4_summary.json`.
 
 ### Changed
 
-- Updated `README.md`, `ARCHITECTURE.md`, `docs/METHODS.md`, `SECURITY.md`, `CITATION.cff`, `assets/assay-banner.svg`,
-  and `assets/architecture.svg` for `v0.6.0`.
+- Update `README.md`, `ARCHITECTURE.md`, `docs/METHODS.md`, `SECURITY.md`, `CITATION.cff`, `assets/assay-banner.svg`, and `assets/architecture.svg` for `v0.6.0`.
 
 ## [0.5.0] - 2026-12-11
 
