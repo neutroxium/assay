@@ -68,6 +68,10 @@ benchmark suite.
   - Added `scripts/v06_colab_study.py`, deterministic builder `scripts/build_v06_colab_notebook.py`,
     `notebooks/assay_v06_real_models_colab.ipynb` (pinned driver SHA-256, zero outputs, strict LF),
     `docs/PREREG_V06_EMPIRICAL_BENCHMARK.md`, and offline rehearsal suite `tests/test_v06_colab_rehearsal.py`.
+  - Completed the pre-registered `10/10` NVIDIA L4 real-model validation suite (`Qwen/Qwen3-0.6B` and
+    `Qwen/Qwen3-1.7B`, `bfloat16`, `seed=0`, `42/42` verified artifacts) and added
+    `docs/EMPIRICAL_BENCHMARKS_V06.md`, `benchmarks/v06_l4_manifest.json`, and `benchmarks/v06_l4_summary.json`
+    documenting exact raw metrics and caveats.
 
 ### Changed
 

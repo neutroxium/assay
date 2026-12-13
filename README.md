@@ -17,7 +17,7 @@
 
 <br>
 
-[Quickstart](#quickstart) &nbsp;·&nbsp; [Instruments](#instruments--nulls) &nbsp;·&nbsp; [Python API](#python-api) &nbsp;·&nbsp; [Workbench](#local-workbench) &nbsp;·&nbsp; [CLI Reference](#command-line-reference) &nbsp;·&nbsp; [Methods](docs/METHODS.md) &nbsp;·&nbsp; [Caveats](#caveats)
+[Quickstart](#quickstart) &nbsp;·&nbsp; [Instruments](#instruments--nulls) &nbsp;·&nbsp; [Python API](#python-api) &nbsp;·&nbsp; [Workbench](#local-workbench) &nbsp;·&nbsp; [Benchmarks](#empirical-validation) &nbsp;·&nbsp; [CLI Reference](#command-line-reference) &nbsp;·&nbsp; [Methods](docs/METHODS.md) &nbsp;·&nbsp; [Caveats](#caveats)
 
 <br>
 
@@ -171,6 +171,18 @@ The workbench runs on the Python standard library with zero build step and zero 
 - One job runs at a time, up to 4 queued, cooperative layer-level cancellation, and one cached model (or Base + Target pair) in memory.
 
 > **Security boundary:** `assay serve` binds only to loopback (`127.0.0.1`, `::1`, or `localhost`), enforces `Host` + `Origin`/`Sec-Fetch-Site` + per-process `X-Assay-Token` + strict CSP, refuses arbitrary input/output file paths over HTTP (`/api/compare`, `/api/report`, prompt/role/SAE/output files), and validates local model/adapter checkpoint directories through the same safetensors and config preflight as the CLI. However, **any other process or user on the same machine can reach a loopback port** (and load any local checkpoint directory the account can read) — read [SECURITY.md](SECURITY.md#the-local-workbench-assay-serve) before using it on a shared host.
+
+## Empirical Validation
+
+Assay `v0.6.0` ships with a completed pre-registered real-model GPU validation suite across **`Qwen/Qwen3-0.6B`** and **`Qwen/Qwen3-1.7B`** (`Base -> Target` pairs, `NVIDIA L4 22 GB`, `bfloat16`, `seed = 0`, `38.4 min` end-to-end): **`10/10` studies completed**, `10/10` provenance receipts passed, and `42/42` artifact SHA-256 hashes verified ([full report & caveats](docs/EMPIRICAL_BENCHMARKS_V06.md), [manifest](benchmarks/v06_l4_manifest.json), [summary](benchmarks/v06_l4_summary.json)).
+
+| Study | `Qwen3-0.6B` | `Qwen3-1.7B` | Key Verified Outcome & Limit |
+|---|---|---|---|
+| **1. IOI circuits & compiled parity** (`n_eval=6`, 39 controls) | `74.5%` suff / `69.4%` nec (`p=0.025`), AtP `rho=+0.827`, `o_proj` `0.0` diff | `46.2%` suff / `45.2%` nec (`p=0.025`), AtP `rho=+0.916`, `o_proj` `0.0` diff | Exact `o_proj` parity + SHA-256 restore; BF16 `down_proj` fails strict `0.05` raw-logit tol (`0.258`/`0.313`) but passes KL (`<1e-3`), `98.1%` top-1, `595x–686x` leakage drop. |
+| **2. 4-axis LRH audit** (L14 `factual_vs_math`, `5+5` eval) | `READ=1.0` (`p=0.04`), `X-TPL=1.0` (`0.04`), `ERASE/STEER=0.675` | `READ=1.0` (`p=0.04`), `X-TPL=1.0` (`0.04`), `ERASE/STEER=0.475` | Operational `lrh_dissociation=True` on both models (passes reading/transfer, fails matched causal controls on small built-in presets; not a general falsification of LRH). |
+| **3. Concept-basis showdown** (L14, 59 controls) | `linear_probe` erasure sel `3.405` (`p=0.05`); steering null on all | `linear_probe` erasure sel `5.529` (`p=0.05`); steering null on all | Native bases only (`linear_probe`, `fastica`, `native_mlp_neuron`); no pretrained SAE in this run and no pairwise superiority test. |
+| **4. Base -> Target transplant & geometry** (`8` prompts) | `mlp_all` suff `0.156` / nec `0.976`; norm-matched `down` `-0.0002` / `0.378`; Q4 `-0.364` | `mlp_all` suff `0.363` / nec `0.910`; norm-matched `down` `-0.0084` / `0.405`; Q4 `-0.264` | Strong cross-scale co-adaptation signature; report explicitly discloses Simpson's paradox in pooled recruitment, negative Procrustes scores, and CKA anisotropy caveats. |
+| **5. Closed-form Ridge Tuned Lens** (`12/8` passages, 139 perms) | Mean `+1.924` nats (`6/7` layers positive; **L26 `-0.617` regression**) | Mean `+3.294` nats (`7/7` layers positive) | Early layers improve strongly; L26 on `0.6B` regresses vs raw logit lens despite beating shuffled targets (`p=0.05`). |
 
 ## Where it fits
 
