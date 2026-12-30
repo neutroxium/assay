@@ -28,9 +28,11 @@ from .registry import FAMILY_ALIASES, get_adapter
 
 __all__ = [
     "ByteTokenizer",
+    "HybridRecurrentCache",
     "tiny_config",
     "tiny_model",
     "tiny_looped_model",
+    "tiny_hybrid_model",
     "tiny_transplant_pair",
     "TINY_FAMILIES",
 ]
@@ -495,4 +497,326 @@ def tiny_looped_model(
         device="cpu",
         dtype=dt,
         meta={"tiny": True, "seed": seed, "total_ut_steps": total_ut_steps},
+    )
+
+
+class HybridRecurrentCache:
+    """Mutable per-layer FP32 recurrent-state + KV cache for hybrid recurrent/attention models."""
+
+    def __init__(
+        self,
+        *,
+        recurrent_states: dict[int, torch.Tensor] | None = None,
+        log_decays: dict[int, torch.Tensor] | None = None,
+        write_gates: dict[int, torch.Tensor] | None = None,
+        kv_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] | None = None,
+        seq_len: int = 0,
+    ) -> None:
+        self.recurrent_states: dict[int, torch.Tensor] = {} if recurrent_states is None else dict(recurrent_states)
+        self.log_decays: dict[int, torch.Tensor] = {} if log_decays is None else dict(log_decays)
+        self.write_gates: dict[int, torch.Tensor] = {} if write_gates is None else dict(write_gates)
+        self.kv_cache: dict[int, tuple[torch.Tensor, torch.Tensor]] = {} if kv_cache is None else dict(kv_cache)
+        self.seq_len: int = int(seq_len)
+
+    def get_seq_length(self) -> int:
+        return self.seq_len
+
+    def clone(self) -> HybridRecurrentCache:
+        return HybridRecurrentCache(
+            recurrent_states={k: v.detach().clone().to(dtype=torch.float32) for k, v in self.recurrent_states.items()},
+            log_decays={k: v.detach().clone().to(dtype=torch.float32) for k, v in self.log_decays.items()},
+            write_gates={k: v.detach().clone().to(dtype=torch.float32) for k, v in self.write_gates.items()},
+            kv_cache={k: (kv[0].detach().clone(), kv[1].detach().clone()) for k, kv in self.kv_cache.items()},
+            seq_len=self.seq_len,
+        )
+
+
+def tiny_hybrid_model(
+    seed: int = 0,
+    *,
+    n_layers: int = 4,
+    d_model: int = 32,
+    d_mlp: int = 64,
+    n_heads: int = 4,
+    state_dim: int = 8,
+    hc_count: int = 4,
+    top_k_attn: int | None = 4,
+    vocab_size: int = ByteTokenizer.vocab_size,
+    dtype: str | torch.dtype = "float32",
+) -> ModelHandle:
+    """Deterministic tiny hybrid causal LM: linear-recurrent state layers, sparse attention, and multi-lane residuals.
+
+    Even layers run gated FP32 linear-recurrent state updates ``S_t = exp(g_t) * S_{t-1} + beta_t * k_t v_t^T``;
+    odd layers run causal multi-head attention with optional top-K sparse key selection. All layers read/write a
+    ``hc_count``-lane residual stream via hookable ``lane_gate`` modules.
+    """
+    for val, name, lo in (
+        (n_layers, "n_layers", 1),
+        (d_model, "d_model", 4),
+        (d_mlp, "d_mlp", 4),
+        (n_heads, "n_heads", 1),
+        (state_dim, "state_dim", 2),
+        (hc_count, "hc_count", 1),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val < lo:
+            raise ValueError(f"{name} must be an integer >= {lo}, got {val!r}")
+    if d_model % n_heads != 0:
+        raise ValueError(f"d_model ({d_model}) must be divisible by n_heads ({n_heads})")
+    if top_k_attn is not None and (isinstance(top_k_attn, bool) or not isinstance(top_k_attn, int) or top_k_attn < 1):
+        raise ValueError(f"top_k_attn must be a positive integer or None, got {top_k_attn!r}")
+
+    dt = resolve_dtype(dtype)
+    head_dim = d_model // n_heads
+    g = torch.Generator().manual_seed(seed)
+
+    def _lin(i: int, o: int, scale: float = 0.22) -> nn.Linear:
+        m = nn.Linear(i, o, bias=False, dtype=torch.float64)
+        with torch.no_grad():
+            m.weight.copy_(torch.randn(o, i, generator=g, dtype=torch.float64) * scale)
+        return m
+
+    class _RMS(nn.Module):
+        def __init__(self, d: int):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(d, dtype=torch.float64))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.weight * x * torch.rsqrt((x * x).mean(-1, keepdim=True) + 1e-6)
+
+    class _LinearRecurrentMixer(nn.Module):
+        def __init__(self, layer_idx: int):
+            super().__init__()
+            self.layer_idx = layer_idx
+            self.num_heads = n_heads
+            self.state_dim = state_dim
+            self.q_proj = _lin(d_model, n_heads * state_dim)
+            self.k_proj = _lin(d_model, n_heads * state_dim)
+            self.v_proj = _lin(d_model, n_heads * state_dim)
+            self.decay_proj = _lin(d_model, n_heads, scale=0.15)
+            self.beta_proj = _lin(d_model, n_heads, scale=0.15)
+            self.o_proj = _lin(n_heads * state_dim, d_model)
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            past_cache: HybridRecurrentCache | None = None,
+            next_cache: HybridRecurrentCache | None = None,
+        ) -> torch.Tensor:
+            B, T, _ = x.shape
+            q = self.q_proj(x).view(B, T, n_heads, state_dim).float()
+            k = self.k_proj(x).view(B, T, n_heads, state_dim).float()
+            v = self.v_proj(x).view(B, T, n_heads, state_dim).float()
+            k = k / (k.norm(dim=-1, keepdim=True) + 1e-6)
+            g_t = -torch.nn.functional.softplus(self.decay_proj(x).float()) - 0.05
+            beta_t = torch.sigmoid(self.beta_proj(x).float())
+            if past_cache is not None and self.layer_idx in past_cache.recurrent_states:
+                state = past_cache.recurrent_states[self.layer_idx].to(device=x.device, dtype=torch.float32).clone()
+            else:
+                state = torch.zeros(B, n_heads, state_dim, state_dim, device=x.device, dtype=torch.float32)
+            outs = []
+            for t in range(T):
+                dec = torch.exp(g_t[:, t]).unsqueeze(-1).unsqueeze(-1)
+                wr = beta_t[:, t].unsqueeze(-1).unsqueeze(-1)
+                state = dec * state + wr * (k[:, t].unsqueeze(-1) * v[:, t].unsqueeze(-2))
+                y_t = torch.matmul(q[:, t].unsqueeze(-2), state).squeeze(-2)
+                outs.append(y_t)
+            if next_cache is not None:
+                next_cache.recurrent_states[self.layer_idx] = state.detach()
+                next_cache.log_decays[self.layer_idx] = g_t.detach()
+                next_cache.write_gates[self.layer_idx] = beta_t.detach()
+            y = torch.stack(outs, dim=1).reshape(B, T, n_heads * state_dim).to(dtype=x.dtype)
+            return self.o_proj(y)
+
+    class _SparseAttn(nn.Module):
+        def __init__(self, layer_idx: int):
+            super().__init__()
+            self.layer_idx = layer_idx
+            self.num_heads = n_heads
+            self.head_dim = head_dim
+            self.top_k_attn = top_k_attn
+            self.q_proj, self.k_proj, self.v_proj, self.o_proj = (_lin(d_model, d_model) for _ in range(4))
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            past_cache: HybridRecurrentCache | None = None,
+            next_cache: HybridRecurrentCache | None = None,
+        ) -> torch.Tensor:
+            B, T, _ = x.shape
+            q = self.q_proj(x).view(B, T, n_heads, head_dim).transpose(1, 2)
+            k = self.k_proj(x).view(B, T, n_heads, head_dim).transpose(1, 2)
+            v = self.v_proj(x).view(B, T, n_heads, head_dim).transpose(1, 2)
+            if past_cache is not None and self.layer_idx in past_cache.kv_cache:
+                pk, pv = past_cache.kv_cache[self.layer_idx]
+                k_all = torch.cat([pk.to(device=x.device, dtype=x.dtype), k], dim=2)
+                v_all = torch.cat([pv.to(device=x.device, dtype=x.dtype), v], dim=2)
+                past_len = pk.shape[2]
+            else:
+                k_all, v_all, past_len = k, v, 0
+            if next_cache is not None:
+                next_cache.kv_cache[self.layer_idx] = (k_all.detach(), v_all.detach())
+            T_kv = k_all.shape[2]
+            scores = torch.matmul(q, k_all.transpose(-2, -1)) / math.sqrt(head_dim)
+            q_pos = torch.arange(past_len, past_len + T, device=x.device)[:, None]
+            k_pos = torch.arange(T_kv, device=x.device)[None, :]
+            causal = k_pos > q_pos
+            scores = scores.masked_fill(causal[None, None, :, :], float("-inf"))
+            if self.top_k_attn is not None and T_kv > self.top_k_attn:
+                k_eff = min(self.top_k_attn, T_kv)
+                top_idx = torch.topk(scores, k=k_eff, dim=-1).indices
+                keep = torch.zeros_like(scores, dtype=torch.bool).scatter_(-1, top_idx, True)
+                scores = scores.masked_fill(~keep, float("-inf"))
+            attn = torch.softmax(scores.float(), dim=-1).to(dtype=x.dtype)
+            ctx = torch.matmul(attn, v_all).transpose(1, 2).reshape(B, T, d_model)
+            return self.o_proj(ctx)
+
+    class _MLP(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj, self.up_proj, self.down_proj = (
+                _lin(d_model, d_mlp),
+                _lin(d_model, d_mlp),
+                _lin(d_mlp, d_model),
+            )
+            self.act_fn = nn.SiLU()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    class _LaneBlock(nn.Module):
+        def __init__(self, layer_idx: int, layer_type: str):
+            super().__init__()
+            self.layer_idx = layer_idx
+            self.layer_type = layer_type
+            self.input_layernorm = _RMS(d_model)
+            self.post_attention_layernorm = _RMS(d_model)
+            if layer_type == "linear_recurrent":
+                self.linear_attn = _LinearRecurrentMixer(layer_idx)
+            else:
+                self.self_attn = _SparseAttn(layer_idx)
+            self.mlp = _MLP()
+            self.lane_gate = nn.Identity()
+            # Per-lane read/write/mixing parameters (distinct across lanes so lanes carry non-identical signal)
+            rw = torch.randn(hc_count, generator=g, dtype=torch.float64) * 0.6
+            rw[layer_idx % hc_count] += 0.8
+            ww = torch.randn(hc_count, generator=g, dtype=torch.float64) * 0.5
+            ww[layer_idx % hc_count] += 0.9
+            mix = torch.eye(hc_count, dtype=torch.float64) * 0.85 + torch.full(
+                (hc_count, hc_count), 0.15 / hc_count, dtype=torch.float64
+            )
+            self.lane_read_logits = nn.Parameter(rw)
+            self.lane_write_scale = nn.Parameter(ww)
+            self.lane_mix_weight = nn.Parameter(mix)
+
+        def forward(
+            self,
+            x: torch.Tensor,
+            lanes: torch.Tensor | None = None,
+            past_cache: HybridRecurrentCache | None = None,
+            next_cache: HybridRecurrentCache | None = None,
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            if lanes is None:
+                lanes = x.unsqueeze(2).expand(-1, -1, hc_count, -1).clone()
+            gated = self.lane_gate(lanes)
+            read_w = torch.softmax(self.lane_read_logits, dim=0).to(dtype=gated.dtype)
+            h_in = torch.einsum("c,btcd->btd", read_w, gated)
+            if self.layer_type == "linear_recurrent":
+                mix_out = self.linear_attn(self.input_layernorm(h_in), past_cache=past_cache, next_cache=next_cache)
+            else:
+                mix_out = self.self_attn(self.input_layernorm(h_in), past_cache=past_cache, next_cache=next_cache)
+            h_mid = h_in + mix_out
+            mlp_out = self.mlp(self.post_attention_layernorm(h_mid))
+            delta = mix_out + mlp_out
+            mix_m = self.lane_mix_weight.to(dtype=gated.dtype)
+            mixed_lanes = torch.einsum("ij,btjd->btid", mix_m, gated)
+            write_w = torch.sigmoid(self.lane_write_scale).to(dtype=gated.dtype)
+            lanes_next = mixed_lanes + write_w[None, None, :, None] * delta[:, :, None, :]
+            h_out = torch.einsum("c,btcd->btd", read_w, lanes_next)
+            return h_out, lanes_next
+
+    class _LaneReadout(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.lane_gate = nn.Identity()
+            w = torch.linspace(1.2, 0.4, hc_count, dtype=torch.float64)
+            self.readout_logits = nn.Parameter(w)
+
+        def forward(self, lanes: torch.Tensor) -> torch.Tensor:
+            gated = self.lane_gate(lanes)
+            w = torch.softmax(self.readout_logits, dim=0).to(dtype=gated.dtype)
+            return torch.einsum("c,btcd->btd", w, gated)
+
+    layer_types = ["linear_recurrent" if (i % 2 == 0) else "sparse_attention" for i in range(n_layers)]
+
+    class _HybridInner(nn.Module):
+        def __init__(self, cfg: SimpleNamespace):
+            super().__init__()
+            self.config = cfg
+            self.embed_tokens = nn.Embedding(vocab_size, d_model, dtype=torch.float64)
+            with torch.no_grad():
+                self.embed_tokens.weight.copy_(torch.randn(vocab_size, d_model, generator=g, dtype=torch.float64) * 0.3)
+            self.lane_expand = nn.Parameter(torch.randn(hc_count, d_model, generator=g, dtype=torch.float64) * 0.15)
+            self.layers = nn.ModuleList([_LaneBlock(i, layer_types[i]) for i in range(n_layers)])
+            self.lane_readout = _LaneReadout()
+            self.norm = _RMS(d_model)
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            past_key_values: HybridRecurrentCache | None = None,
+            use_cache: bool = False,
+        ) -> tuple[torch.Tensor, HybridRecurrentCache | None]:
+            h = self.embed_tokens(input_ids)
+            lanes = h.unsqueeze(2) + self.lane_expand.to(dtype=h.dtype)[None, None, :, :]
+            past_len = past_key_values.get_seq_length() if past_key_values is not None else 0
+            next_cache = HybridRecurrentCache(seq_len=past_len + int(input_ids.shape[1])) if use_cache else None
+            for layer in self.layers:
+                h, lanes = layer(h, lanes=lanes, past_cache=past_key_values, next_cache=next_cache)
+            h_final = self.norm(self.lane_readout(lanes))
+            return h_final, next_cache
+
+    class HybridForCausalLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(
+                model_type="hybrid",
+                vocab_size=vocab_size,
+                hidden_size=d_model,
+                intermediate_size=d_mlp,
+                num_hidden_layers=n_layers,
+                num_attention_heads=n_heads,
+                layer_types=list(layer_types),
+                hc_count=hc_count,
+                state_dim=state_dim,
+                top_k_attn=top_k_attn,
+                max_position_embeddings=512,
+            )
+            self.model = _HybridInner(self.config)
+            self.lm_head = _lin(d_model, vocab_size)
+
+        def forward(
+            self,
+            input_ids: torch.Tensor,
+            attention_mask=None,
+            past_key_values: HybridRecurrentCache | None = None,
+            use_cache: bool = False,
+            **kw,
+        ):
+            h_final, next_cache = self.model(input_ids, past_key_values=past_key_values, use_cache=use_cache)
+            return SimpleNamespace(logits=self.lm_head(h_final), past_key_values=next_cache)
+
+    model = HybridForCausalLM().to(dt).eval()
+    return wrap_model(
+        model,
+        ByteTokenizer(),
+        name=f"tiny-hybrid-s{seed}",
+        device="cpu",
+        dtype=dt,
+        meta={
+            "tiny": True,
+            "seed": seed,
+            "hc_count": hc_count,
+            "layer_types": list(layer_types),
+            "top_k_attn": top_k_attn,
+        },
     )

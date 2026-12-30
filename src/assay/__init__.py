@@ -23,6 +23,9 @@ _EXPORTS: dict[str, str] = {
     "apply_lora_adapter": "assay.core.model",
     "ModelHandle": "assay.core.model",
     "tiny_model": "assay.core.testing",
+    "tiny_looped_model": "assay.core.testing",
+    "tiny_hybrid_model": "assay.core.testing",
+    "HybridRecurrentCache": "assay.core.testing",
     "tiny_transplant_pair": "assay.core.testing",
     "make_control": "assay.core.controls",
     "record": "assay.core.hooks",
@@ -180,6 +183,20 @@ _EXPORTS: dict[str, str] = {
     "TunedLensResult": "assay.analysis.geometry",
     "fit_tuned_lens": "assay.analysis.geometry",
     "evaluate_tuned_lens": "assay.analysis.geometry",
+    # hybrid recurrent-state & multi-lane residual auditing
+    "HYBRID_STATE_PRESET": "assay.analysis.hybrid",
+    "cache_state_sha256": "assay.analysis.hybrid",
+    "clone_recurrent_cache": "assay.analysis.hybrid",
+    "RecurrentStateSplice": "assay.analysis.hybrid",
+    "splice_recurrent_state": "assay.analysis.hybrid",
+    "StateDeltaResult": "assay.analysis.hybrid",
+    "isolate_state_delta": "assay.analysis.hybrid",
+    "PlaceboScaleEntry": "assay.analysis.hybrid",
+    "StateTransferAuditResult": "assay.analysis.hybrid",
+    "audit_state_transfer": "assay.analysis.hybrid",
+    "LaneEntry": "assay.analysis.hybrid",
+    "ResidualLanesAuditResult": "assay.analysis.hybrid",
+    "audit_residual_lanes": "assay.analysis.hybrid",
     # reporting and run comparison
     "render_markdown_report": "assay.analysis.report",
     "render_html_report": "assay.analysis.report",
@@ -188,7 +205,8 @@ _EXPORTS: dict[str, str] = {
 }
 
 __all__ = [
-    "__version__", "load_model", "wrap_model", "apply_lora_adapter", "ModelHandle", "tiny_model", "make_control",
+    "__version__", "load_model", "wrap_model", "apply_lora_adapter", "ModelHandle", "tiny_model", "tiny_looped_model",
+    "tiny_hybrid_model", "HybridRecurrentCache", "make_control",
     "record", "record_heads", "record_residual", "intervene", "intervene_heads", "count_hooks", "Intervention",
     "HeadIntervention", "ResidAdd", "ResidProjectOut",
     "PositionGate", "NeuronRef", "HeadRef", "residual_unit", "residual_norms", "Corpus", "ActivationStore",
@@ -223,6 +241,10 @@ __all__ = [
     "CKAResult", "debiased_linear_cka", "LayerSpectralStats", "SpectralProfileResult", "layer_spectral_profile",
     "AlignmentMatrixResult", "representation_alignment_matrix",
     "TunedLensWeights", "TunedLensLayerStats", "TunedLensResult", "fit_tuned_lens", "evaluate_tuned_lens",
+    "HYBRID_STATE_PRESET", "cache_state_sha256", "clone_recurrent_cache", "RecurrentStateSplice",
+    "splice_recurrent_state", "StateDeltaResult", "isolate_state_delta", "PlaceboScaleEntry",
+    "StateTransferAuditResult", "audit_state_transfer", "LaneEntry", "ResidualLanesAuditResult",
+    "audit_residual_lanes",
     "render_markdown_report", "render_html_report", "compare_runs", "RunComparison",
 ]
 
@@ -270,6 +292,21 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
         fit_tuned_lens,
         layer_spectral_profile,
         representation_alignment_matrix,
+    )
+    from assay.analysis.hybrid import (
+        HYBRID_STATE_PRESET,
+        LaneEntry,
+        PlaceboScaleEntry,
+        RecurrentStateSplice,
+        ResidualLanesAuditResult,
+        StateDeltaResult,
+        StateTransferAuditResult,
+        audit_residual_lanes,
+        audit_state_transfer,
+        cache_state_sha256,
+        clone_recurrent_cache,
+        isolate_state_delta,
+        splice_recurrent_state,
     )
     from assay.analysis.interactions import (
         decompose_persona_vector,
@@ -390,7 +427,13 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
         wilson_ci,
     )
     from assay.core.store import ActivationStore
-    from assay.core.testing import tiny_model, tiny_transplant_pair
+    from assay.core.testing import (
+        HybridRecurrentCache,
+        tiny_hybrid_model,
+        tiny_looped_model,
+        tiny_model,
+        tiny_transplant_pair,
+    )
 
 
 def __getattr__(name: str) -> Any:

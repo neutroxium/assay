@@ -448,8 +448,29 @@ def _register_ops_parsers(sub: Any) -> None:
     cacl.set_defaults(func=_resolve_cmd("_cmd_cache"))
 
 
+def _register_v07_parsers(sub: Any) -> None:
+    hy = sub.add_parser(
+        "hybrid",
+        help="hybrid linear-recurrent state transfer vs norm-matched placebos/Haar nulls, and multi-lane residual auditing",
+    )
+    hy.add_argument(
+        "--mode",
+        choices=["state-transfer", "state_transfer", "lanes"],
+        default="state-transfer",
+        help="state-transfer (default) or lanes",
+    )
+    hy.add_argument("--layer", type=_int_in(0, 100_000), action="append", help="target layer index(es) (repeatable; default: all applicable layers)")
+    hy.add_argument("--placebo-scales", default=None, help='norm-matched placebo Frobenius scales for state-transfer (default "1.0,1.25,1.5")')
+    hy.add_argument("--lanes", default=None, help='comma-separated lane indices for --mode lanes (default "0")')
+    hy.add_argument("--text", action="append", help="prompt passage for --mode lanes (repeatable)")
+    hy.add_argument("--n-controls", type=_int_in(1, 10_000), default=19, help="matched Haar-random state/subspace controls (default 19)")
+    hy.add_argument("--seed", type=int, default=0)
+    _add_model_flags(hy)
+    hy.set_defaults(func=_resolve_cmd("_cmd_hybrid"))
+
+
 def build_parser() -> argparse.ArgumentParser:
-    """Build the top-level ``assay`` CLI parser with all 22 commands (26 leaf subcommands)."""
+    """Build the top-level ``assay`` CLI parser."""
     from assay import __version__
 
     p = argparse.ArgumentParser(
@@ -462,4 +483,5 @@ def build_parser() -> argparse.ArgumentParser:
     _register_ops_parsers(sub)
     _register_v05_parsers(sub)
     _register_v06_parsers(sub)
+    _register_v07_parsers(sub)
     return p

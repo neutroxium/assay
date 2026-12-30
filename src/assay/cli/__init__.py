@@ -83,6 +83,9 @@ from .commands_v06 import (
     _cmd_patch,
     _read_patch_prompts_json,
 )
+from .commands_v07 import (
+    _cmd_hybrid,
+)
 from .common import (
     DEFAULT_MODEL,
     DEFAULT_TRANSPLANT_BASE,
@@ -225,6 +228,7 @@ _INTERNAL_COMPAT = (
     _cmd_erase,
     _cmd_features,
     _cmd_geometry,
+    _cmd_hybrid,
     _cmd_info,
     _cmd_interactions,
     _cmd_oscilloscope,

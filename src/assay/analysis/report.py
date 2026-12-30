@@ -45,6 +45,7 @@ REPORT_KINDS: tuple[str, ...] = (
     "patch",
     "features",
     "geometry",
+    "hybrid",
     "compare",
 )
 
@@ -1098,6 +1099,106 @@ def _render_geometry_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str])
     ]
 
 
+def _render_hybrid_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
+    hmode = d.get("hybrid_mode")
+    if not isinstance(hmode, str) or hmode not in ("state_transfer", "lanes"):
+        raise ValueError(f"malformed report payload: invalid or missing hybrid_mode {hmode!r}")
+    lines.append(
+        f"- **Model:** {ctx.code(d.get('model'))} | **Mode:** {ctx.code(hmode)} | "
+        f"**Prompts:** {ctx.fmt(d.get('n_prompts'))} | **Controls:** {ctx.fmt(d.get('n_controls'))} | "
+        f"**Restored:** {ctx.fmt(d.get('restored'))}"
+    )
+    if hmode == "state_transfer":
+        placebos = _as_list_of_maps(d, "placebo_results", required=True)
+        lines += [
+            "",
+            "## Recurrent-State Transfer vs Haar Controls",
+            "",
+            ctx.table(
+                ["Metric", "Donor", "95% CI", "Rank", "raw p", "p_Holm"],
+                [
+                    [
+                        "Logit gap recovery",
+                        d.get("donor_logit_gap_recovery"),
+                        _fmt_ci(ctx, d.get("donor_logit_gap_recovery_ci_95"), "donor_logit_gap_recovery_ci_95"),
+                        d.get("rank_gap_recovery"),
+                        d.get("p_gap_recovery"),
+                        d.get("p_gap_recovery_holm"),
+                    ],
+                    [
+                        "KL from clean",
+                        d.get("donor_kl_from_clean"),
+                        _fmt_ci(ctx, d.get("donor_kl_from_clean_ci_95"), "donor_kl_from_clean_ci_95"),
+                        d.get("rank_kl"),
+                        d.get("p_kl"),
+                        d.get("p_kl_holm"),
+                    ],
+                    [
+                        "Greedy flip rate",
+                        d.get("donor_greedy_flip_rate"),
+                        _fmt_ci(ctx, d.get("donor_greedy_flip_rate_ci_95"), "donor_greedy_flip_rate_ci_95"),
+                        d.get("rank_flip_rate"),
+                        d.get("p_flip_rate"),
+                        d.get("p_flip_rate_holm"),
+                    ],
+                ],
+            ),
+            "",
+            "## Norm-Matched Scaled Neutral Placebos",
+            "",
+            ctx.table(
+                ["Scale", "Gap recovery", "KL from clean", "Greedy flip", "Norm ratio"],
+                [
+                    [p.get("scale"), p.get("logit_gap_recovery"), p.get("kl_from_clean"),
+                     p.get("greedy_flip_rate"), p.get("norm_ratio_mean")]
+                    for p in placebos
+                ],
+            ),
+        ]
+        return
+
+    lanes = _as_list_of_maps(d, "lane_entries", required=True)
+    lines += [
+        f"- **Lanes:** hc_count={ctx.fmt(d.get('hc_count'))}, target={ctx.code(d.get('target_lanes'))} | "
+        f"**Discrete p (nec / suf):** {ctx.fmt(d.get('p_discrete_necessity'))} / {ctx.fmt(d.get('p_discrete_sufficiency'))}",
+        "",
+        "## Target Lane Subset vs Orthogonal Subspace Nulls",
+        "",
+        ctx.table(
+            ["Axis", "Target", "95% CI", "Rank", "raw p", "p_Holm"],
+            [
+                [
+                    "Necessity KL",
+                    d.get("target_necessity_kl"),
+                    _fmt_ci(ctx, d.get("target_necessity_kl_ci_95"), "target_necessity_kl_ci_95"),
+                    d.get("rank_necessity"),
+                    d.get("p_necessity"),
+                    d.get("p_necessity_holm"),
+                ],
+                [
+                    "Sufficiency retention",
+                    d.get("target_sufficiency_retention"),
+                    _fmt_ci(ctx, d.get("target_sufficiency_retention_ci_95"), "target_sufficiency_retention_ci_95"),
+                    d.get("rank_sufficiency"),
+                    d.get("p_sufficiency"),
+                    d.get("p_sufficiency_holm"),
+                ],
+            ],
+        ),
+        "",
+        "## Per-Lane Knockout Profile",
+        "",
+        ctx.table(
+            ["Lane", "Necessity KL", "Nec flip", "Sufficiency KL", "Suf retention", "Suf top-1 agree"],
+            [
+                [le.get("lane"), le.get("necessity_kl"), le.get("necessity_flip_rate"),
+                 le.get("sufficiency_kl_to_clean"), le.get("sufficiency_retention"), le.get("sufficiency_top1_agree")]
+                for le in lanes
+            ],
+        ),
+    ]
+
+
 def _render_compare_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     la = d.get("label_a", "A")
     lb = d.get("label_b", "B")
@@ -1214,6 +1315,8 @@ def _render_markdown_impl(
         _render_features_md(ctx, data, lines)
     elif kind == "geometry":
         _render_geometry_md(ctx, data, lines)
+    elif kind == "hybrid":
+        _render_hybrid_md(ctx, data, lines)
     elif kind == "compare":
         _render_compare_md(ctx, data, lines)
     elif utility_kind == "info":

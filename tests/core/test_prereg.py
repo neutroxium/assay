@@ -335,6 +335,8 @@ def test_prereg_all_14_verbs_pass_end_to_end_via_cli(capsys, tmp_path: Path):
                       "--n-controls", "1", "--n-perm", "5", "--seed", "0"], ["--n-controls", "1", "--seed", "0"]),
         ("geometry", ["geometry", "--tiny", "--mode", "tuned-lens", "--n-perm", "1", "--seed", "0"],
          ["--n-controls", "1", "--seed", "0"]),
+        ("hybrid", ["hybrid", "--tiny", "--mode", "state-transfer", "--n-controls", "1", "--seed", "0"],
+         ["--mode", "state_transfer", "--n-controls", "1", "--seed", "0"]),
     ]
     assert {v for v, _, _ in cases} == set(PREREG_VERBS)
 

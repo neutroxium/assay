@@ -133,6 +133,14 @@ register_family(
 )
 register_family(
     FamilySpec(
+        name="hybrid",
+        model_types=("hybrid",),
+        class_prefixes=("HybridFor",),
+        **_LLAMA_LIKE,
+    )
+)
+register_family(
+    FamilySpec(
         name="gemma",
         model_types=("gemma",),
         class_prefixes=("GemmaFor",),

@@ -71,6 +71,19 @@ _EXPORTS = {
     "fit_tuned_lens": "geometry",
     "evaluate_tuned_lens": "geometry",
     "trace_tuned_lens_trajectory": "trajectory",
+    "HYBRID_STATE_PRESET": "hybrid",
+    "cache_state_sha256": "hybrid",
+    "clone_recurrent_cache": "hybrid",
+    "RecurrentStateSplice": "hybrid",
+    "splice_recurrent_state": "hybrid",
+    "StateDeltaResult": "hybrid",
+    "isolate_state_delta": "hybrid",
+    "PlaceboScaleEntry": "hybrid",
+    "StateTransferAuditResult": "hybrid",
+    "audit_state_transfer": "hybrid",
+    "LaneEntry": "hybrid",
+    "ResidualLanesAuditResult": "hybrid",
+    "audit_residual_lanes": "hybrid",
 }
 
 __all__ = list(_EXPORTS)

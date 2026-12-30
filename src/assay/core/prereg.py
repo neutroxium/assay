@@ -65,6 +65,7 @@ PREREG_VERBS: tuple[str, ...] = (
     "patch",
     "features",
     "geometry",
+    "hybrid",
 )
 
 DETERMINISTIC_VERBS: frozenset[str] = frozenset({
@@ -584,6 +585,10 @@ def infer_result_kind(result: Mapping[str, Any]) -> str | None:
         k in result for k in ("debiased_cka_matrix", "mean_kl_reduction", "layers")
     ):
         return "geometry"
+    if "hybrid_mode" in result and any(
+        k in result for k in ("donor_logit_gap_recovery", "lane_entries")
+    ):
+        return "hybrid"
     return None
 
 
@@ -599,6 +604,8 @@ _STOCHASTIC_MODES: frozenset[str] = frozenset({
     "atp",
     "align",
     "contrastive",
+    "state_transfer",
+    "lanes",
 })
 
 
@@ -623,6 +630,7 @@ _VERB_MODE_KEYS: dict[str, str] = {
     "geometry": "geometry_mode",
     "trajectory": "trajectory_mode",
     "scan": "scan_mode",
+    "hybrid": "hybrid_mode",
 }
 
 
@@ -630,7 +638,7 @@ def _extract_mode(result: Mapping[str, Any], verb: str | None = None) -> str | N
     ordered_keys: list[str] = []
     if verb in _VERB_MODE_KEYS:
         ordered_keys.append(_VERB_MODE_KEYS[verb])
-    for k in ("patch_mode", "features_mode", "geometry_mode", "trajectory_mode", "scan_mode", "mode"):
+    for k in ("patch_mode", "features_mode", "geometry_mode", "hybrid_mode", "trajectory_mode", "scan_mode", "mode"):
         if k not in ordered_keys:
             ordered_keys.append(k)
     for k in ordered_keys:
@@ -832,6 +840,14 @@ def _extract_n_controls(result: Mapping[str, Any], verb: str) -> int | None:
         if n_p > 0 and isinstance(p_diag, list) and len(p_diag) > 0 and all(x is None for x in p_diag):
             return 0
         return n_p
+    if verb == "hybrid":
+        counts_hy: list[int] = []
+        if _is_clean_int(result.get("n_controls")):
+            counts_hy.append(int(result["n_controls"]))
+        for list_k in ("haar_gap_recoveries", "null_necessity_kls"):
+            if isinstance(result.get(list_k), list):
+                counts_hy.append(len(result[list_k]))
+        return min(counts_hy) if counts_hy else None
     if verb == "ablate":
         counts_ab: list[int] = []
         if _is_clean_int(result.get("n_controls")):

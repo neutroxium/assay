@@ -56,6 +56,9 @@ All symbols exported in `assay.__all__`, grouped by their defining module.
 | Symbol | Kind | Summary |
 |---|---|---|
 | `tiny_model` | function | Deterministic random-weight tiny model of `family` wrapped in a ModelHandle. |
+| `tiny_looped_model` | function | Deterministic Ouro-style looped causal LM (`n_layers` physical layers x `total_ut_steps` passes). |
+| `tiny_hybrid_model` | function | Deterministic hybrid causal LM with linear-recurrent state layers, sparse attention, and multi-lane residuals. |
+| `HybridRecurrentCache` | class | Mutable per-layer FP32 recurrent-state and KV cache for hybrid recurrent/attention models. |
 | `tiny_transplant_pair` | function | A tiny Base model and a synthetic "fine-tuned" Target with a known, structured diff (no network). |
 
 ### Model-level control baselines (`assay.core.controls`)
@@ -309,6 +312,24 @@ All symbols exported in `assay.__all__`, grouped by their defining module.
 | `TunedLensResult` | class | Train/eval closed-form Tuned Lens evaluation with paired bootstrap CIs and row-shuffled target nulls. |
 | `fit_tuned_lens` | function | Fit exact closed-form ridge Tuned Lens translators `T_L(h) = h + (h - mu_L) W_L + b_L` on `train_texts`. |
 | `evaluate_tuned_lens` | function | Fit closed-form ridge Tuned Lens strictly on TRAIN and evaluate against raw logit lens on disjoint EVAL. |
+
+### Hybrid recurrent-state & multi-lane residual auditing (`assay.analysis.hybrid`)
+
+| Symbol | Kind | Summary |
+|---|---|---|
+| `HYBRID_STATE_PRESET` | constant | Built-in counterfactual prefix/neutral/suffix suite for recurrent-state transfer auditing. |
+| `cache_state_sha256` | function | Deterministic SHA-256 digest over sorted `(layer, shape, dtype, raw bytes)` of recurrent states in a cache. |
+| `clone_recurrent_cache` | function | Deep-clone a recurrent cache with exact FP32 recurrent-state tensors so mutations never alias the source. |
+| `RecurrentStateSplice` | class | Reversible context manager splicing per-layer FP32 recurrent states with SHA-256 restoration checks. |
+| `splice_recurrent_state` | function | Return a reversible `RecurrentStateSplice` context manager for per-layer FP32 state splicing. |
+| `StateDeltaResult` | class | Decay-isolated recurrent state write `delta_S = S_after - exp(log_decay_sum) * S_before` with FP64 parity metrics. |
+| `isolate_state_delta` | function | Compute exact decay-isolated recurrent state write with float64 parity verification. |
+| `PlaceboScaleEntry` | class | Norm-matched scaled neutral-placebo recurrent-state splice metrics at one Frobenius scale. |
+| `StateTransferAuditResult` | class | Null-calibrated causal recurrent-state transfer audit result vs scaled placebos and Haar controls. |
+| `audit_state_transfer` | function | Null-calibrated causal recurrent-state transfer audit with Holm-Bonferroni, power check, CIs, and restoration. |
+| `LaneEntry` | class | Single-lane necessity knockout and sufficiency (keep-only) metrics for multi-lane residual streams. |
+| `ResidualLanesAuditResult` | class | Null-calibrated multi-lane residual-stream (`hc_count > 1`) sufficiency and necessity audit result. |
+| `audit_residual_lanes` | function | Audit multi-lane residual streams (`hc_count > 1`) for lane necessity and sufficiency against matched nulls. |
 
 ### Markdown & HTML5 reporting (`assay.analysis.report`)
 
