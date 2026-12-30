@@ -7,17 +7,40 @@ contain breaking changes.
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-30
+
+Release `0.7.0` expands Assay to 61 Python modules, 25 top-level CLI commands (29 subcommands), and 21 workbench verbs, adding first-class falsification-first auditing for hybrid linear-recurrent / multi-lane residual models, looped / recurrent-depth transformers, and top-k routed Mixture-of-Experts architectures alongside Hub-subfolder SAE loading and cross-OS Windows CI hardening.
+
 ### Added
 
-- **Statistical power metadata & unified Holm reporting:** Added `assay.assess_holm_power` (`assay.core.stats`), wired `min_attainable_p_holm`, `power_sufficient`, and explicit `UNDERPOWERED` warnings into `audit_recipe`, `sweep_dose_phase`, `sweep_pair_landscape`, `audit_transplant`, `evaluate_tuned_lens`, and `representation_alignment_matrix`, and unified 5-test joint Holm reporting across CLI, Markdown/HTML reports, and the local workbench (`charts.js`).
-- **Complete 43-file L4 benchmark bundle & offline verifier:** Committed all 43 verbatim L4 validation artifacts in `benchmarks/v06_l4/` alongside `scripts/verify_v06_benchmark_bundle.py` (`42/42` SHA-256 hash checks + `10/10` fresh cryptographic `provenance_receipt` and `extended_receipt_sha256` verification).
-- **Curated Python API reference & packaging metadata:** Added `docs/API.md` covering recommended entry points, all 153 symbols in `assay.__all__`, and the pre-1.0 stability policy; added `[project.urls]` to `pyproject.toml`.
-- **Cross-OS & wheel CI:** Expanded `.github/workflows/ci.yml` to run on both `ubuntu-latest` and `windows-latest` (Python 3.11 and 3.12), verify Colab notebook pins and the L4 benchmark bundle, and run an end-to-end `wheel-smoke` job testing the built `.whl` CLI and local workbench HTTP API.
+- **Hybrid recurrent-state & multi-lane residual auditing (`assay hybrid`, `assay.analysis.hybrid`, `tiny_hybrid_model`):**
+  - Add offline fixture `tiny_hybrid_model()` (`hc_count=4`, alternating FP32 linear-recurrent gated state layers and top-K sparse attention layers) and `HybridRecurrentCache` (`hybrid` family in `assay.core.registry`).
+  - Add `cache_state_sha256`, `clone_recurrent_cache`, and reversible `splice_recurrent_state` / `RecurrentStateSplice` with exact SHA-256 cache restoration checks.
+  - Add `isolate_state_delta` (`StateDeltaResult`) for exact decay-isolated recurrent state writes `delta_S = S_after - exp(sum(log_decay)) * S_before` with float64 parity verification.
+  - Add `audit_state_transfer` ranking donor recurrent-state splices against norm-matched scaled neutral placebos (`(1.0, 1.25, 1.5)`) and Haar-random state directions with Holm-Bonferroni correction, `assess_holm_power` metadata, 95% bootstrap CIs, and bit-for-bit restoration.
+  - Add `audit_residual_lanes` for multi-lane (`hc_count > 1`) necessity & sufficiency knockout audits calibrated against discrete permutation and Haar-orthogonal lane-subspace nulls.
+- **Looped / recurrent-depth auditing (`assay loop`, `assay.analysis.looped`):**
+  - Add `record_loop_visits` (`LoopVisitTrace`, `LoopVisitEntry`) for visit-indexed `(pass_idx, layer_idx, rem_vis)` hidden-state capture across recurrent passes.
+  - Add `audit_loop_persistence` measuring single-visit causal persistence (`kl`, `logit_shift`, `resid_l2`, `norm_retention`, `cosine_retention`) across passes `p' >= p`, with exact pre-visit causality barrier (`max_pre_visit_l2 == 0.0`) and matched Haar-orthogonal controls.
+  - Add exact norm-preserving `SO+(1, d)` `lorentz_boost_residual` and `compare_loop_steering_geometries` for matched-L2-norm Pareto comparison of Euclidean additive vs Lorentz-boost steering against Haar-orthogonal controls across doses.
+- **Routed Mixture-of-Experts auditing (`assay moe`, `assay.analysis.moe`, `tiny_moe_model`):**
+  - Add `tiny_moe_model()` (`num_experts=8`, `top_k=2`, SwiGLU experts + optional shared expert) and the `moe` family spec in `assay.core.registry`.
+  - Add `audit_moe_routing` for per-layer routing entropy, effective expert count, load-balance Gini/CV, and exact router logit-lens diagnostics (token-identity router prediction and residual-norm Spearman correlations).
+  - Add `audit_moe_experts` for null-calibrated causal expert knockout ranked against both uniform random and frequency-matched active same-layer expert subsets, with optional reversible compiled `W_down` zeroing parity (`--compile-check`) and SHA-256 weight restoration.
+- **Hub-subfolder SAE loading & module entrypoint:**
+  - Extend `load_sae` (`assay.analysis.features.sae`) and `assay features --mode sae` with optional `subfolder` / `--sae-subfolder` and `revision` / `--sae-revision` under Assay's safetensors-only, `trust_remote_code=False`, 100 MiB header-preflight security boundary.
+  - Add `src/assay/__main__.py` so `python -m assay ...` executes the CLI directly.
+- **Workbench, prereg, reporting & comparison integration:**
+  - Wire `hybrid`, `loop`, and `moe` into `assay.web.runner` (`18 -> 21` verbs), pure DOM/SVG workbench views (`charts.js`), forms and demo presets (`index.html`, `app.js`), `assay prereg`, `assay report` (Markdown & HTML5), and `assay compare`.
+- **Statistical power metadata & unified Holm reporting:** Added `assay.assess_holm_power` (`assay.core.stats`), wired `min_attainable_p_holm`, `power_sufficient`, and explicit `UNDERPOWERED` warnings into `audit_recipe`, `sweep_dose_phase`, `sweep_pair_landscape`, `audit_transplant`, `evaluate_tuned_lens`, `representation_alignment_matrix`, and all `v0.7.0` null-calibrated instruments, and unified 5-test joint Holm reporting across CLI, Markdown/HTML reports, and the local workbench (`charts.js`).
+- **Complete 43-file L4 benchmark bundle & offline verifier:** Committed all 43 verbatim `v0.6.0` L4 validation artifacts in `benchmarks/v06_l4/` alongside `scripts/verify_v06_benchmark_bundle.py` (`42/42` SHA-256 hash checks + `10/10` fresh cryptographic `provenance_receipt` and `extended_receipt_sha256` verification).
+- **Curated Python API reference & packaging metadata:** Added `docs/API.md` covering recommended entry points, all symbols in `assay.__all__`, and the pre-1.0 stability policy; added `[project.urls]` to `pyproject.toml`.
+- **Cross-OS & wheel CI:** Expanded `.github/workflows/ci.yml` to run on both `ubuntu-latest` and `windows-latest` (Python 3.11 and 3.12), enforce LF line endings via `.gitattributes`, normalize CRLF -> LF in `scripts/build_v06_colab_notebook.py` hashing and wheel assembly, verify Colab notebook pins and the L4 benchmark bundle (`--use-installed` in `wheel-smoke`), and test `python -m assay doctor` and the local workbench HTTP API.
 
 ### Changed
 
-- **Modularized `patching`, `features`, and `cli` into packages:** Split `src/assay/analysis/patching.py` (9 modules), `src/assay/analysis/features.py` (5 modules), and `src/assay/cli.py` (9 modules, including `__main__.py`) with 100% backward-compatible imports, no private cross-module imports, and an updated 22-command (26-subcommand) CLI docstring.
-- Refreshed `notebooks/assay_v06_real_models_colab.ipynb` deterministic pins for the modularized package layout and polished `README.md`, `ARCHITECTURE.md`, and `docs/EMPIRICAL_BENCHMARKS_V06.md`.
+- **Modularized `patching`, `features`, and `cli` into packages:** Split `src/assay/analysis/patching.py` (9 modules), `src/assay/analysis/features.py` (5 modules), and `src/assay/cli.py` (10 modules) with 100% backward-compatible imports, no private cross-module imports, and an updated 25-command (29-subcommand) CLI docstring.
+- Refreshed `notebooks/assay_v06_real_models_colab.ipynb` deterministic pins for `v0.7.0` and polished `README.md`, `ARCHITECTURE.md`, `docs/API.md`, and `docs/EMPIRICAL_BENCHMARKS_V06.md`.
 
 ## [0.6.0] - 2026-12-12
 

@@ -29,7 +29,8 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[1]
 STUDY_SCRIPT = REPO / "scripts" / "v06_colab_study.py"
 DEFAULT_OUT = REPO / "notebooks" / "assay_v06_real_models_colab.ipynb"
-WHEEL_FILENAME = "assay-0.6.0-py3-none-any.whl"
+PKG_VERSION = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+WHEEL_FILENAME = f"assay-{PKG_VERSION}-py3-none-any.whl"
 FIXED_ZIP_TIMESTAMP = (2026, 1, 1, 0, 0, 0)
 FIXED_ZIP_PERMS = 0o644 << 16
 _TEXT_SUFFIXES = frozenset({
@@ -369,7 +370,7 @@ else:
     _local_repo = next((r for r in _repo_cands if (r / "src" / "assay").is_dir()), None)
     if _local_repo is None:
         raise RuntimeError(
-            "Immutable Assay v0.6.0 package missing: upload {WHEEL_FILENAME} and "
+            "Immutable Assay v{PKG_VERSION} package missing: upload {WHEEL_FILENAME} and "
             "scripts/v06_colab_study.py via --upload <local_wheel>:/content/{WHEEL_FILENAME} "
             "--upload scripts/v06_colab_study.py:/content/v06_colab_study.py "
             "(unpinned remote repository cloning is prohibited)."
@@ -408,34 +409,34 @@ if install_specs:
 import transformers  # noqa: E402
 
 assert Version(transformers.__version__) >= Version("5.2"), (
-    f"transformers>=5.2 required for Assay v0.6.0, got {{transformers.__version__!r}}"
+    f"transformers>=5.2 required for Assay v{PKG_VERSION}, got {{transformers.__version__!r}}"
 )
 print(f"transformers={{transformers.__version__}} verified (>=5.2)")
 ''',
         ),
         _code_cell(
             "cell-verify-env",
-            '''"""Cell 3: Verify Assay v0.6.0, transformers>=5.2, and CUDA GPU VRAM >= 20.0 GB."""
+            f'''"""Cell 3: Verify Assay v{PKG_VERSION}, transformers>=5.2, and CUDA GPU VRAM >= 20.0 GB."""
 
 import torch  # noqa: E402
 
 import assay  # noqa: E402
 
-assert assay.__version__ == "0.6.0", f"expected assay 0.6.0, got {assay.__version__!r}"
+assert assay.__version__ == "{PKG_VERSION}", f"expected assay {PKG_VERSION}, got {{assay.__version__!r}}"
 assert Version(transformers.__version__) >= Version("5.2"), (
-    f"expected transformers>=5.2, got {transformers.__version__!r}"
+    f"expected transformers>=5.2, got {{transformers.__version__!r}}"
 )
 print(
-    f"assay={assay.__version__} transformers={transformers.__version__} "
-    f"torch={torch.__version__} cuda={torch.cuda.is_available()}"
+    f"assay={{assay.__version__}} transformers={{transformers.__version__}} "
+    f"torch={{torch.__version__}} cuda={{torch.cuda.is_available()}}"
 )
 if torch.cuda.is_available():
     props = torch.cuda.get_device_properties(0)
     vram_gb = props.total_memory / (1024.0 ** 3)
-    print(f"GPU: {props.name} ({vram_gb:.2f} GB VRAM)")
+    print(f"GPU: {{props.name}} ({{vram_gb:.2f}} GB VRAM)")
     if not TINY_REHEARSAL and vram_gb < 20.0:
         raise RuntimeError(
-            f"GPU VRAM {vram_gb:.2f} GB < required 20.0 GB (15 GB T4 is blocked; attach an L4 / A100 / G4 runtime)"
+            f"GPU VRAM {{vram_gb:.2f}} GB < required 20.0 GB (15 GB T4 is blocked; attach an L4 / A100 / G4 runtime)"
         )
 elif not TINY_REHEARSAL:
     raise RuntimeError("CUDA GPU required for live run; attach an L4 / A100 / G4 runtime or set TINY_REHEARSAL=1")

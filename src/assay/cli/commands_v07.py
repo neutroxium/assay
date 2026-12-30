@@ -7,11 +7,18 @@ import argparse
 from .common import CLIError, _emit, _f, _floats, _load, _model_label
 
 
+def _load_with_provider(args: argparse.Namespace, kind: str, loader):
+    provider = getattr(args, "model_provider", None)
+    if provider is not None:
+        return provider(args, kind, loader)
+    return loader(args)
+
+
 def _load_hybrid(args: argparse.Namespace):
     if args.tiny:
         from assay.core.testing import tiny_hybrid_model
 
-        return tiny_hybrid_model(seed=args.seed)
+        return _load_with_provider(args, "single_hybrid", lambda a: tiny_hybrid_model(seed=a.seed))
     return _load(args)
 
 
@@ -19,8 +26,11 @@ def _load_looped(args: argparse.Namespace):
     if args.tiny:
         from assay.core.testing import tiny_looped_model
 
-        steps = args.loop_steps if args.loop_steps is not None else 3
-        return tiny_looped_model(seed=args.seed, total_ut_steps=steps)
+        def _make(a: argparse.Namespace):
+            steps = a.loop_steps if a.loop_steps is not None else 3
+            return tiny_looped_model(seed=a.seed, total_ut_steps=steps)
+
+        return _load_with_provider(args, "single_looped", _make)
     return _load(args)
 
 
@@ -28,7 +38,7 @@ def _load_moe(args: argparse.Namespace):
     if args.tiny:
         from assay.core.testing import tiny_moe_model
 
-        return tiny_moe_model(seed=args.seed)
+        return _load_with_provider(args, "single_moe", lambda a: tiny_moe_model(seed=a.seed))
     return _load(args)
 
 

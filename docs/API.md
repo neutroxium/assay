@@ -1,7 +1,7 @@
 # Assay Python API Reference
 
 `import assay` loads submodules lazily via `__getattr__`, so importing the top-level package stays fast until a symbol is accessed.
-Every public name below is listed in `assay.__all__` (153 symbols total) and can be imported directly from `assay` or from its defining submodule.
+Every public name below is listed in `assay.__all__` (187 symbols total) and can be imported directly from `assay` or from its defining submodule.
 
 ## Recommended Entry Points
 
@@ -30,6 +30,12 @@ Start here for standard workflows. Every causal entry point accepts `seed` and n
 | `assay.audit_sae_feature(h, sae, feature_idx, target_texts, collateral_texts=..., ...)` | Run a 5-axis falsification audit of a pure-safetensors SAE feature with error-term-preserving ablation. |
 | `assay.compare_concept_bases(h, layer, sae=..., preset=..., pos_texts=..., ...)` | Compare Linear Probe, Native MLP Neuron, FastICA, and optional SAE on one shared TRAIN/EVAL split. |
 | `assay.evaluate_tuned_lens(h, train_texts=..., eval_texts=..., layers=..., ridge_alpha=..., ...)` | Fit closed-form ridge Tuned Lens on TRAIN and evaluate KL reduction vs raw logit lens on disjoint EVAL. |
+| `assay.audit_state_transfer(h, pairs=..., layers=..., placebo_scales=..., n_controls=..., ...)` | Audit causal recurrent-state transfer against norm-matched scaled neutral placebos and Haar-random state nulls. |
+| `assay.audit_residual_lanes(h, prompts=..., target_lanes=..., layers=..., n_controls=..., ...)` | Audit multi-lane residual streams (`hc_count > 1`) for lane necessity and sufficiency against matched nulls. |
+| `assay.audit_loop_persistence(h, intervention, prompts=..., loop_steps=..., n_controls=..., ...)` | Measure single-visit causal persistence across recurrent passes with exact pre-visit causality barrier and Haar nulls. |
+| `assay.compare_loop_steering_geometries(h, direction, prompts=..., visit=..., doses=..., ...)` | Compare Euclidean additive vs norm-preserving Lorentz-boost steering at matched L2 norm against Haar controls. |
+| `assay.audit_moe_routing(h, texts=..., layers=...)` | Compute per-layer MoE routing entropy, effective expert count, load-balance Gini/CV, and exact router logit-lens metrics. |
+| `assay.audit_moe_experts(h, layer, experts, prompts=..., n_controls=..., compile_check=..., ...)` | Run null-calibrated causal MoE expert knockout vs random & frequency-matched experts with optional `W_down` compile check. |
 | `assay.render_html_report(result, title=...)` | Render any saved `assay --json` output to standalone zero-script HTML5 with strict CSP. |
 
 ## Full Public API by Module
@@ -40,7 +46,7 @@ All symbols exported in `assay.__all__`, grouped by their defining module.
 
 | Symbol | Kind | Summary |
 |---|---|---|
-| `__version__` | constant | Installed Assay version string (`'0.6.0'`). |
+| `__version__` | constant | Installed Assay version string (`'0.7.0'`). |
 
 ### Model loading, wrapping & LoRA merging (`assay.core.model`)
 

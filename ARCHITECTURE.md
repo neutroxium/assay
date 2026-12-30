@@ -1,6 +1,6 @@
 # Assay architecture
 
-The package is `assay` (Python >= 3.11, `src/` layout). It has 56 Python modules plus 4 static workbench assets.
+The package is `assay` (Python >= 3.11, `src/` layout). It has 61 Python modules plus 4 static workbench assets.
 `core/` loads checkpoints and LoRA adapters, resolves model families, hooks MLP neurons, attention heads, and residual
 streams, runs the chunked forward engine, checks pre-registration integrity digests, and holds all statistical
 estimators. `analysis/` contains one module or subpackage per instrument, each coded against `core.model.ModelHandle`.
@@ -12,14 +12,16 @@ live in [docs/METHODS.md](docs/METHODS.md) and the full Python API reference liv
 ```text
 src/assay/
   __init__.py          public API (lazy re-exports via __getattr__; __version__)
-  cli/                 the `assay` CLI: 22 top-level commands (26 subcommands), strict RFC 8259 JSON, exit codes 0 / 1 / 2
-    __init__.py        main(), public/compat re-exports, 22-command docstring
+  __main__.py          `python -m assay` entrypoint
+  cli/                 the `assay` CLI: 25 top-level commands (29 subcommands), strict RFC 8259 JSON, exit codes 0 / 1 / 2
+    __init__.py        main(), public/compat re-exports, 25-command docstring
     __main__.py        `python -m assay.cli` entrypoint
     common.py          argument types, model/pair loaders, file readers, _emit()
     formatters.py      human-readable text formatters (audit, decompose, transplant)
     commands_core.py   audit, ablate, steer, phase, interactions, decompose, oscilloscope, verify, transplant
     commands_v05.py    scan, erase, trajectory, report, compare, prereg
     commands_v06.py    patch, features, geometry
+    commands_v07.py    hybrid, loop, moe
     commands_ops.py    info, doctor, cache, serve
     parsers.py         build_parser() with per-group registration helpers
   core/
@@ -34,12 +36,13 @@ src/assay/
     norms.py           residual_unit: median residual norm per layer (the dose unit), atomic disk cache
     prereg.py          PreregSpec, verify_result_against_prereg, provenance_receipt (canonical SHA-256 integrity digest)
     ram.py             ram_gb: RAM budget (ASSAY_RAM_GB, host total, cgroup limit, free memory)
-    registry.py        FamilySpec, Adapter, 12 registered families (including looped `ouro`), detect_family
+    registry.py        FamilySpec, Adapter, 14 registered families (including `ouro`, `hybrid`, `moe`), detect_family
     stats.py           empirical_p_{upper,lower,two_sided}, holm_bonferroni, assess_holm_power, benjamini_hochberg,
                        bootstrap_ci, bootstrap_diff_ci, cohens_d, cliffs_delta, spearman_rho,
                        effective_rank, stable_rank, loo_zscores, robust_zscore, wilson_ci, auroc, json_safe
     store.py           ActivationStore: per-neuron statistics and top-k contexts for both poles
-    testing.py         tiny_model (11 --tiny CLI families + tiny_looped_model), tiny_transplant_pair, byte tokenizer
+    testing.py         tiny_model (11 dense families), tiny_looped_model, tiny_hybrid_model, tiny_moe_model,
+                       tiny_transplant_pair, byte tokenizer
   analysis/
     __init__.py        module index
     audit.py           parse_recipe, audit_recipe (4 axes, prompt bootstrap CIs, Holm p-values), heldout_passages
@@ -56,7 +59,13 @@ src/assay/
     geometry.py        debiased_linear_cka (Song et al. unbiased HSIC), layer_spectral_profile (effective/stable rank,
                        participation ratio, O(Nd) anisotropy), representation_alignment_matrix, fit_tuned_lens,
                        evaluate_tuned_lens (closed-form primal/dual ridge)
+    hybrid.py          clone_recurrent_cache, splice_recurrent_state, isolate_state_delta, audit_state_transfer
+                       (norm-matched scaled placebos & Haar nulls), audit_residual_lanes (multi-lane necessity/sufficiency)
     interactions.py    find_coupled_pairs, measure_pair_synergy, decompose_persona_vector, privilege_gate
+    looped.py          record_loop_visits, audit_loop_persistence (pre-visit causality barrier & Haar nulls),
+                       lorentz_boost_residual, compare_loop_steering_geometries (Euclidean vs Lorentz Pareto)
+    moe.py             audit_moe_routing (entropy, Gini/CV, router logit lens), audit_moe_experts (random &
+                       frequency-matched nulls, reversible compiled W_down zeroing parity)
     oscilloscope.py    inspect_neuron_oscilloscope, gate/up selectivity, unembedding meter, logit_lens
     patching/          head verification, DLA, patching, AtP, circuits & mediators (9 modules):
       __init__.py      public re-exports
@@ -83,25 +92,25 @@ src/assay/
                        run_procedure, run_recipe_procedure, weights_fingerprint
   web/
     __init__.py        package marker
-    runner.py          18 verb specs -> CLI namespace, one worker thread, one-model cache, cooperative cancel
+    runner.py          21 verb specs -> CLI namespace, one worker thread, one-model cache, cooperative cancel
     server.py          loopback ThreadingHTTPServer: Host/Origin/token checks, strict CSP, JSON APIs, static files
     static/            index.html, app.css, charts.js, app.js (zero build step, zero external assets)
 ```
 
 Dependencies point strictly one way: `web -> cli -> analysis -> core` (`cli` imports `web` only inside `assay serve`).
 Inside `analysis/`, `audit` is the shared base (`interactions`, `phase`, `oscilloscope`, `transplant`, `scan`,
-`erasure`, `trajectory`, `patching`, `features`, `geometry` build on `audit` and `core`; `report` and `compare` inspect
-serialized payloads via `core.prereg` and `core.stats`). `core/` never imports `analysis/`.
+`erasure`, `trajectory`, `patching`, `features`, `geometry`, `hybrid`, `looped`, `moe` build on `audit` and `core`;
+`report` and `compare` inspect serialized payloads via `core.prereg` and `core.stats`). `core/` never imports `analysis/`.
 
 ```text
   web (runner, server, static/)
    │
    ▼
-  cli (22 subcommands, strict JSON, exit 0/1/2)
+  cli (25 top-level / 29 subcommands, strict JSON, exit 0/1/2)
    │
    ▼
   analysis (audit, causal, phase, interactions, oscilloscope, verify, transplant, procrustes,
-            scan, erasure, trajectory, patching, features, geometry, report, compare)
+            scan, erasure, trajectory, patching, features, geometry, hybrid, looped, moe, report, compare)
    │
    ▼
   core (model, registry, hooks, engine, norms, stats, prereg, controls, corpus, store, ram, testing)
@@ -114,9 +123,10 @@ The workbench runs entirely on the Python standard library and listens on loopba
 
 ### Job execution & security hooks
 
-A job request is `POST /api/run` with `{"verb": "...", "params": {...}}` across 18 supported verbs (`transplant`,
+A job request is `POST /api/run` with `{"verb": "...", "params": {...}}` across 21 supported verbs (`transplant`,
 `audit`, `ablate`, `steer`, `phase_curve`, `phase_landscape`, `interactions_coupled`, `interactions_synergy`,
-`decompose`, `oscilloscope`, `verify`, `scan`, `erase`, `trajectory`, `patch`, `features`, `geometry`, `info`).
+`decompose`, `oscilloscope`, `verify`, `scan`, `erase`, `trajectory`, `patch`, `features`, `geometry`, `hybrid`,
+`loop`, `moe`, `info`).
 `web.runner.build_namespace` parses a placeholder command with the CLI's own parser, then converts each parameter using
 the matching `argparse` action so types, ranges, choices and defaults have one single source of truth. No argument
 string is ever assembled from request data, and file path flags (`--pos-file`, `--neg-file`, `--roles-json`,
@@ -257,9 +267,11 @@ All invariants below are enforced by automated offline tests in `tests/`:
 | `gemma3` | `gemma3`, `gemma3_text` | `tiny_model("gemma3")` | post-MLP norm |
 | `gpt2` | `gpt2` | `tiny_model("gpt2")` | `Conv1D` weights; non-gated MLP |
 | `gpt_neox` | `gpt_neox` (Pythia) | `tiny_model("gpt_neox")` | non-gated MLP; parallel residual |
-| `ouro` | `ouro` (looped transformer) | `tiny_looped_model()` | recurrent `total_ut_steps > 1`; `transplant --ut-step` only |
+| `ouro` | `ouro` (looped transformer) | `tiny_looped_model()` | recurrent `total_ut_steps > 1`; `assay loop` & `transplant --ut-step` |
+| `hybrid` | `hybrid` (linear-recurrent + sparse attn) | `tiny_hybrid_model()` | FP32 recurrent state splicing & multi-lane (`hc_count=4`) via `assay hybrid` |
+| `moe` | `moe`, `qwen2_moe`, `qwen3_moe`, `mixtral`, `olmoe`, `deepseek_v2`/`v3` | `tiny_moe_model()` | top-k routed MoE diagnostics, router logit lens, and expert knockout via `assay moe` |
 
-Only dense MLPs are supported; routed MoE references (`L0E2N3`) are rejected explicitly.
+Dense recipe strings (`assay audit`, `parse_recipe`) reject routed expert terms (`L0E2N3`) explicitly; use `assay moe` for routed Mixture-of-Experts auditing.
 
 ## Adding a model family
 

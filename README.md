@@ -8,7 +8,7 @@ Assay runs offline on CPU (or GPU when available), emits strict RFC 8259 JSON, a
 [![CI](https://img.shields.io/github/actions/workflow/status/neutroxium/assay/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/neutroxium/assay/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square)
 ![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2d6a4f?style=flat-square)
-![Offline Tests](https://img.shields.io/badge/offline%20tests-1017%20passing-2d6a4f?style=flat-square)
+![Offline Tests](https://img.shields.io/badge/offline%20tests-1041%20passing-2d6a4f?style=flat-square)
 
 ## Install
 
@@ -27,11 +27,14 @@ Optional setup scripts live at [scripts/setup.sh](scripts/setup.sh) and [scripts
 Run these offline commands with `--tiny` to verify the install with random weights and zero downloads:
 
 ```bash
-assay doctor
+assay doctor                                            # or: python -m assay doctor
 assay audit "L1 N5 +1.0 L2 N9 -0.5" --tiny
 assay patch --mode circuit --preset ioi --compile-check --tiny
 assay features --mode lrh --layer 1 --preset factual_vs_math --tiny
 assay geometry --mode tuned-lens --tiny
+assay hybrid --mode state-transfer --tiny
+assay loop --mode persistence --tiny
+assay moe --mode knockout --compile-check --tiny
 assay transplant --tiny --layer-profile --procrustes --synergy
 ```
 
@@ -74,7 +77,7 @@ Seven offline runnable scripts live in [examples/](examples/) and run in CI.
 
 ## Commands and nulls
 
-Assay provides 22 top-level CLI commands (26 subcommands) across 56 Python modules.
+Assay provides 25 top-level CLI commands (29 subcommands) across 61 Python modules (run via `assay ...` or `python -m assay ...`).
 Model commands accept `--model` (Hub ID, HF URL, or folder), `--revision`, `--adapter`, `--family`, `--device`, `--dtype`, `--json`, and `--out`.
 Exit codes are `0` for success, `1` for a failed run or check, and `2` for invalid arguments.
 
@@ -95,12 +98,15 @@ Exit codes are `0` for success, `1` for a failed run or check, and `2` for inval
 | `assay erase` | Single-layer concept direction erasure | Haar-orthogonal nulls, optional `down_proj` compile check |
 | `assay trajectory` | Layerwise logit-lens or Tuned Lens trace | Exact pre-edit causality barrier (`KL == 0`), Tuned Lens null |
 | `assay patch` | DLA, patching, AtP, circuits, mediators | Random circuits/tokens, AtP faithfulness `rho`, `o_proj` parity |
-| `assay features` | 4-axis LRH, 5-axis SAE, basis showdown | Label-perm, Haar, active-SAE nulls, error-preserving ablation |
+| `assay features` | 4-axis LRH, 5-axis SAE, basis showdown | Label-perm, Haar, active-SAE nulls, Hub-subfolder SAEs, error-preserving ablation |
 | `assay geometry` | Spectral rank, debiased CKA, Tuned Lens | Unbiased HSIC CKA, row-perm nulls, disjoint train/eval ridge |
+| `assay hybrid` | Recurrent-state transfer & multi-lane audit | Norm-matched scaled placebos, Haar state/subspace nulls, SHA-256 restore |
+| `assay loop` | Looped persistence & steering geometry | Pre-visit causality barrier (`0.0`), Euclidean vs Lorentz boost, Haar nulls |
+| `assay moe` | Routed MoE entropy, logit lens & knockout | Random & frequency-matched expert nulls, compiled `W_down` zeroing parity |
 | `assay prereg create \| check` | Freeze and verify run specs | Canonical `spec_sha256` and `receipt_sha256` checks |
 | `assay compare A.json B.json` | Compare two saved JSON runs | Scalar `(rtol, atol)`, verdict, and setting diffs |
 | `assay report RUN.json` | Export Markdown or standalone HTML5 | Escaped Markdown, zero-script CSP HTML5 |
-| `assay serve` | Launch local loopback workbench | Stdlib HTTP server, 18 verbs, pure DOM/SVG charts |
+| `assay serve` | Launch local loopback workbench | Stdlib HTTP server, 21 verbs, pure DOM/SVG charts |
 | `assay info \| doctor \| cache` | Inspect models, setup, and cache | Offline diagnostics, bounded disk cache control |
 
 ## Local workbench
@@ -113,7 +119,7 @@ assay serve --port 0 --no-browser --preload transplant.json    # preload a saved
 ```
 
 It has no npm dependencies, no build step, and no external assets—only the Python standard library.
-It exposes 18 analysis verbs through the same CLI parsers, renders all plots as pure DOM and SVG, compares saved runs side by side, and exports results to JSON, Markdown, HTML, and SVG.
+It exposes 21 analysis verbs through the same CLI parsers, renders all plots as pure DOM and SVG, compares saved runs side by side, and exports results to JSON, Markdown, HTML, and SVG.
 One job runs at a time (up to 4 in queue) with cooperative cancellation.
 
 ![Assay local workbench rendering an offline transplant audit](assets/workbench-preview.png)
@@ -140,12 +146,12 @@ Full tables, secondary presets, hashes, and confounds live in [docs/EMPIRICAL_BE
 
 ## Supported models and scope
 
-Assay supports 12 dense model families (see the [family table, invariants, and module tree](ARCHITECTURE.md#supported-model-families)):
+Assay supports 14 model families (see the [family table, invariants, and module tree](ARCHITECTURE.md#supported-model-families)):
 
-`qwen3`, `qwen3_5`, `qwen2`, `llama`, `mistral`, `olmo`, `gemma`, `gemma2`, `gemma3`, `gpt2`, `gpt_neox`, and `ouro` (looped).
+`qwen3`, `qwen3_5`, `qwen2`, `llama`, `mistral`, `olmo`, `gemma`, `gemma2`, `gemma3`, `gpt2`, `gpt_neox`, `ouro` (looped), `hybrid` (linear-recurrent + sparse attention + multi-lane residuals), and `moe` (top-k routed MoE).
 
-Eleven families ship with `--tiny` CLI fixtures for offline testing, and `ouro` provides `tiny_looped_model()` for `transplant --ut-step`.
-Pass `--adapter` to merge pure-safetensors PEFT LoRA weights (without installing `peft`), or wrap an in-memory PyTorch model with `assay.wrap_model`.
+Eleven dense families ship with `--tiny` CLI fixtures, alongside `tiny_looped_model()` (`assay loop --tiny`, `transplant --ut-step`), `tiny_hybrid_model()` (`assay hybrid --tiny`), and `tiny_moe_model()` (`assay moe --tiny`).
+Pass `--adapter` to merge pure-safetensors PEFT LoRA weights (without installing `peft`), `--sae-subfolder` to load safetensors SAEs stored inside Hub subfolders, or wrap an in-memory PyTorch model with `assay.wrap_model`.
 
 Assay focuses narrowly on falsification-first hypothesis tests on native weights and activations.
 It complements general-purpose hooking libraries like [TransformerLens](https://github.com/TransformerLensOrg/TransformerLens) and [nnsight](https://nnsight.net), transcoder attribution tools like [circuit-tracer](https://github.com/safety-research/circuit-tracer), and feature dashboards like [Neuronpedia](https://www.neuronpedia.org).
@@ -158,7 +164,7 @@ It complements general-purpose hooking libraries like [TransformerLens](https://
 - **Compiled weight parity:** Neuron, recipe, and `o_proj` head edits match hooked logits within dtype tolerance and restore weights bit-for-bit. `compile_erasure` edits only layer `L`'s `down_proj` write, so in `bfloat16` it passes distributional KL parity (`<= 0.01`) but fails raw-logit parity (tolerance `0.05`). Run `assay erase --compile-check` in `float32` or `float64` to exit `0`.
 - **Pre-registration integrity:** `assay prereg` verifies an unkeyed canonical `spec_sha256` on load. Commit or timestamp `spec_sha256` externally before running to make the file tamper-evident.
 - **Small built-in corpora:** Built-in passages split cleanly into 60 calibration and 60 evaluation slots, which is small. Pass domain prompts with `--text` or `--prompt` for substantive studies.
-- **Dense models only:** Routed MoE models are explicitly rejected. Gemma2, Gemma3, OLMo2, and OLMo3 apply norms after the MLP, so doses are exact at MLP output and approximate in the residual stream.
+- **Dense recipes vs. routed MoE:** Dense recipe strings (`assay audit`, `parse_recipe`) reject routed expert terms (`L0E2N3`) explicitly; use `assay moe` for routed Mixture-of-Experts diagnostics and causal expert knockout. Gemma2, Gemma3, OLMo2, and OLMo3 apply norms after the MLP, so doses are exact at MLP output and approximate in the residual stream.
 - **Descriptive vs. causal tools:** Weight scans, raw logit-lens curves, AtP runs with `rho < 0.7`, high debiased CKA, and synthetic `tiny_sae` fixtures are descriptive and do not establish causal circuits.
 - **Security defaults:** `trust_remote_code=False` and safetensors-only loading are enabled by default, and pickled `.bin` adapters are refused.
 
@@ -173,7 +179,7 @@ python scripts/build_v06_colab_notebook.py --check
 pytest
 ```
 
-All 1,017 tests run offline on random-weight tiny models (`HF_HUB_OFFLINE=1`, `OMP_NUM_THREADS=1`).
+All 1,041 tests run offline on random-weight tiny models (`HF_HUB_OFFLINE=1`, `OMP_NUM_THREADS=1`).
 See [docs/API.md](docs/API.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/METHODS.md](docs/METHODS.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md), and [project banner](assets/assay-banner.svg).
 
 ## Citing and license

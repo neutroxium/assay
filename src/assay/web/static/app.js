@@ -330,6 +330,30 @@
       values: { mode: "", target_model: "", seed: "0" },
       flags: { tiny: true, include_bos: false },
     },
+    hybrid_transfer_demo: {
+      values: { mode: "", placebo_scales: "1.0,1.25,1.5", lanes: "", n_controls: "3", seed: "0" },
+      flags: { tiny: true },
+    },
+    hybrid_lanes_demo: {
+      values: { mode: "lanes", placebo_scales: "", lanes: "0", n_controls: "3", seed: "0" },
+      flags: { tiny: true },
+    },
+    loop_persistence_demo: {
+      values: { mode: "", pass_idx: "1", layer: "0", neuron: "0", dose: "1.0", doses: "", n_controls: "3", seed: "0" },
+      flags: { tiny: true },
+    },
+    loop_geometry_demo: {
+      values: { mode: "geometry", pass_idx: "0", layer: "0", neuron: "0", doses: "0.5,1.0,2.0", n_controls: "3", seed: "0" },
+      flags: { tiny: true },
+    },
+    moe_routing_demo: {
+      values: { mode: "", layers: "", experts: "", seed: "0" },
+      flags: { tiny: true, compile_check: false },
+    },
+    moe_knockout_demo: {
+      values: { mode: "knockout", layers: "0", experts: "0,1", n_controls: "4", seed: "0" },
+      flags: { tiny: true, compile_check: true },
+    },
   };
 
   function applyDemoPreset(form, key) {

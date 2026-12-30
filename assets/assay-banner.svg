@@ -28,7 +28,7 @@
   <!-- Wordmark + version pill -->
   <text x="48" y="122" fill="#f1f5f9" font-family="Georgia, 'Iowan Old Style', 'Palatino Linotype', serif" font-size="66" font-weight="600" letter-spacing="-1">Assay</text>
   <rect x="266" y="84" width="66" height="24" rx="12" fill="#172538" stroke="#335c8a" stroke-width="1"/>
-  <text x="299" y="100" text-anchor="middle" fill="#93c5fd" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600">v0.6.0</text>
+  <text x="299" y="100" text-anchor="middle" fill="#93c5fd" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="600">v0.7.0</text>
 
   <!-- Tagline -->
   <text x="48" y="164" fill="#cbd5e1" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif" font-size="20" font-weight="400">Falsification-first mechanistic interpretability for open-weight LLMs</text>

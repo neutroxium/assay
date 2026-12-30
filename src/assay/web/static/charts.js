@@ -2292,6 +2292,197 @@
     ];
   }
 
+  // ------------------------------------------------------------------ v0.7 hybrid, looped, moe
+  function hybridView(d) {
+    const mode = text(d.hybrid_mode);
+    if (mode === "state_transfer") {
+      const placebos = arr(d.placebo_results);
+      return [
+        section(null,
+          h("h2", { text: "Hybrid Recurrent-State Transfer Audit" }),
+          h("p", { class: "subtitle", text: `${text(d.model)} · layers ${arr(d.layers).join(",")} · `
+            + `${fmt(d.n_prompts)} prompts · ${fmt(d.n_controls)} Haar controls` }),
+          h("div", { class: "badges" },
+            check(d.restored === true, "caches & weights restored", "restoration FAILED"),
+            d.exploratory === true ? badge("EXPLORATORY / UNDERPOWERED", "warn") : badge("powered", "good")),
+          tiles(
+            tile("Donor gap recovery", fmt(d.donor_logit_gap_recovery),
+              `p_Holm ${fmt(d.p_gap_recovery_holm)} · ${ciNote(d.donor_logit_gap_recovery_ci_95)}`),
+            tile("Donor KL from clean", fmt(d.donor_kl_from_clean), `p_Holm ${fmt(d.p_kl_holm)}`),
+            tile("Donor greedy flip", pct(d.donor_greedy_flip_rate), `p_Holm ${fmt(d.p_flip_rate_holm)}`),
+            tile("Placebo scales", fmt(placebos.length))),
+          warnings(d.warnings),
+          hbars({
+            title: "Donor splice vs norm-matched scaled neutral placebos (gap recovery)",
+            series: [{ cls: "fill-s1", label: "logit gap recovery" }],
+            rows: [{ label: "donor splice", values: [num(d.donor_logit_gap_recovery)], note: `KL ${fmt(d.donor_kl_from_clean)}` }]
+              .concat(placebos.map((p) => ({ label: `placebo ×${fmt(p.scale)}`, values: [num(p.logit_gap_recovery)],
+                note: `KL ${fmt(p.kl_from_clean)} · norm ×${fmt(p.norm_ratio_mean)}` }))),
+          }),
+          stripPlot({
+            title: "Donor splice against Haar-random state directions",
+            targetLabel: "donor splice", controlLabel: "Haar controls",
+            groups: [
+              { label: "gap recovery", target: num(d.donor_logit_gap_recovery), controls: nums(d.haar_gap_recoveries),
+                note: `p_H ${fmt(d.p_gap_recovery_holm)}` },
+              { label: "KL from clean", target: num(d.donor_kl_from_clean), controls: nums(d.haar_kls),
+                note: `p_H ${fmt(d.p_kl_holm)}` },
+            ],
+          })),
+        caveat(d.caveat),
+      ];
+    }
+    const lanes = arr(d.lane_entries);
+    return [
+      section(null,
+        h("h2", { text: "Hybrid Multi-Lane Residual Stream Audit" }),
+        h("p", { class: "subtitle", text: `${text(d.model)} · hc_count=${fmt(d.hc_count)} · `
+          + `target lanes ${arr(d.target_lanes).join(",")} · ${fmt(d.n_controls)} orthogonal nulls` }),
+        h("div", { class: "badges" }, check(d.restored === true, "weights & hooks restored", "restoration FAILED")),
+        tiles(
+          tile("Necessity KL", fmt(d.target_necessity_kl), `p_Holm ${fmt(d.p_necessity_holm)}`),
+          tile("Sufficiency retention", fmt(d.target_sufficiency_retention), `p_Holm ${fmt(d.p_sufficiency_holm)}`),
+          tile("Discrete p (nec / suf)", `${fmt(d.p_discrete_necessity)} / ${fmt(d.p_discrete_sufficiency)}`)),
+        warnings(d.warnings),
+        hbars({
+          title: "Per-lane knockout necessity KL & sufficiency retention",
+          series: [{ cls: "fill-s1", label: "necessity KL" }, { cls: "fill-s2", label: "sufficiency retention" }],
+          rows: lanes.map((le) => ({ label: `lane ${text(le.lane)}`, values: [num(le.necessity_kl), num(le.sufficiency_retention)],
+            note: `flip ${pct(le.necessity_flip_rate)} · top-1 ${pct(le.sufficiency_top1_agree)}` })),
+        })),
+      caveat(d.caveat),
+    ];
+  }
+
+  function loopView(d) {
+    const mode = text(d.loop_mode);
+    if (mode === "persistence") {
+      const pms = arr(d.pass_metrics);
+      const xs = pms.map((p) => num(p.pass_idx));
+      return [
+        section(null,
+          h("h2", { text: "Looped / Recurrent-Depth Persistence Audit" }),
+          h("p", { class: "subtitle", text: `${text(d.model)} · inject (pass=${fmt(d.inject_pass)}, L${fmt(d.inject_layer)}, `
+            + `rem_vis=${fmt(d.inject_rem_vis)}) · ${fmt(d.loop_steps)} passes · ${fmt(d.n_controls)} Haar controls` }),
+          h("div", { class: "badges" },
+            check(d.causality_barrier_ok === true, "pre-visit causality barrier exact (0.0)", "causality barrier FAILED"),
+            check(d.restored === true, "weights & hooks restored", "restoration FAILED")),
+          tiles(
+            tile("Final KL", fmt(d.final_kl), `p_Holm ${fmt(d.p_final_kl_holm)}`),
+            tile("Final logit shift", fmt(d.final_logit_shift), `p_Holm ${fmt(d.p_final_logit_shift_holm)}`),
+            tile("Final residual L2", fmt(d.final_resid_l2), `p_Holm ${fmt(d.p_final_resid_l2_holm)}`),
+            tile("Cosine retention", fmt(d.final_cosine_retention), `p_Holm ${fmt(d.p_final_cosine_holm)}`)),
+          warnings(d.warnings),
+          lineChart({
+            title: "Intervention persistence across recurrent passes",
+            xs, xLabel: "pass index",
+            series: [
+              { label: "KL", cls: "stroke-s1", dot: "fill-s1", values: pms.map((p) => num(p.kl)) },
+              { label: "norm retention", cls: "stroke-s2", dot: "fill-s2", values: pms.map((p) => num(p.norm_retention)) },
+              { label: "cosine retention", cls: "stroke-s3", dot: "fill-s3", values: pms.map((p) => num(p.cosine_retention)) },
+            ],
+          }),
+          stripPlot({
+            title: "Final-pass effect against Haar-orthogonal directions",
+            targetLabel: "direction", controlLabel: "Haar controls",
+            groups: [
+              { label: "final KL", target: num(d.final_kl), controls: nums(d.control_final_kls), note: `p_H ${fmt(d.p_final_kl_holm)}` },
+              { label: "cosine ret.", target: num(d.final_cosine_retention), controls: nums(d.control_final_cosines),
+                note: `p_H ${fmt(d.p_final_cosine_holm)}` },
+            ],
+          })),
+        caveat(d.caveat),
+      ];
+    }
+    const entries = arr(d.dose_entries);
+    const xs = entries.map((e) => num(e.dose));
+    return [
+      section(null,
+        h("h2", { text: "Looped Steering Geometry: Euclidean vs Lorentz Boost" }),
+        h("p", { class: "subtitle", text: `${text(d.model)} · visit (pass=${fmt(d.visit_pass)}, L${fmt(d.visit_layer)}) · `
+          + `${fmt(d.n_controls)} Haar controls` }),
+        h("div", { class: "badges" }, check(d.restored === true, "weights & hooks restored", "restoration FAILED")),
+        tiles(
+          tile("Lorentz Pareto wins", `${fmt(d.lorentz_dominates_count)} / ${fmt(entries.length)}`),
+          tile("Mean Lorentz eff.", fmt(d.mean_lorentz_efficiency), "gain / KL"),
+          tile("Mean Euclidean eff.", fmt(d.mean_euclidean_efficiency), "gain / KL")),
+        warnings(d.warnings),
+        lineChart({
+          title: "Target logit gain across doses (matched L2 perturbation norm)",
+          xs, xLabel: "rapidity dose",
+          series: [
+            { label: "Lorentz boost gain", cls: "stroke-s1", dot: "fill-s1", values: entries.map((e) => num(e.lorentz_target_gain)) },
+            { label: "Euclidean additive gain", cls: "stroke-s2", dot: "fill-s2", values: entries.map((e) => num(e.euclidean_target_gain)) },
+          ],
+        }),
+        table(["dose", "matched ‖δ‖", "Lorentz gain", "Lorentz KL", "p_Lor (Holm)", "Euclidean gain", "Euclidean KL", "p_Euc (Holm)"],
+          entries.map((e) => [fmt(e.dose), fmt(e.matched_delta_norm), fmt(e.lorentz_target_gain), fmt(e.lorentz_collateral_kl),
+            fmt(e.p_lorentz_gain_holm), fmt(e.euclidean_target_gain), fmt(e.euclidean_collateral_kl), fmt(e.p_euclidean_gain_holm)]),
+          [0, 1, 2, 3, 4, 5, 6, 7])),
+      caveat(d.caveat),
+    ];
+  }
+
+  function moeView(d) {
+    const mode = text(d.moe_mode);
+    if (mode === "routing") {
+      const les = arr(d.layer_entries);
+      return [
+        section(null,
+          h("h2", { text: "Routed MoE Diagnostics & Router Logit Lens" }),
+          h("p", { class: "subtitle", text: `${text(d.model)} · MoE layers ${arr(d.moe_layers).join(",")} · ${fmt(d.n_prompts)} prompts` }),
+          tiles(
+            tile("Mean norm. entropy", fmt(d.mean_normalized_entropy)),
+            tile("Mean load Gini", fmt(d.mean_load_balance_gini)),
+            tile("Router lens top-1", pct(d.mean_token_lens_top1_agreement)),
+            tile("Router lens cosine", fmt(d.mean_token_lens_logit_cosine))),
+          warnings(d.warnings),
+          hbars({
+            title: "Per-layer normalized entropy, Gini, and router logit-lens agreement",
+            series: [{ cls: "fill-s1", label: "norm entropy" }, { cls: "fill-s2", label: "Gini" },
+              { cls: "fill-s3", label: "lens top-1" }],
+            rows: les.map((e) => ({ label: `L${text(e.layer)} (${text(e.num_experts)}E)`,
+              values: [num(e.normalized_routing_entropy), num(e.load_balance_gini), num(e.token_lens_top1_agreement)],
+              note: `eff E ${fmt(e.mean_effective_experts)} · norm ρ ${fmt(e.resid_norm_router_norm_spearman)}` })),
+          }),
+          table(["layer", "experts", "entropy", "eff E", "active", "Gini", "CV", "lens top-1", "lens cos", "norm ρ"],
+            les.map((e) => [`L${text(e.layer)}`, `${text(e.num_experts)} (top-${text(e.top_k)})`, fmt(e.mean_routing_entropy),
+              fmt(e.mean_effective_experts), fmt(e.active_experts), fmt(e.load_balance_gini), fmt(e.load_balance_cv),
+              pct(e.token_lens_top1_agreement), fmt(e.token_lens_logit_cosine), fmt(e.resid_norm_router_norm_spearman)]),
+            [2, 3, 4, 5, 6, 7, 8, 9])),
+        caveat(d.caveat),
+      ];
+    }
+    const cc = isObj(d.compile_check) ? d.compile_check : null;
+    return [
+      section(null,
+        h("h2", { text: `Routed MoE Expert Knockout: L${text(d.layer)} experts [${arr(d.target_experts).join(", ")}]` }),
+        h("p", { class: "subtitle", text: `${text(d.model)} · ${fmt(d.num_experts)} experts (top-${fmt(d.top_k)}) · `
+          + `${fmt(d.n_controls)} controls` }),
+        h("div", { class: "badges" },
+          check(d.restored === true, "weights & hooks restored", "restoration FAILED"),
+          cc ? check(cc.equal === true && cc.weights_restored === true,
+            `compiled W_down == hook (max diff ${fmt(cc.max_abs_diff)})`, "compiled parity FAILED") : null),
+        tiles(
+          tile("Knockout KL", fmt(d.target_kl), `p_rand_H ${fmt(d.p_kl_random_holm)} · p_freq_H ${fmt(d.p_kl_freq_matched_holm)}`),
+          tile("Logit L2 shift", fmt(d.target_logit_shift), `p_rand_H ${fmt(d.p_shift_random_holm)}`),
+          tile("Greedy flip rate", pct(d.target_greedy_flip_rate)),
+          tile("Token coverage", pct(d.target_token_coverage))),
+        warnings(d.warnings),
+        stripPlot({
+          title: "Target expert knockout against random & frequency-matched same-layer experts",
+          targetLabel: "target experts", controlLabel: "matched controls",
+          groups: [
+            { label: "KL vs random", target: num(d.target_kl), controls: nums(d.control_random_kls),
+              note: `p_H ${fmt(d.p_kl_random_holm)}` },
+            { label: "KL vs freq-matched", target: num(d.target_kl), controls: nums(d.control_freq_kls),
+              note: `p_H ${fmt(d.p_kl_freq_matched_holm)}` },
+          ],
+        })),
+      caveat(d.caveat),
+    ];
+  }
+
   // ------------------------------------------------------------------ dispatch
   function tree(value, depth = 0, budget = { n: 4000 }) {
     if (budget.n-- <= 0) return h("span", { text: "…" });
@@ -2312,7 +2503,8 @@
     oscilloscope: oscilloscopeView, interactions_coupled: coupledView, interactions_synergy: synergyView,
     decompose: decomposeView, decompose_roles: rolesView, benchmark: benchmarkView, scan: scanView,
     erasure: erasureView, trajectory: trajectoryView, patch: patchView, features: featuresView,
-    geometry: geometryView, compare: compareView, info: infoView, prereg: preregView,
+    geometry: geometryView, hybrid: hybridView, loop: loopView, moe: moeView,
+    compare: compareView, info: infoView, prereg: preregView,
   };
 
   function detectKind(d) {
@@ -2324,6 +2516,9 @@
     if (d.kind === "patch" || has("patch_mode")) return "patch";
     if (d.kind === "features" || has("features_mode")) return "features";
     if (d.kind === "geometry" || has("geometry_mode")) return "geometry";
+    if (d.kind === "hybrid" || has("hybrid_mode")) return "hybrid";
+    if (d.kind === "loop" || has("loop_mode")) return "loop";
+    if (d.kind === "moe" || has("moe_mode")) return "moe";
     if (d.kind === "scan" || has("scan_mode", "layers")) return "scan";
     if (d.kind === "erasure" || has("projection_drop_fraction", "control_target_kls")) return "erasure";
     if (d.kind === "trajectory" || has("trajectory_mode")) return "trajectory";

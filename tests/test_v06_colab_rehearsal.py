@@ -398,7 +398,7 @@ def test_v06_deterministic_pep427_wheel_build_and_cli_emit(tmp_path: Path):
     wheel_sha = hashlib.sha256(w1).hexdigest()
     assert wheel_sha in NOTEBOOK_PATH.read_text(encoding="utf-8")
 
-    staged_whl = tmp_path / "assay-0.6.0-py3-none-any.whl"
+    staged_whl = tmp_path / builder.WHEEL_FILENAME
     assert builder.main(["--emit-wheel", str(staged_whl), "--check"]) == 0
     assert staged_whl.read_bytes() == w1
 
@@ -411,7 +411,7 @@ def test_v06_deterministic_pep427_wheel_build_and_cli_emit(tmp_path: Path):
 
     with zipfile.ZipFile(io.BytesIO(w1), "r") as zf:
         names = set(zf.namelist())
-        dist_info = "assay-0.6.0.dist-info"
+        dist_info = f"assay-{builder.PKG_VERSION}.dist-info"
         for req in ("METADATA", "WHEEL", "entry_points.txt", "RECORD"):
             assert f"{dist_info}/{req}" in names
 
@@ -996,8 +996,10 @@ def test_v06_notebook_cell2_runtime_fail_closed_on_tampered_or_missing_artifacts
         exec(compile(cell2_src, "cell2", "exec"), ns1)
 
     # 2. Valid driver + tampered wheel fails closed before pip runs
+    import assay
+
     monkeypatch.setenv("ASSAY_STUDY_PATH", str(STUDY_SCRIPT))
-    bad_whl = tmp_path / "assay-0.6.0-py3-none-any.whl"
+    bad_whl = tmp_path / f"assay-{assay.__version__}-py3-none-any.whl"
     bad_whl.write_bytes(b"tampered-wheel-bytes")
     monkeypatch.setenv("ASSAY_WHEEL_PATH", str(bad_whl))
     ns2: dict[str, Any] = {}
@@ -1009,7 +1011,7 @@ def test_v06_notebook_cell2_runtime_fail_closed_on_tampered_or_missing_artifacts
     monkeypatch.delenv("ASSAY_WHEEL_PATH", raising=False)
     ns3: dict[str, Any] = {}
     exec(compile(cell1_src, "cell1", "exec"), ns3)
-    with pytest.raises(RuntimeError, match="Immutable Assay v0.6.0 package missing"):
+    with pytest.raises(RuntimeError, match=f"Immutable Assay v{assay.__version__} package missing"):
         exec(compile(cell2_src, "cell2", "exec"), ns3)
 
 

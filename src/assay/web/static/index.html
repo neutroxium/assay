@@ -311,6 +311,9 @@
       <button type="button" role="tab" data-sub="patch" aria-selected="true">Patch &amp; Circuits</button>
       <button type="button" role="tab" data-sub="features">Features &amp; LRH</button>
       <button type="button" role="tab" data-sub="geometry">Geometry &amp; Lens</button>
+      <button type="button" role="tab" data-sub="hybrid">Hybrid State</button>
+      <button type="button" role="tab" data-sub="loop">Looped Depth</button>
+      <button type="button" role="tab" data-sub="moe">Routed MoE</button>
     </div>
 
     <form class="panel" data-verb="patch" data-panel="patch" autocomplete="off">
@@ -477,6 +480,101 @@
         <button type="button" class="button-quiet" data-preset-fill="geometry_align_demo">Fill CKA align demo</button>
         <button type="button" class="button-quiet" data-preset-fill="geometry_tuned_lens_demo">Fill Tuned Lens demo</button>
         <button type="button" class="button-quiet" data-preset-fill="geometry_spectrum_demo">Fill spectrum demo</button>
+      </div>
+    </form>
+
+    <form class="panel" data-verb="hybrid" data-panel="hybrid" autocomplete="off" hidden>
+      <div class="fields">
+        <label>Mode
+          <select data-param="mode">
+            <option value="">state-transfer</option>
+            <option>lanes</option>
+          </select>
+        </label>
+        <label>Layers <input data-param="layers" placeholder="all applicable (e.g. 0,2)"></label>
+        <label>Placebo scales (state-transfer) <input data-param="placebo_scales" placeholder="1.0,1.25,1.5"></label>
+        <label>Target lanes (lanes mode) <input data-param="lanes" placeholder="0"></label>
+        <label>Controls <input data-param="n_controls" inputmode="numeric" placeholder="19"></label>
+        <label>Family <input data-param="family" spellcheck="false" placeholder="auto"></label>
+        <label>Seed <input data-param="seed" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <details><summary>Passages (lanes mode)</summary>
+        <div class="fields fields-wide">
+          <label>One per line (default: held-out passages)
+            <textarea data-param="texts" data-kind="lines" rows="3"></textarea>
+          </label>
+        </div>
+      </details>
+      <div class="model-row"></div>
+      <div class="actions">
+        <button type="submit">Run hybrid audit</button>
+        <button type="button" class="button-quiet" data-preset-fill="hybrid_transfer_demo">Fill state-transfer demo</button>
+        <button type="button" class="button-quiet" data-preset-fill="hybrid_lanes_demo">Fill residual-lanes demo</button>
+      </div>
+    </form>
+
+    <form class="panel" data-verb="loop" data-panel="loop" autocomplete="off" hidden>
+      <div class="fields">
+        <label>Mode
+          <select data-param="mode">
+            <option value="">persistence</option>
+            <option>geometry</option>
+          </select>
+        </label>
+        <label>Pass index <input data-param="pass_idx" inputmode="numeric" placeholder="0"></label>
+        <label>Layer <input data-param="layer" inputmode="numeric" placeholder="0"></label>
+        <label>Neuron direction <input data-param="neuron" inputmode="numeric" placeholder="0"></label>
+        <label>Dose (persistence) <input data-param="dose" inputmode="decimal" placeholder="1.0"></label>
+        <label>Doses (geometry) <input data-param="doses" placeholder="0.5,1.0,2.0"></label>
+        <label>Loop steps <input data-param="loop_steps" inputmode="numeric" placeholder="model default"></label>
+        <label>Controls <input data-param="n_controls" inputmode="numeric" placeholder="19"></label>
+        <label>Family <input data-param="family" spellcheck="false" placeholder="auto"></label>
+        <label>Seed <input data-param="seed" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <details><summary>Passages</summary>
+        <div class="fields fields-wide">
+          <label>One per line (default: held-out passages)
+            <textarea data-param="texts" data-kind="lines" rows="3"></textarea>
+          </label>
+        </div>
+      </details>
+      <div class="model-row"></div>
+      <div class="actions">
+        <button type="submit">Run loop audit</button>
+        <button type="button" class="button-quiet" data-preset-fill="loop_persistence_demo">Fill persistence demo</button>
+        <button type="button" class="button-quiet" data-preset-fill="loop_geometry_demo">Fill geometry demo</button>
+      </div>
+    </form>
+
+    <form class="panel" data-verb="moe" data-panel="moe" autocomplete="off" hidden>
+      <div class="fields">
+        <label>Mode
+          <select data-param="mode">
+            <option value="">routing</option>
+            <option>knockout</option>
+          </select>
+        </label>
+        <label>Layers <input data-param="layers" placeholder="all MoE layers (routing) / 0 (knockout)"></label>
+        <label>Experts (knockout) <input data-param="experts" placeholder="0,1"></label>
+        <label>Controls (knockout) <input data-param="n_controls" inputmode="numeric" placeholder="19"></label>
+        <label>Family <input data-param="family" spellcheck="false" placeholder="auto"></label>
+        <label>Seed <input data-param="seed" inputmode="numeric" placeholder="0"></label>
+      </div>
+      <div class="checks">
+        <label><input type="checkbox" data-param="compile_check" data-kind="flag"> Compiled W_down zeroing parity check (knockout)</label>
+      </div>
+      <details><summary>Passages</summary>
+        <div class="fields fields-wide">
+          <label>One per line (default: held-out passages)
+            <textarea data-param="texts" data-kind="lines" rows="3"></textarea>
+          </label>
+        </div>
+      </details>
+      <div class="model-row"></div>
+      <div class="actions">
+        <button type="submit">Run MoE audit</button>
+        <button type="button" class="button-quiet" data-preset-fill="moe_routing_demo">Fill routing demo</button>
+        <button type="button" class="button-quiet" data-preset-fill="moe_knockout_demo">Fill knockout demo</button>
       </div>
     </form>
     <div class="results" data-results="mechanisms" aria-live="polite"></div>

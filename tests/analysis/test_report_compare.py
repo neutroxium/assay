@@ -285,7 +285,7 @@ def test_v05_public_exports_complete_and_importable():
     for name in v05_names:
         assert name in assay.__all__, name
         assert getattr(assay, name) is not None, name
-    assert assay.__version__ == "0.6.0"
+    assert assay.__version__ == "0.7.0"
 
 
 def test_report_table_headers_neutralize_xss_and_markdown_links_and_reject_malformed():

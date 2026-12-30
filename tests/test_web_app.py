@@ -495,6 +495,12 @@ JOBS = {
     "geometry": ({"tiny": True, "mode": "spectrum",
                   "texts": ["The river rose over its banks today.", "A small creek feeds the lake below."]},
                  {"kind", "geometry_mode", "layers", "n_tokens"}),
+    "hybrid": ({"tiny": True, "mode": "state-transfer", "n_controls": 2},
+               {"kind", "hybrid_mode", "donor_logit_gap_recovery", "restored"}),
+    "loop": ({"tiny": True, "mode": "persistence", "pass_idx": 1, "layer": 0, "n_controls": 2},
+             {"kind", "loop_mode", "causality_barrier_ok", "pass_metrics", "restored"}),
+    "moe": ({"tiny": True, "mode": "routing"},
+            {"kind", "moe_mode", "layer_entries", "mean_normalized_entropy"}),
     "info": ({"tiny": True, "family": "gpt2"}, {"kind", "family", "n_layers", "conv1d"}),
 }
 
@@ -1264,3 +1270,81 @@ def test_load_preload_and_raw_json_workbench_ingestion_preserve_large_ints_and_r
     app_src = (STATIC / "app.js").read_text(encoding="utf-8")
     assert "JSON.parse(raw)" not in app_src
     assert "raw_json" in app_src and "raw_a" in app_src and "raw_b" in app_src
+
+
+def test_v07_hybrid_loop_and_moe_workbench_end_to_end(shared):
+    """Test hybrid, loop, and moe over HTTP: validation, execution, report/compare, and charts.js SVG rendering."""
+    # Invalid cross-mode params rejected with HTTP 400 before running
+    for verb, bad_params, msg in (
+        ("hybrid", {"tiny": True, "mode": "state-transfer", "lanes": "0"}, "only valid with mode lanes"),
+        ("hybrid", {"tiny": True, "mode": "lanes", "placebo_scales": "1.0"}, "only valid with mode state-transfer"),
+        ("loop", {"tiny": True, "mode": "persistence", "doses": "0.5,1.0"}, "only valid with mode geometry"),
+        ("loop", {"tiny": True, "mode": "geometry", "doses": "-0.5,1.0"}, "must be > 0"),
+        ("moe", {"tiny": True, "mode": "routing", "experts": "0"}, "only valid with mode knockout"),
+        ("moe", {"tiny": True, "mode": "routing", "compile_check": True}, "only valid with mode knockout"),
+    ):
+        st, body = run(shared, verb, bad_params)
+        assert st == 400 and msg in body["error"], (verb, bad_params, st, body)
+
+    payloads: dict[str, dict] = {}
+    for tag, verb, params in (
+        ("hybrid_transfer", "hybrid", {"tiny": True, "mode": "state-transfer", "n_controls": 2, "seed": 0}),
+        ("hybrid_lanes", "hybrid", {"tiny": True, "mode": "lanes", "lanes": "0", "n_controls": 2, "seed": 0}),
+        ("loop_persistence", "loop", {"tiny": True, "mode": "persistence", "pass_idx": 1, "layer": 0, "n_controls": 2}),
+        ("loop_geometry", "loop", {"tiny": True, "mode": "geometry", "doses": "0.5,1.0", "n_controls": 2}),
+        ("moe_routing", "moe", {"tiny": True, "mode": "routing"}),
+        ("moe_knockout", "moe", {"tiny": True, "mode": "knockout", "layers": [0], "experts": "0,1",
+                                 "n_controls": 3, "compile_check": True}),
+    ):
+        job = finished(shared, verb, params)
+        assert job["status"] == "done" and job["exit_code"] == 0, (tag, job.get("error"))
+        assert job["forwards"] > 0, tag
+        payloads[tag] = job["result"]
+
+        # Report (Markdown & HTML) + Compare self-match over HTTP
+        for fmt in ("md", "html"):
+            st_r, rep = post(shared, "/api/report", {"format": fmt, "job_id": job["id"]})
+            assert st_r == 200 and rep["ok"] is True and rep["content"], (tag, fmt, rep)
+        st_c, cmp_resp = post(shared, "/api/compare", {"a": job["id"], "b": job["id"]})
+        assert st_c == 200 and cmp_resp["comparison"]["exact_match"] is True, tag
+
+    if shutil.which("node"):
+        node_code = (
+            "const fs = require('fs');\n"
+            "class FakeNode {\n"
+            "  constructor(tag) { this.tagName = tag; this.attrs = {}; this.children = []; this.textContent = ''; }\n"
+            "  setAttribute(k, v) { this.attrs[k] = String(v); }\n"
+            "  appendChild(c) { this.children.push(c); return c; }\n"
+            "  replaceChildren(...cs) { this.children = cs; }\n"
+            "  addEventListener() {}\n"
+            "}\n"
+            "global.Node = FakeNode;\n"
+            "global.window = {};\n"
+            "global.document = {\n"
+            "  documentElement: { clientWidth: 1024 },\n"
+            "  createElement: (t) => new FakeNode(t),\n"
+            "  createElementNS: (_ns, t) => new FakeNode(t),\n"
+            "  createTextNode: (s) => new FakeNode('#text'),\n"
+            "};\n"
+            f"eval(fs.readFileSync({json.dumps(str(STATIC / 'charts.js'))}, 'utf8'));\n"
+            f"const payloads = {json.dumps(payloads)};\n"
+            "const out = {};\n"
+            "for (const [k, v] of Object.entries(payloads)) {\n"
+            "  const kind = window.AssayViews.detectKind(v);\n"
+            "  const node = window.AssayViews.renderResult(v);\n"
+            "  const flat = [];\n"
+            "  const walk = (n) => { flat.push(n.tagName); for (const c of n.children || []) walk(c); };\n"
+            "  walk(node);\n"
+            "  out[k] = { kind, hasSvg: flat.includes('svg'), hasError: flat.some((t, i) => false) };\n"
+            "}\n"
+            "console.log(JSON.stringify(out));\n"
+        )
+        done = subprocess.run([shutil.which("node"), "-e", node_code], capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, done.stderr
+        parsed = json.loads(done.stdout)
+        assert parsed["hybrid_transfer"]["kind"] == "hybrid" and parsed["hybrid_transfer"]["hasSvg"]
+        assert parsed["hybrid_lanes"]["kind"] == "hybrid" and parsed["hybrid_lanes"]["hasSvg"]
+        assert parsed["loop_persistence"]["kind"] == "loop" and parsed["loop_persistence"]["hasSvg"]
+        assert parsed["loop_geometry"]["kind"] == "loop" and parsed["loop_geometry"]["hasSvg"]
+        assert parsed["moe_routing"]["kind"] == "moe" and parsed["moe_routing"]["hasSvg"]
+        assert parsed["moe_knockout"]["kind"] == "moe" and parsed["moe_knockout"]["hasSvg"]

@@ -550,7 +550,7 @@ def test_pair_landscape_flags_require_p_grid_gate():
 def test_v060_public_api_surface_and_lazy_exports():
     import assay
 
-    assert assay.__version__ == "0.6.0"
+    assert assay.__version__ == "0.7.0"
     required = {
         "PreregSpec", "PreregVerification", "verify_result_against_prereg", "provenance_receipt",
         "empirical_p_upper", "empirical_p_lower", "empirical_p_two_sided",

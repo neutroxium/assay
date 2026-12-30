@@ -5,8 +5,8 @@ type: software
 authors:
   - name: "neutroxium"
 repository-code: "https://github.com/neutroxium/assay"
-version: 0.6.0
-date-released: "2026-12-11"
+version: 0.7.0
+date-released: "2026-12-30"
 license: Apache-2.0
 abstract: >-
   Assay is an open-source, CPU-first Python package, command-line tool, and
@@ -26,6 +26,10 @@ abstract: >-
   5-axis pure-safetensors SAE feature falsification, pure-NumPy FastICA 4-way
   concept-basis showdowns, exact debiased linear CKA alignment matrices,
   spectral anisotropy profiles, closed-form ridge Tuned Lens evaluation,
+  hybrid linear-recurrent state transfer and multi-lane residual auditing,
+  looped / recurrent-depth visit persistence and Euclidean vs Lorentz-boost
+  steering geometry comparison, routed MoE routing/logit-lens diagnostics and
+  null-calibrated expert knockout with compiled W_down parity,
   SHA-256 pre-registration integrity digests, side-by-side run comparison,
   and Markdown/HTML technical report generation.
 keywords:

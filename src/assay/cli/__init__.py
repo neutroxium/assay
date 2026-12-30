@@ -1,4 +1,4 @@
-"""``assay`` command line: 22 top-level commands (26 leaf subcommands) for falsification-first mechanistic auditing.
+"""``assay`` command line: 25 top-level commands (29 leaf subcommands) for falsification-first mechanistic auditing.
 
 Core neuron, recipe, and weight-diff commands:
     assay audit "L16 N570 +1.3"                  4-axis recipe audit (OOD, random neurons, Haar mixtures, position split)
@@ -20,6 +20,9 @@ Discovery, erasure, trajectory, circuits, features, and geometry commands:
     assay patch --mode circuit|denoise|noise|atp|dla|mediators  DLA, activation patching, AtP, circuits, mediators
     assay features --mode lrh|sae|compare        4-axis LRH decomposition, 5-axis SAE audit, 4-way basis showdown
     assay geometry --mode spectrum|align|tuned-lens  spectral anisotropy, debiased CKA alignment, closed-form Tuned Lens
+    assay hybrid --mode state-transfer|lanes     hybrid recurrent-state transfer vs placebos/Haar nulls, multi-lane audit
+    assay loop --mode persistence|geometry       looped visit persistence (causality barrier) & Euclidean vs Lorentz boost
+    assay moe --mode routing|knockout            routed MoE entropy/Gini/router logit lens & causal expert knockout
 
 Pre-registration, reporting, workbench, and operational commands:
     assay prereg create --verb audit ...         freeze a SHA-256-sealed pre-registration JSON

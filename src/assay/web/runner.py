@@ -109,13 +109,23 @@ VERBS: dict[str, tuple[tuple[str, ...], tuple[str, ...], dict[str, str], tuple[s
         **_COMMON, **_SEED, "family": "family", "mode": "mode", "target_model": "target",
         "ridge_alpha": "ridge_alpha", "n_perm": "n_perm", "texts": "text",
         "include_bos": "include_bos", "run_procrustes": "!no_procrustes"}, ()),
+    "hybrid": (("hybrid",), (), {
+        **_COMMON, **_SEED, "family": "family", "mode": "mode", "layers": "layer",
+        "placebo_scales": "placebo_scales", "lanes": "lanes", "texts": "text", "n_controls": "n_controls"}, ()),
+    "loop": (("loop",), (), {
+        **_COMMON, **_SEED, "family": "family", "mode": "mode", "pass_idx": "pass_idx",
+        "layer": "layer", "neuron": "neuron", "dose": "dose", "doses": "doses",
+        "loop_steps": "loop_steps", "texts": "text", "n_controls": "n_controls"}, ()),
+    "moe": (("moe",), (), {
+        **_COMMON, **_SEED, "family": "family", "mode": "mode", "layers": "layer",
+        "experts": "experts", "compile_check": "compile_check", "texts": "text", "n_controls": "n_controls"}, ()),
     "info": (("info",), (), {**_COMMON, "family": "family", "list_families": "list_families"}, ()),
 }
 _DECOMPOSE_TEXT_FIELDS = ("pos_texts", "neg_texts", "roles")  # inline replacements for --pos-file / --roles-json
 _CONTRAST_TEXT_FIELDS = ("pos_texts", "neg_texts")  # inline replacements for --pos-file / --neg-file
 _FEATURES_INLINE_FIELDS = ("pos_texts", "neg_texts", "use_tiny_sae")  # never expose --pos-file / --neg-file / --sae path
 _CONTRAST_VERBS = frozenset({"scan", "erase"})
-_NUMBER_LIST_FIELDS = ("k_fracs", "scales", "doses_a", "doses_b")
+_NUMBER_LIST_FIELDS = ("k_fracs", "scales", "doses_a", "doses_b", "placebo_scales", "doses")
 
 
 class QueueFull(Exception):
@@ -335,6 +345,35 @@ def _validate(ns: argparse.Namespace, verb: str) -> None:
                 raise cli.CLIError("geometry align requires target_model (or set tiny=true)")
         elif ns.target:
             raise cli.CLIError("target_model is only valid with mode align")
+    elif verb == "hybrid":
+        hmode = ns.mode.replace("-", "_")
+        if hmode == "state_transfer":
+            if ns.lanes:
+                raise cli.CLIError("lanes is only valid with mode lanes")
+            if ns.placebo_scales:
+                scales = cli._floats(ns.placebo_scales, "placebo_scales")
+                if any(s <= 0.0 for s in scales):
+                    raise cli.CLIError("placebo_scales values must be > 0")
+        elif ns.placebo_scales:
+            raise cli.CLIError("placebo_scales is only valid with mode state-transfer")
+    elif verb == "loop":
+        if ns.mode == "persistence":
+            if ns.doses:
+                raise cli.CLIError("doses is only valid with mode geometry")
+            if float(ns.dose) == 0.0:
+                raise cli.CLIError("dose must be non-zero")
+        elif ns.doses:
+            vals = cli._floats(ns.doses, "doses")
+            if any(v <= 0.0 for v in vals):
+                raise cli.CLIError("doses values must be > 0")
+    elif verb == "moe":
+        if ns.mode == "routing":
+            if ns.experts:
+                raise cli.CLIError("experts is only valid with mode knockout")
+            if ns.compile_check:
+                raise cli.CLIError("compile_check is only valid with mode knockout")
+        elif ns.layer and len(ns.layer) > 1:
+            raise cli.CLIError("mode knockout takes a single layer index")
     elif verb == "info" and ns.family is not None:
         from assay.core.registry import FAMILIES, FAMILY_ALIASES
         from assay.core.testing import TINY_FAMILIES
@@ -347,7 +386,7 @@ def _validate(ns: argparse.Namespace, verb: str) -> None:
                 )
         elif fam not in FAMILIES:
             raise cli.CLIError(f"unknown family {ns.family!r}; known: {sorted(FAMILIES)}")
-    if verb in ("patch", "features", "geometry") and getattr(ns, "family", None) is not None:
+    if verb in ("patch", "features", "geometry", "hybrid", "loop", "moe") and getattr(ns, "family", None) is not None:
         from assay.core.registry import FAMILIES, FAMILY_ALIASES
 
         fam = FAMILY_ALIASES.get(ns.family.lower(), ns.family.lower())
@@ -503,6 +542,8 @@ def _folder_signature(source: Any) -> tuple:
 
 def _cache_key(ns: argparse.Namespace, kind: str) -> tuple:
     if ns.tiny:
+        if kind == "single_looped":
+            return (kind, "tiny", getattr(ns, "loop_steps", None))
         return (kind, "tiny")
     names = ["model", "revision", "tokenizer", "family", "adapter", "adapter_revision", "dtype", "device",
              "trust_remote_code", "allow_pickle"]
@@ -542,7 +583,7 @@ class ModelCache:
 def _job_name(verb: str, params: Mapping[str, Any]) -> str:
     """A short label for the job list: the verb, what it looks at, and the model."""
     subject = [params.get(key) for key in ("ref", "recipe", "neuron_a", "neuron_b")]
-    if verb in ("patch", "features", "geometry") and isinstance(params.get("mode"), str):
+    if verb in ("patch", "features", "geometry", "hybrid", "loop", "moe") and isinstance(params.get("mode"), str):
         subject.insert(0, params["mode"])
     subject += [f"{label} {params[key]}" for key, label in (("src_layer", "from layer"), ("layer", "layer"))
                 if params.get(key) is not None]
