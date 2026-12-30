@@ -303,10 +303,12 @@ def _features_sae(args: argparse.Namespace, FT: Any, h: Any, n_controls: int, in
     if not args.sae:
         raise CLIError("--mode sae requires --sae PATH or --sae tiny")
     if args.sae.strip().lower() == "tiny":
+        if args.sae_subfolder or args.sae_revision:
+            raise CLIError("--sae-subfolder and --sae-revision cannot be used with --sae tiny")
         layer_i = args.layer if args.layer is not None else min(1, h.n_layers - 1)
         sae = FT.tiny_sae(h, layer=layer_i, seed=args.seed)
     else:
-        sae = FT.load_sae(args.sae, layer=args.layer)
+        sae = FT.load_sae(args.sae, layer=args.layer, subfolder=args.sae_subfolder, revision=args.sae_revision)
     target_texts = _texts(args)[:6] if not args.text else [t for t in args.text if t.strip()]
     sae_pos = "all" if args.position == "all" else "last"
     r = FT.audit_sae_feature(
@@ -392,7 +394,14 @@ def _features_compare(
 ) -> int:
     sae_obj = None
     if args.sae:
-        sae_obj = FT.tiny_sae(h, layer=layer_i, seed=args.seed) if args.sae.strip().lower() == "tiny" else FT.load_sae(args.sae, layer=layer_i)
+        if args.sae.strip().lower() == "tiny":
+            if args.sae_subfolder or args.sae_revision:
+                raise CLIError("--sae-subfolder and --sae-revision cannot be used with --sae tiny")
+            sae_obj = FT.tiny_sae(h, layer=layer_i, seed=args.seed)
+        else:
+            sae_obj = FT.load_sae(
+                args.sae, layer=layer_i, subfolder=args.sae_subfolder, revision=args.sae_revision
+            )
     if inline is not None or args.pos_file:
         pos_t, neg_t = (
             inline
@@ -454,6 +463,8 @@ def _cmd_features(args: argparse.Namespace) -> int:
     if bool(args.pos_file) != bool(args.neg_file):
         raise CLIError("--pos-file and --neg-file go together")
 
+    if (args.sae_subfolder or args.sae_revision) and not args.sae:
+        raise CLIError("--sae-subfolder and --sae-revision require --sae")
     n_controls = (79 if args.mode == "lrh" else 19) if args.n_controls is None else args.n_controls
     n_perm = 99 if args.n_perm is None else args.n_perm
     h = _load(args)

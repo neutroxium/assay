@@ -32,14 +32,26 @@ DEFAULT_OUT = REPO / "notebooks" / "assay_v06_real_models_colab.ipynb"
 WHEEL_FILENAME = "assay-0.6.0-py3-none-any.whl"
 FIXED_ZIP_TIMESTAMP = (2026, 1, 1, 0, 0, 0)
 FIXED_ZIP_PERMS = 0o644 << 16
+_TEXT_SUFFIXES = frozenset({
+    ".py", ".pyi", ".json", ".toml", ".md", ".txt", ".html", ".css", ".js",
+    ".svg", ".yml", ".yaml", ".cfg", ".ini", ".sh", ".ps1", ".ipynb", ".cff",
+})
 
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _read_canonical_bytes(path: Path) -> bytes:
+    """Read file bytes, normalizing CRLF -> LF on text files for OS-independent hashing & wheels."""
+    raw = path.read_bytes()
+    if path.suffix.lower() in _TEXT_SUFFIXES:
+        return raw.replace(b"\r\n", b"\n")
+    return raw
+
+
 def _sha256_file(path: Path) -> str:
-    return _sha256_bytes(path.read_bytes())
+    return _sha256_bytes(_read_canonical_bytes(path))
 
 
 def _iter_assay_pkg_files(src_root: Path) -> list[tuple[str, Path]]:
@@ -63,7 +75,7 @@ def compute_src_inventory_sha256(repo_root: Path = REPO) -> str:
     """Compute a deterministic SHA-256 digest over every non-bytecode file under ``src/assay/``."""
     h = hashlib.sha256()
     for rel_posix, fp in _iter_assay_pkg_files(repo_root / "src"):
-        raw = fp.read_bytes()
+        raw = _read_canonical_bytes(fp)
         file_sha = _sha256_bytes(raw)
         h.update(f"{rel_posix}\t{len(raw)}\t{file_sha}\n".encode())
     return h.hexdigest()
@@ -125,7 +137,7 @@ def build_wheel_bytes(repo_root: Path = REPO) -> bytes:
 
     staged_entries: list[tuple[str, bytes]] = []
     for rel_posix, fp in _iter_assay_pkg_files(repo_root / "src"):
-        staged_entries.append((rel_posix, fp.read_bytes()))
+        staged_entries.append((rel_posix, _read_canonical_bytes(fp)))
 
     staged_entries.append((f"{dist_info}/METADATA", metadata_bytes))
     staged_entries.append((f"{dist_info}/WHEEL", wheel_bytes_meta))
@@ -267,8 +279,25 @@ print(f"Pinned src    SHA-256: {{PINNED_SRC_INVENTORY_SHA256}}")
             f'''"""Cell 2: Verify SHA-256-pinned wheel & study driver fail-closed (no remote repo cloning)."""
 
 
+_TEXT_SUFFIXES = frozenset({{
+    ".py", ".pyi", ".json", ".toml", ".md", ".txt", ".html", ".css", ".js",
+    ".svg", ".yml", ".yaml", ".cfg", ".ini", ".sh", ".ps1", ".ipynb", ".cff",
+}})
+
+
+def _read_canonical_bytes(p: Path) -> bytes:
+    raw = p.read_bytes()
+    if p.suffix.lower() in _TEXT_SUFFIXES:
+        return raw.replace(b"\\r\\n", b"\\n")
+    return raw
+
+
 def _sha256_path(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()
+
+
+def _sha256_text_path(p: Path) -> str:
+    return hashlib.sha256(_read_canonical_bytes(p)).hexdigest()
 
 
 def _compute_local_src_inventory_sha256(src_root: Path) -> str:
@@ -283,7 +312,7 @@ def _compute_local_src_inventory_sha256(src_root: Path) -> str:
     entries.sort(key=lambda item: item[0])
     h = hashlib.sha256()
     for rel_posix, fp in entries:
-        raw = fp.read_bytes()
+        raw = _read_canonical_bytes(fp)
         h.update(f"{{rel_posix}}\\t{{len(raw)}}\\t{{hashlib.sha256(raw).hexdigest()}}\\n".encode())
     return h.hexdigest()
 
@@ -306,7 +335,7 @@ if not STUDY_PATH.is_file():
         "--upload scripts/v06_colab_study.py:/content/v06_colab_study.py "
         "(unpinned remote repository cloning is disabled)."
     )
-actual_study_sha = _sha256_path(STUDY_PATH)
+actual_study_sha = _sha256_text_path(STUDY_PATH)
 if actual_study_sha != PINNED_STUDY_SHA256:
     raise RuntimeError(
         f"FAIL-CLOSED SHA-256 MISMATCH for {{STUDY_PATH}}: "
@@ -517,7 +546,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.out.is_file():
             print(f"missing notebook: {args.out}", file=sys.stderr)
             return 1
-        existing = args.out.read_bytes()
+        existing = args.out.read_bytes().replace(b"\r\n", b"\n")
         if existing != rebuilt:
             print(f"notebook out of date: {args.out} (re-run build_v06_colab_notebook.py)", file=sys.stderr)
             return 1

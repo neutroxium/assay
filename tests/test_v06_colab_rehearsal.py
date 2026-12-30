@@ -1568,3 +1568,30 @@ def test_v06_intermediate_vs_final_manifest_stop_cu_float_boundary_and_semantic_
         spaths["extras"].write_bytes(orig_ext_bytes)
         spaths["receipt"].write_text(json.dumps(orig_rec_obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         assert study._has_valid_completed_study(spaths, cfg_sha, sname)[0] is True, sname
+
+
+def test_v06_notebook_builder_is_os_independent_under_crlf_checkout(tmp_path: Path):
+    """Simulates a Windows core.autocrlf=true checkout: hashes, wheel bytes, and notebook pins must stay identical."""
+    builder = _load_module(BUILDER_SCRIPT, "_build_v06_colab_notebook_crlf")
+    crlf_repo = tmp_path / "crlf_repo"
+    shutil.copytree(REPO / "src", crlf_repo / "src")
+    (crlf_repo / "scripts").mkdir(parents=True)
+    shutil.copy2(STUDY_SCRIPT, crlf_repo / "scripts" / "v06_colab_study.py")
+    shutil.copy2(REPO / "pyproject.toml", crlf_repo / "pyproject.toml")
+
+    # Convert every text file in the copied repo to CRLF
+    for fp in crlf_repo.rglob("*"):
+        if fp.is_file() and fp.suffix.lower() in builder._TEXT_SUFFIXES:
+            raw = fp.read_bytes().replace(b"\r\n", b"\n")
+            fp.write_bytes(raw.replace(b"\n", b"\r\n"))
+
+    assert builder.compute_src_inventory_sha256(crlf_repo) == builder.compute_src_inventory_sha256(REPO)
+    assert builder.build_wheel_bytes(crlf_repo) == builder.build_wheel_bytes(REPO)
+    crlf_nb = builder.render_notebook_bytes(crlf_repo / "scripts" / "v06_colab_study.py", crlf_repo)
+    assert crlf_nb == builder.render_notebook_bytes(STUDY_SCRIPT, REPO)
+    assert b"\r" not in crlf_nb
+
+    # --check accepts a CRLF-checked-out notebook whose LF-normalized content matches rebuilt bytes
+    crlf_out = tmp_path / "checked_out_crlf.ipynb"
+    crlf_out.write_bytes(crlf_nb.replace(b"\n", b"\r\n"))
+    assert builder.main(["--out", str(crlf_out), "--check"]) == 0

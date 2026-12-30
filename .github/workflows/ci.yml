@@ -114,9 +114,11 @@ jobs:
           set -euo pipefail
           cd /tmp
           /tmp/wheel-venv/bin/assay doctor
+          /tmp/wheel-venv/bin/python -m assay doctor --json > /tmp/wheel_doctor.json
           /tmp/wheel-venv/bin/assay audit "L1 N5 +1.0" --tiny --json > /tmp/wheel_audit.json
           /tmp/wheel-venv/bin/python -c 'import json; d = json.load(open("/tmp/wheel_audit.json")); assert "holm_p_values" in d and "power_sufficient" in d'
           /tmp/wheel-venv/bin/python "$GITHUB_WORKSPACE/scripts/verify_v06_benchmark_bundle.py" \
+            --use-installed \
             --bundle-dir "$GITHUB_WORKSPACE/benchmarks/v06_l4" \
             --manifest-copy "$GITHUB_WORKSPACE/benchmarks/v06_l4_manifest.json" \
             --summary-copy "$GITHUB_WORKSPACE/benchmarks/v06_l4_summary.json"

@@ -991,7 +991,101 @@ def test_features_cli_all_modes_prereg_report_compare_and_exports(capsys, tmp_pa
         ["features", "--tiny", "--mode", "lrh", "--pos-file", str(pos_f)],  # missing --neg-file
         ["features", "--tiny", "--mode", "lrh", "--train-frac", "1.0"],
         ["features", "--tiny", "--mode", "lrh", "--preset", "injection"],
+        ["features", "--tiny", "--mode", "sae", "--sae", "tiny", "--sae-subfolder", "layer_1"],
+        ["features", "--tiny", "--mode", "sae", "--sae", "tiny", "--sae-revision", "main"],
+        ["features", "--tiny", "--mode", "lrh", "--sae-subfolder", "layer_1"],
     ):
         rc = cli.main(bad_argv)
         err = capsys.readouterr().err
         assert rc == 2 and "Traceback" not in err, (bad_argv, rc, err)
+
+
+def test_load_sae_subfolder_local_hub_cli_and_security(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys):
+    import sys
+    import types
+
+    from assay import cli
+
+    h = tiny_model("qwen3", seed=0, n_layers=4, d_model=64, d_mlp=256, dtype="float32")
+    sae = tiny_sae(h, layer=1, n_features=32, activation="jumprelu", seed=4)
+
+    # 1. Local directory mimicking Hub subfolder layout (e.g. Gemma-Scope / Qwen-Scope)
+    repo_dir = tmp_path / "hub_layout_repo"
+    sub_rel = "layer_1/width_16k/average_l0_42"
+    sub_dir = repo_dir / sub_rel
+    wts_path = save_sae(sae, sub_dir, layout="row_feature")
+    expected_sha = hashlib.sha256(wts_path.read_bytes()).hexdigest()
+
+    loaded = load_sae(repo_dir, subfolder=sub_rel, expected_sha256=expected_sha)
+    assert loaded.sha256 == expected_sha
+    assert loaded.layer == 1 and loaded.activation == "jumprelu"
+    assert loaded.d_model == 64 and loaded.d_sae == 32
+    assert torch.allclose(loaded.W_enc, sae.W_enc, atol=1e-6)
+    assert torch.allclose(loaded.W_dec, sae.W_dec, atol=1e-6)
+    assert loaded.threshold is not None and sae.threshold is not None
+    assert torch.allclose(loaded.threshold, sae.threshold, atol=1e-6)
+
+    # CLI wiring: assay features --mode sae --sae <repo_dir> --sae-subfolder <sub_rel>
+    rc = cli.main([
+        "features", "--tiny", "--mode", "sae", "--sae", str(repo_dir),
+        "--sae-subfolder", sub_rel, "--feature-idx", "0", "--dose", "0.5",
+        "--n-controls", "2", "--n-mixtures", "2", "--seed", "0", "--json",
+    ])
+    cap = capsys.readouterr()
+    assert rc == 0, cap.err
+    payload = json.loads(cap.out)
+    assert payload["kind"] == "features" and payload["features_mode"] == "sae"
+    assert payload["sae_activation"] == "jumprelu" and payload["sae_d_sae"] == 32
+
+    # 2. Mocked hf_hub_download forwards subfolder & revision cleanly under preflight boundary
+    seen_calls: list[dict[str, object]] = []
+
+    def _fake_download(repo_id: str, filename: str, **kw):
+        seen_calls.append({"repo_id": repo_id, "filename": filename, **kw})
+        cand = repo_dir / str(kw.get("subfolder") or "") / filename
+        if cand.is_file():
+            return str(cand)
+
+        class EntryNotFoundError(FileNotFoundError):
+            pass
+
+        raise EntryNotFoundError(filename)
+
+    fake_hub = types.ModuleType("huggingface_hub")
+    fake_hub.hf_hub_download = _fake_download
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hub)
+
+    hub_loaded = load_sae("owner/scope-sae", subfolder=sub_rel, revision="rev-1234", expected_sha256=expected_sha)
+    assert hub_loaded.sha256 == expected_sha
+    assert hub_loaded.source == f"owner/scope-sae/{sub_rel}"
+    assert seen_calls and all(c.get("subfolder") == sub_rel and c.get("revision") == "rev-1234" for c in seen_calls)
+
+    # 3. Security rejections: traversal, absolute/UNC/backslash/empty subfolder, single-file+subfolder,
+    #    pickled weights in subfolder, oversized cfg in subfolder, corrupt header in subfolder
+    for bad_sub in ("", "   ", "../escape", "layer_1/../other", "/abs/path", "layer_1/", "a\\b", "C:/win", "a//b", "a?b"):
+        with pytest.raises(ValueError, match="subfolder"):
+            load_sae(repo_dir, subfolder=bad_sub)
+
+    with pytest.raises(ValueError, match="single .safetensors"):
+        load_sae(wts_path, subfolder=sub_rel)
+
+    with pytest.raises(FileNotFoundError, match="subfolder"):
+        load_sae(repo_dir, subfolder="missing_layer/width_16k")
+
+    pkl_sub = repo_dir / "bad_pkl"
+    pkl_sub.mkdir()
+    (pkl_sub / "sae_weights.pt").write_bytes(b"pickle-bytes")
+    with pytest.raises(ValueError, match="pickled"):
+        load_sae(repo_dir, subfolder="bad_pkl")
+
+    hdr_sub = repo_dir / "bad_hdr"
+    hdr_sub.mkdir()
+    (hdr_sub / "sae_weights.safetensors").write_bytes(struct.pack("<Q", 2**62) + b"{}")
+    with pytest.raises(ValueError, match="header"):
+        load_sae(repo_dir, subfolder="bad_hdr")
+
+    big_cfg_sub = repo_dir / "bad_big_cfg"
+    save_sae(sae, big_cfg_sub)
+    (big_cfg_sub / "cfg.json").write_bytes(b"{" + b" " * (MAX_CONFIG_BYTES + 16) + b"}")
+    with pytest.raises(ValueError, match="over the"):
+        load_sae(repo_dir, subfolder="bad_big_cfg")

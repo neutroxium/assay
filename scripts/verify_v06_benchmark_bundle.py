@@ -26,16 +26,30 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-if str(REPO_ROOT / "src") not in sys.path:
+if "--use-installed" not in sys.argv and str(REPO_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "src"))
-
-import assay  # noqa: E402
-from assay.core.prereg import no_duplicate_object_pairs  # noqa: E402
-from assay.core.stats import json_safe  # noqa: E402
 
 DEFAULT_BUNDLE_DIR = REPO_ROOT / "benchmarks" / "v06_l4"
 DEFAULT_MANIFEST_COPY = REPO_ROOT / "benchmarks" / "v06_l4_manifest.json"
 DEFAULT_SUMMARY_COPY = REPO_ROOT / "benchmarks" / "v06_l4_summary.json"
+
+
+def _load_assay_deps(*, use_installed: bool = False):
+    """Import ``assay`` helpers, avoiding ``REPO_ROOT/src`` shadowing when ``use_installed=True``."""
+    src_str = str(REPO_ROOT / "src")
+    if use_installed:
+        sys.path[:] = [p for p in sys.path if Path(p).resolve() != (REPO_ROOT / "src").resolve()]
+    elif src_str not in sys.path:
+        sys.path.insert(0, src_str)
+    import assay
+    from assay.core.prereg import no_duplicate_object_pairs
+    from assay.core.stats import json_safe
+
+    if use_installed and getattr(assay, "__file__", None):
+        assay_path = Path(assay.__file__).resolve()
+        if assay_path.is_relative_to((REPO_ROOT / "src").resolve()):
+            raise RuntimeError(f"--use-installed requested, but assay resolved inside repo src: {assay_path}")
+    return assay, no_duplicate_object_pairs, json_safe
 
 
 def _sha256_bytes(data: bytes) -> str:
@@ -46,15 +60,15 @@ def _sha256_file(path: Path) -> str:
     return _sha256_bytes(path.read_bytes())
 
 
-def _canonical_json_sha256(payload: Mapping[str, Any]) -> str:
-    safe = json_safe(dict(payload))
+def _canonical_json_sha256(payload: Mapping[str, Any], json_safe_fn: Any) -> str:
+    safe = json_safe_fn(dict(payload))
     blob = json.dumps(safe, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
 
-def _load_json_strict(path: Path) -> dict[str, Any]:
+def _load_json_strict(path: Path, pairs_hook: Any) -> dict[str, Any]:
     raw = path.read_text(encoding="utf-8")
-    obj = json.loads(raw, object_pairs_hook=no_duplicate_object_pairs)
+    obj = json.loads(raw, object_pairs_hook=pairs_hook)
     if not isinstance(obj, dict):
         raise ValueError(f"{path} did not decode to a JSON object")
     return obj
@@ -65,8 +79,10 @@ def verify_bundle(
     *,
     manifest_copy: Path | None = DEFAULT_MANIFEST_COPY,
     summary_copy: Path | None = DEFAULT_SUMMARY_COPY,
+    use_installed: bool = False,
 ) -> dict[str, Any]:
     """Verify all bundle hashes, top-level manifest/summary byte equality, and all 10 study receipts."""
+    assay, no_duplicate_object_pairs, json_safe = _load_assay_deps(use_installed=use_installed)
     bundle_dir = Path(bundle_dir)
     errors: list[str] = []
 
@@ -86,7 +102,7 @@ def verify_bundle(
         }
 
     manifest_bytes = manifest_path.read_bytes()
-    manifest = _load_json_strict(manifest_path)
+    manifest = _load_json_strict(manifest_path, no_duplicate_object_pairs)
 
     manifest_copy_match = True
     if manifest_copy is not None:
@@ -172,7 +188,7 @@ def verify_bundle(
         study_ok = True
         try:
             fresh = assay.provenance_receipt(prereg_path, result_path)
-            stored = _load_json_strict(receipt_path)
+            stored = _load_json_strict(receipt_path, no_duplicate_object_pairs)
         except Exception as exc:  # noqa: BLE001
             errors.append(f"{run_id}: failed reading/verifying receipt: {exc}")
             continue
@@ -216,13 +232,13 @@ def verify_bundle(
             study_ok = False
             errors.append(f"{run_id}: missing study_config in stored receipt")
         else:
-            got_cfg_sha = _canonical_json_sha256(stored_cfg)
+            got_cfg_sha = _canonical_json_sha256(stored_cfg, json_safe)
             if stored.get("config_sha256") != got_cfg_sha or row.get("config_sha256") != got_cfg_sha:
                 study_ok = False
                 errors.append(f"{run_id}: config_sha256 mismatch")
 
         payload_without_ext = {k: v for k, v in stored.items() if k != "extended_receipt_sha256"}
-        got_ext_sha = _canonical_json_sha256(payload_without_ext)
+        got_ext_sha = _canonical_json_sha256(payload_without_ext, json_safe)
         if stored.get("extended_receipt_sha256") != got_ext_sha:
             study_ok = False
             errors.append(
@@ -288,6 +304,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Path to top-level benchmarks/v06_l4_summary.json copy",
     )
     parser.add_argument("--no-copy-check", action="store_true", help="Skip comparing against top-level manifest/summary copies")
+    parser.add_argument(
+        "--use-installed",
+        action="store_true",
+        help="Verify against the installed assay package without inserting repo src/ onto sys.path",
+    )
     parser.add_argument("--json", action="store_true", help="Emit structured JSON verification output")
     args = parser.parse_args(argv)
 
@@ -295,6 +316,7 @@ def main(argv: list[str] | None = None) -> int:
         args.bundle_dir,
         manifest_copy=None if args.no_copy_check else args.manifest_copy,
         summary_copy=None if args.no_copy_check else args.summary_copy,
+        use_installed=args.use_installed,
     )
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))

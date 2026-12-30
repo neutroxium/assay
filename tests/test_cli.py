@@ -497,3 +497,30 @@ def test_version_is_in_sync_everywhere():
     assert pyproject["name"] == "assay" and pyproject["scripts"] == {"assay": "assay.cli:main"}
     assert assay.__version__ == pyproject["version"] == cff[0] == "0.6.0" and len(cff) == 1
     assert "## [0.6.0] - 2026-12-12" in changelog
+
+
+def test_python_m_assay_entrypoint_runs_offline():
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join([str(repo / "src"), os.environ.get("PYTHONPATH", "")]),
+        HF_HUB_OFFLINE="1",
+        TRANSFORMERS_OFFLINE="1",
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    pr = subprocess.run(
+        [sys.executable, "-m", "assay", "doctor", "--json"],
+        capture_output=True,
+        text=True,
+        env=env,
+        encoding="utf-8",
+        timeout=60,
+    )
+    assert pr.returncode == 0, pr.stderr
+    data = json.loads(pr.stdout)
+    assert data["kind"] == "doctor" and data["ok"] is True

@@ -50,8 +50,9 @@ __all__ = [
 SAE_ACTIVATIONS: tuple[str, ...] = ("relu", "topk", "jumprelu")
 
 _PICKLE_SUFFIXES = (".bin", ".pt", ".pth", ".ckpt", ".pkl")
-_SAE_WEIGHT_CANDIDATES = ("sae_weights.safetensors", "params.safetensors", "model.safetensors")
+_SAE_WEIGHT_CANDIDATES = ("sae_weights.safetensors", "params.safetensors", "model.safetensors", "weights.safetensors")
 _SAE_CONFIG_CANDIDATES = ("cfg.json", "config.json")
+_SAE_SUBFOLDER_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 _W_ENC_KEYS = ("W_enc", "encoder.weight", "w_enc", "enc.weight")
 _B_ENC_KEYS = ("b_enc", "encoder.bias", "b_e", "enc.bias")
@@ -394,21 +395,40 @@ def _parse_activation_from_cfg(cfg: dict[str, Any], has_threshold: bool) -> tupl
     return "relu", None
 
 
+def _normalize_sae_subfolder(subfolder: str | os.PathLike[str] | None) -> str | None:
+    """Validate an optional relative POSIX subfolder path (e.g. ``layer_12/width_16k/canonical``)."""
+    if subfolder is None:
+        return None
+    raw = os.fspath(subfolder) if isinstance(subfolder, os.PathLike) else subfolder
+    check_text(raw, "SAE subfolder")
+    if len(raw) > 512:
+        raise ValueError("SAE subfolder exceeds 512 characters")
+    if raw != raw.strip() or any(ch in raw for ch in ("\\", ":", "?", "#")) or raw.startswith("/") or raw.endswith("/"):
+        raise ValueError(f"invalid SAE subfolder {raw!r}; expected a relative POSIX path like 'layer_12/width_16k'")
+    parts = raw.split("/")
+    for seg in parts:
+        if not seg or seg in (".", "..") or ".." in seg or _SAE_SUBFOLDER_SEG_RE.fullmatch(seg) is None:
+            raise ValueError(f"invalid SAE subfolder segment {seg!r} in {raw!r}")
+    return "/".join(parts)
+
+
 def _resolve_sae_files(
     source: str | os.PathLike[str],
     *,
+    subfolder: str | os.PathLike[str] | None = None,
     revision: str | None,
     cache_dir: str | None,
 ) -> tuple[Path, Path | None, str]:
     """Resolve ``(safetensors_path, optional_cfg_path, canonical_source)`` under Assay's security boundary."""
     src_str = os.fspath(source) if isinstance(source, os.PathLike) else source
     check_text(src_str, "SAE source")
+    clean_sub = _normalize_sae_subfolder(subfolder)
     if src_str.startswith(("\\\\", "//")):
         raise ValueError("UNC network paths are refused")
 
     if "://" in src_str:
         repo_id, rev, _ = normalize_model_source(src_str, revision=revision)
-        return _download_sae_from_hub(repo_id, rev, cache_dir)
+        return _download_sae_from_hub(repo_id, rev, cache_dir, subfolder=clean_sub)
 
     p = Path(src_str).expanduser()
     if p.suffix.lower() in _PICKLE_SUFFIXES:
@@ -421,6 +441,8 @@ def _resolve_sae_files(
 
     if exists:
         if p.is_file():
+            if clean_sub is not None:
+                raise ValueError("subfolder cannot be combined with a single .safetensors file path")
             if p.suffix.lower() != ".safetensors":
                 raise ValueError(f"unsupported SAE file {p.name!r}; expected a .safetensors file or directory")
             preflight_safetensors(p)
@@ -434,51 +456,76 @@ def _resolve_sae_files(
 
         if p.is_dir():
             resolved_dir, _, _ = normalize_model_source(str(p), revision=revision)
-            root = Path(resolved_dir)
-            entries = sorted(root.iterdir())
+            root = Path(resolved_dir).resolve()
+            if clean_sub is not None:
+                target_dir = (root / clean_sub).resolve()
+                if not target_dir.is_relative_to(root):
+                    raise ValueError(f"SAE subfolder {clean_sub!r} escapes directory {root}")
+                if not target_dir.is_dir():
+                    raise FileNotFoundError(f"SAE subfolder {clean_sub!r} not found in {root}")
+            else:
+                target_dir = root
+            entries = sorted(target_dir.iterdir())
             st_files = [fp for fp in entries if fp.suffix.lower() == ".safetensors"]
             if not st_files:
                 if any(fp.suffix.lower() in _PICKLE_SUFFIXES for fp in entries):
                     raise ValueError(
                         "refusing pickled SAE weights (.bin/.pt/.pth/.ckpt/.pkl); convert SAE to safetensors"
                     )
-                raise FileNotFoundError(f"SAE directory {root} contains no .safetensors weight file")
+                raise FileNotFoundError(f"SAE directory {target_dir} contains no .safetensors weight file")
             wts_p: Path | None = None
             for wname in _SAE_WEIGHT_CANDIDATES:
-                cand = root / wname
+                cand = target_dir / wname
                 if cand.exists():
                     wts_p = cand
                     break
             if wts_p is None:
                 if len(st_files) > 1:
                     raise ValueError(
-                        f"SAE directory {root} contains multiple .safetensors files ({[f.name for f in st_files]}); "
-                        "pass the exact .safetensors file path"
+                        f"SAE directory {target_dir} contains multiple .safetensors files "
+                        f"({[f.name for f in st_files]}); pass the exact .safetensors file path"
                     )
                 wts_p = st_files[0]
-            preflight_safetensors(wts_p)
+            wts_res = wts_p.resolve()
+            if not wts_res.is_relative_to(root):
+                raise ValueError(f"SAE weights file {wts_p.name!r} escapes directory {root}")
+            preflight_safetensors(wts_res)
             cfg_p = None
             for cname in _SAE_CONFIG_CANDIDATES:
-                cand = root / cname
+                cand = target_dir / cname
                 if cand.exists() or cand.is_symlink():
                     cfg_p = cand
                     break
-            return wts_p.resolve(), cfg_p.resolve() if cfg_p is not None else None, str(root)
+            cfg_res: Path | None = None
+            if cfg_p is not None:
+                cfg_res = cfg_p.resolve()
+                if not cfg_res.is_relative_to(root):
+                    raise ValueError(f"SAE config file {cfg_p.name!r} escapes directory {root}")
+            return wts_res, cfg_res, str(target_dir)
 
     # Not an existing local file or directory: enforce Assay's Hub/path allowlist
     repo_id, rev, _ = normalize_model_source(src_str, revision=revision)
-    return _download_sae_from_hub(repo_id, rev, cache_dir)
+    return _download_sae_from_hub(repo_id, rev, cache_dir, subfolder=clean_sub)
 
 
-def _download_sae_from_hub(repo_id: str, rev: str | None, cache_dir: str | None) -> tuple[Path, Path | None, str]:
+def _download_sae_from_hub(
+    repo_id: str,
+    rev: str | None,
+    cache_dir: str | None,
+    *,
+    subfolder: str | None = None,
+) -> tuple[Path, Path | None, str]:
     from huggingface_hub import hf_hub_download
 
     cdir = cache_dir or default_hub_cache()
+    dl_kw: dict[str, Any] = {"revision": rev, "cache_dir": cdir}
+    if subfolder is not None:
+        dl_kw["subfolder"] = subfolder
     wts_p: Path | None = None
     last_err: Exception | None = None
     for wname in _SAE_WEIGHT_CANDIDATES:
         try:
-            wts_p = Path(hf_hub_download(repo_id, wname, revision=rev, cache_dir=cdir))
+            wts_p = Path(hf_hub_download(repo_id, wname, **dl_kw))
             break
         except Exception as e:  # noqa: BLE001
             last_err = e
@@ -486,21 +533,23 @@ def _download_sae_from_hub(repo_id: str, rev: str | None, cache_dir: str | None)
                 continue
             raise
     if wts_p is None:
+        sub_note = f" (subfolder={subfolder!r})" if subfolder else ""
         raise ValueError(
-            f"SAE repo {repo_id!r} has none of {_SAE_WEIGHT_CANDIDATES}; refusing pickled SAE weights"
+            f"SAE repo {repo_id!r}{sub_note} has none of {_SAE_WEIGHT_CANDIDATES}; refusing pickled SAE weights"
         ) from last_err
     preflight_safetensors(wts_p)
 
     cfg_p: Path | None = None
     for cname in _SAE_CONFIG_CANDIDATES:
         try:
-            cfg_p = Path(hf_hub_download(repo_id, cname, revision=rev, cache_dir=cdir))
+            cfg_p = Path(hf_hub_download(repo_id, cname, **dl_kw))
             break
         except Exception as e:  # noqa: BLE001
             if any("EntryNotFound" in c.__name__ for c in type(e).__mro__):
                 continue
             raise
-    return wts_p, cfg_p, repo_id
+    canon_src = f"{repo_id}/{subfolder}" if subfolder else repo_id
+    return wts_p, cfg_p, canon_src
 
 
 def _normalize_sae_matrices(
@@ -687,13 +736,16 @@ def load_sae(
     layer: int | None = None,
     activation: str | None = None,
     k: int | None = None,
+    subfolder: str | os.PathLike[str] | None = None,
     revision: str | None = None,
     cache_dir: str | None = None,
     expected_sha256: str | None = None,
 ) -> SAEWeights:
     """Load an SAE in pure safetensors format under Assay's exact untrusted-source security boundary.
 
-    Enforces :func:`assay.core.model.normalize_model_source`, refuses pickled ``.bin``/``.pt`` files unconditionally,
+    Supports local files/directories and Hugging Face Hub repositories, including optional relative ``subfolder``
+    paths (e.g. Gemma-Scope / Qwen-Scope layouts) and pinned ``revision`` refs. Enforces
+    :func:`assay.core.model.normalize_model_source`, refuses pickled ``.bin``/``.pt`` files unconditionally,
     caps ``cfg.json``/``config.json`` at 2 MiB regular files, preflights the safetensors header against the 100 MiB
     limit, validates ``expected_sha256`` fail-closed before reading tensors, strictly validates architecture/dimensions/
     booleans, and binds canonical config + weight SHA-256 into ``config_sha256`` and ``provenance_sha256``.
@@ -708,7 +760,9 @@ def load_sae(
         if not _SHA256_HEX_RE.match(exp_sha):
             raise ValueError(f"expected_sha256 must be a 64-character hex SHA-256 digest, got {expected_sha256!r}")
 
-    wts_path, cfg_path, canon_src = _resolve_sae_files(source, revision=revision, cache_dir=cache_dir)
+    wts_path, cfg_path, canon_src = _resolve_sae_files(
+        source, subfolder=subfolder, revision=revision, cache_dir=cache_dir
+    )
     cfg = read_json(cfg_path, cfg_path.name) if cfg_path is not None else {}
 
     sha = file_sha256(wts_path)

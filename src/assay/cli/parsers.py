@@ -370,6 +370,8 @@ def _register_v06_parsers(sub: Any) -> None:
     ft.add_argument("--mode", choices=["lrh", "sae", "compare"], default="lrh", help="lrh (default), sae, or compare")
     ft.add_argument("--layer", type=_int_in(0, 100_000), default=None, help="target decoder layer (default: inferred from SAE cfg.json in sae mode, else 1)")
     ft.add_argument("--sae", metavar="PATH_OR_TINY", default=None, help="pure-safetensors SAE path/HF repo id, or 'tiny' for an offline synthetic SAE")
+    ft.add_argument("--sae-subfolder", metavar="PATH", default=None, help="optional relative subfolder inside --sae repo/directory (e.g. layer_12/width_16k)")
+    ft.add_argument("--sae-revision", metavar="REV", default=None, help="optional Hugging Face revision (branch, tag, or commit) for --sae")
     ft.add_argument("--feature-idx", type=_int_in(0, 10_000_000), default=0, help="SAE feature index to audit (--mode sae, default: 0)")
     ft.add_argument("--preset", choices=["factual_vs_math", "formal_vs_casual", "sentiment", "injection"], default=None, help="built-in contrastive preset (default: factual_vs_math)")
     ft.add_argument("--pos-file", metavar="PATH", default=None, help="positive prompts file, one per non-empty line")
