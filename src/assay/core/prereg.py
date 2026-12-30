@@ -66,6 +66,7 @@ PREREG_VERBS: tuple[str, ...] = (
     "features",
     "geometry",
     "hybrid",
+    "loop",
 )
 
 DETERMINISTIC_VERBS: frozenset[str] = frozenset({
@@ -589,6 +590,10 @@ def infer_result_kind(result: Mapping[str, Any]) -> str | None:
         k in result for k in ("donor_logit_gap_recovery", "lane_entries")
     ):
         return "hybrid"
+    if "loop_mode" in result and any(
+        k in result for k in ("pass_metrics", "dose_entries")
+    ):
+        return "loop"
     return None
 
 
@@ -606,6 +611,8 @@ _STOCHASTIC_MODES: frozenset[str] = frozenset({
     "contrastive",
     "state_transfer",
     "lanes",
+    "persistence",
+    "geometry",
 })
 
 
@@ -631,6 +638,7 @@ _VERB_MODE_KEYS: dict[str, str] = {
     "trajectory": "trajectory_mode",
     "scan": "scan_mode",
     "hybrid": "hybrid_mode",
+    "loop": "loop_mode",
 }
 
 
@@ -638,7 +646,7 @@ def _extract_mode(result: Mapping[str, Any], verb: str | None = None) -> str | N
     ordered_keys: list[str] = []
     if verb in _VERB_MODE_KEYS:
         ordered_keys.append(_VERB_MODE_KEYS[verb])
-    for k in ("patch_mode", "features_mode", "geometry_mode", "hybrid_mode", "trajectory_mode", "scan_mode", "mode"):
+    for k in ("patch_mode", "features_mode", "geometry_mode", "hybrid_mode", "loop_mode", "trajectory_mode", "scan_mode", "mode"):
         if k not in ordered_keys:
             ordered_keys.append(k)
     for k in ordered_keys:
@@ -848,6 +856,18 @@ def _extract_n_controls(result: Mapping[str, Any], verb: str) -> int | None:
             if isinstance(result.get(list_k), list):
                 counts_hy.append(len(result[list_k]))
         return min(counts_hy) if counts_hy else None
+    if verb == "loop":
+        counts_lp: list[int] = []
+        if _is_clean_int(result.get("n_controls")):
+            counts_lp.append(int(result["n_controls"]))
+        if isinstance(result.get("control_final_kls"), list):
+            counts_lp.append(len(result["control_final_kls"]))
+        de_list = result.get("dose_entries")
+        if isinstance(de_list, list) and de_list:
+            for de in de_list:
+                if isinstance(de, Mapping) and isinstance(de.get("control_lorentz_gains"), list):
+                    counts_lp.append(len(de["control_lorentz_gains"]))
+        return min(counts_lp) if counts_lp else None
     if verb == "ablate":
         counts_ab: list[int] = []
         if _is_clean_int(result.get("n_controls")):

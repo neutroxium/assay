@@ -15,6 +15,15 @@ def _load_hybrid(args: argparse.Namespace):
     return _load(args)
 
 
+def _load_looped(args: argparse.Namespace):
+    if args.tiny:
+        from assay.core.testing import tiny_looped_model
+
+        steps = args.loop_steps if args.loop_steps is not None else 3
+        return tiny_looped_model(seed=args.seed, total_ut_steps=steps)
+    return _load(args)
+
+
 def _cmd_hybrid(args: argparse.Namespace) -> int:
     from assay.analysis import hybrid as HY
 
@@ -89,6 +98,74 @@ def _cmd_hybrid(args: argparse.Namespace) -> int:
         lines.append(
             f"  lane {le.lane}: nec_KL={le.necessity_kl:.4g}  nec_flip={le.necessity_flip_rate:.1%}  "
             f"suf_ret={le.sufficiency_retention:+.4f}  suf_top1={le.sufficiency_top1_agree:.1%}"
+        )
+    lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+    _emit(args, r, "\n".join(lines))
+    return 0 if r.restored else 1
+
+
+def _cmd_loop(args: argparse.Namespace) -> int:
+    from assay.analysis import looped as LP
+
+    mode = args.mode.replace("-", "_")
+    prompts = [t for t in (args.text or []) if t.strip()] or None
+    h = _load_looped(args)
+    layer = int(args.layer)
+    if not 0 <= layer < h.n_layers:
+        raise CLIError(f"--layer {layer} out of range [0, {h.n_layers})")
+    neuron = int(args.neuron)
+    if not 0 <= neuron < h.d_mlp:
+        raise CLIError(f"--neuron {neuron} out of range [0, {h.d_mlp})")
+    direction = h.adapter.w_down(layer)[:, neuron].detach().float().cpu()
+    lbl = f"{h.name} (random weights)" if args.tiny else _model_label(args, h)
+
+    if mode == "persistence":
+        if args.doses:
+            raise CLIError("--doses is only valid with --mode geometry")
+        dose = float(args.dose)
+        if dose == 0.0:
+            raise CLIError("--dose must be non-zero")
+        iv = LP.LoopVisitIntervention(pass_idx=args.pass_idx, layer_idx=layer, direction=direction, dose=dose)
+        r = LP.audit_loop_persistence(
+            h, iv, prompts=prompts, loop_steps=args.loop_steps, n_controls=args.n_controls, seed=args.seed,
+        )
+        lines = [
+            f"Looped persistence audit on {lbl} (inject=(pass={r.inject_pass}, layer={r.inject_layer}, "
+            f"rem_vis={r.inject_rem_vis}), {r.loop_steps} passes, {r.n_controls} Haar controls):",
+            f"  causality_barrier_ok={r.causality_barrier_ok} (max_pre_l2={r.max_pre_visit_l2:.3g})  restored={r.restored}",
+            f"  final KL={r.final_kl:.4g} (holm={_f(r.p_final_kl_holm, '.3g')})  "
+            f"logit_shift={r.final_logit_shift:.4g} (holm={_f(r.p_final_logit_shift_holm, '.3g')})  "
+            f"cos_ret={r.final_cosine_retention:+.4f} (holm={_f(r.p_final_cosine_holm, '.3g')})",
+        ]
+        for pm in r.pass_metrics:
+            lines.append(
+                f"  pass {pm.pass_idx} (rem_vis={pm.rem_vis}): KL={pm.kl:.4g}  shift={pm.logit_shift:.4g}  "
+                f"||dr||={pm.resid_l2:.4g}  ret={pm.norm_retention:.3f}  cos={pm.cosine_retention:+.3f}"
+            )
+        lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+        _emit(args, r, "\n".join(lines))
+        return 0 if (r.restored and r.causality_barrier_ok) else 1
+
+    # geometry mode
+    doses = _floats(args.doses, "--doses") if args.doses else (0.5, 1.0, 2.0)
+    if any(d <= 0.0 for d in doses):
+        raise CLIError("--doses values must be > 0")
+    r = LP.compare_loop_steering_geometries(
+        h, direction, prompts=prompts, visit=(args.pass_idx, layer), doses=doses,
+        loop_steps=args.loop_steps, n_controls=args.n_controls, seed=args.seed,
+    )
+    lines = [
+        f"Looped steering geometry comparison on {lbl} (visit=(pass={r.visit_pass}, layer={r.visit_layer}), "
+        f"rem_vis={r.visit_rem_vis}, {r.n_controls} Haar controls):",
+        f"  Lorentz Pareto-dominates: {r.lorentz_dominates_count}/{len(r.dose_entries)} doses  "
+        f"(mean eff: Lorentz={r.mean_lorentz_efficiency:+.3g} vs Euclidean={r.mean_euclidean_efficiency:+.3g})  "
+        f"restored={r.restored}",
+    ]
+    for de in r.dose_entries:
+        lines.append(
+            f"  dose={de.dose:g} (||d||={de.matched_delta_norm:.3g}): "
+            f"Lorentz gain={de.lorentz_target_gain:+.4f} KL={de.lorentz_collateral_kl:.4g} (holm={_f(de.p_lorentz_gain_holm, '.3g')}) | "
+            f"Euclidean gain={de.euclidean_target_gain:+.4f} KL={de.euclidean_collateral_kl:.4g} (holm={_f(de.p_euclidean_gain_holm, '.3g')})"
         )
     lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
     _emit(args, r, "\n".join(lines))

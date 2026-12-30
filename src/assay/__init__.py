@@ -197,6 +197,18 @@ _EXPORTS: dict[str, str] = {
     "LaneEntry": "assay.analysis.hybrid",
     "ResidualLanesAuditResult": "assay.analysis.hybrid",
     "audit_residual_lanes": "assay.analysis.hybrid",
+    # looped / recurrent-depth auditing
+    "LoopVisitEntry": "assay.analysis.looped",
+    "LoopVisitTrace": "assay.analysis.looped",
+    "record_loop_visits": "assay.analysis.looped",
+    "LoopVisitIntervention": "assay.analysis.looped",
+    "LoopPassPersistenceEntry": "assay.analysis.looped",
+    "LoopPersistenceResult": "assay.analysis.looped",
+    "audit_loop_persistence": "assay.analysis.looped",
+    "lorentz_boost_residual": "assay.analysis.looped",
+    "GeometryDoseEntry": "assay.analysis.looped",
+    "LoopGeometryComparisonResult": "assay.analysis.looped",
+    "compare_loop_steering_geometries": "assay.analysis.looped",
     # reporting and run comparison
     "render_markdown_report": "assay.analysis.report",
     "render_html_report": "assay.analysis.report",
@@ -245,6 +257,9 @@ __all__ = [
     "splice_recurrent_state", "StateDeltaResult", "isolate_state_delta", "PlaceboScaleEntry",
     "StateTransferAuditResult", "audit_state_transfer", "LaneEntry", "ResidualLanesAuditResult",
     "audit_residual_lanes",
+    "LoopVisitEntry", "LoopVisitTrace", "record_loop_visits", "LoopVisitIntervention",
+    "LoopPassPersistenceEntry", "LoopPersistenceResult", "audit_loop_persistence", "lorentz_boost_residual",
+    "GeometryDoseEntry", "LoopGeometryComparisonResult", "compare_loop_steering_geometries",
     "render_markdown_report", "render_html_report", "compare_runs", "RunComparison",
 ]
 
@@ -313,6 +328,19 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
         find_coupled_pairs,
         measure_pair_synergy,
         split_shared_vs_specific,
+    )
+    from assay.analysis.looped import (
+        GeometryDoseEntry,
+        LoopGeometryComparisonResult,
+        LoopPassPersistenceEntry,
+        LoopPersistenceResult,
+        LoopVisitEntry,
+        LoopVisitIntervention,
+        LoopVisitTrace,
+        audit_loop_persistence,
+        compare_loop_steering_geometries,
+        lorentz_boost_residual,
+        record_loop_visits,
     )
     from assay.analysis.oscilloscope import inspect_neuron_oscilloscope
     from assay.analysis.patching import (

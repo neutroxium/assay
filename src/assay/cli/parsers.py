@@ -468,6 +468,28 @@ def _register_v07_parsers(sub: Any) -> None:
     _add_model_flags(hy)
     hy.set_defaults(func=_resolve_cmd("_cmd_hybrid"))
 
+    lp = sub.add_parser(
+        "loop",
+        help="looped / recurrent-depth visit persistence and Euclidean vs Lorentz-boost steering geometry",
+    )
+    lp.add_argument(
+        "--mode",
+        choices=["persistence", "geometry"],
+        default="persistence",
+        help="persistence (default) or geometry",
+    )
+    lp.add_argument("--pass-idx", type=_int_in(0, 1024), default=0, help="recurrent pass index for injection (default 0)")
+    lp.add_argument("--layer", type=_int_in(0, 100_000), default=0, help="physical decoder layer index (default 0)")
+    lp.add_argument("--neuron", type=_int_in(0, 1_000_000), default=0, help="MLP down_proj column index defining direction (default 0)")
+    lp.add_argument("--dose", type=_finite_float, default=1.0, help="residual-unit injection dose for --mode persistence (default 1.0)")
+    lp.add_argument("--doses", default=None, help='comma-separated rapidities for --mode geometry (default "0.5,1.0,2.0")')
+    lp.add_argument("--loop-steps", type=_int_in(1, 1024), default=None, help="override recurrent loop steps (default: model total_ut_steps)")
+    lp.add_argument("--text", action="append", help="prompt passage (repeatable)")
+    lp.add_argument("--n-controls", type=_int_in(1, 10_000), default=19, help="matched Haar-orthogonal controls (default 19)")
+    lp.add_argument("--seed", type=int, default=0)
+    _add_model_flags(lp)
+    lp.set_defaults(func=_resolve_cmd("_cmd_loop"))
+
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level ``assay`` CLI parser."""

@@ -85,6 +85,7 @@ from .commands_v06 import (
 )
 from .commands_v07 import (
     _cmd_hybrid,
+    _cmd_loop,
 )
 from .common import (
     DEFAULT_MODEL,
@@ -127,6 +128,7 @@ _NUMERIC_FLAGS = (
     "--value",
     "--scale",
     "--dose",
+    "--doses",
     "--recipe-dose",
     "--strength",
     "--ridge-alpha",
@@ -231,6 +233,7 @@ _INTERNAL_COMPAT = (
     _cmd_hybrid,
     _cmd_info,
     _cmd_interactions,
+    _cmd_loop,
     _cmd_oscilloscope,
     _cmd_patch,
     _cmd_phase,

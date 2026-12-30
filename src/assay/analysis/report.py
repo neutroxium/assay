@@ -46,6 +46,7 @@ REPORT_KINDS: tuple[str, ...] = (
     "features",
     "geometry",
     "hybrid",
+    "loop",
     "compare",
 )
 
@@ -1199,6 +1200,68 @@ def _render_hybrid_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -
     ]
 
 
+def _render_loop_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
+    lmode = d.get("loop_mode")
+    if lmode not in ("persistence", "geometry"):
+        raise ValueError(f"malformed report payload: invalid or missing loop_mode {lmode!r}")
+    lines.append(
+        f"- **Model:** {ctx.code(d.get('model'))} | **Mode:** {ctx.code(lmode)} | "
+        f"**Passes:** {ctx.fmt(d.get('loop_steps'))} | **Controls:** {ctx.fmt(d.get('n_controls'))} | "
+        f"**Restored:** {ctx.fmt(d.get('restored'))}"
+    )
+    if lmode == "persistence":
+        pms = _as_list_of_maps(d, "pass_metrics", required=True)
+        lines += [
+            f"- **Injection visit:** pass={ctx.fmt(d.get('inject_pass'))}, layer={ctx.fmt(d.get('inject_layer'))}, "
+            f"rem_vis={ctx.fmt(d.get('inject_rem_vis'))} | **Causality barrier:** {ctx.fmt(d.get('causality_barrier_ok'))} "
+            f"(max pre L2={ctx.fmt(d.get('max_pre_visit_l2'))})",
+            "",
+            "## Final-Pass Persistence vs Haar-Orthogonal Nulls",
+            "",
+            ctx.table(
+                ["Metric", "Value", "95% CI", "Rank", "raw p", "p_Holm"],
+                [
+                    ["Final KL", d.get("final_kl"), _fmt_ci(ctx, d.get("final_kl_ci_95"), "final_kl_ci_95"),
+                     d.get("rank_final_kl"), d.get("p_final_kl"), d.get("p_final_kl_holm")],
+                    ["Logit shift", d.get("final_logit_shift"), _fmt_ci(ctx, d.get("final_logit_shift_ci_95"), "final_logit_shift_ci_95"),
+                     d.get("rank_final_logit_shift"), d.get("p_final_logit_shift"), d.get("p_final_logit_shift_holm")],
+                    ["Residual L2", d.get("final_resid_l2"), _fmt_ci(ctx, d.get("final_resid_l2_ci_95"), "final_resid_l2_ci_95"),
+                     d.get("rank_final_resid_l2"), d.get("p_final_resid_l2"), d.get("p_final_resid_l2_holm")],
+                    ["Cosine retention", d.get("final_cosine_retention"), _fmt_ci(ctx, d.get("final_cosine_retention_ci_95"), "final_cosine_retention_ci_95"),
+                     d.get("rank_final_cosine"), d.get("p_final_cosine"), d.get("p_final_cosine_holm")],
+                ],
+            ),
+            "",
+            "## Per-Pass Persistence Trajectory",
+            "",
+            ctx.table(
+                ["Pass", "Rem vis", "KL", "Logit shift", "||dr||", "Norm retention", "Cosine retention"],
+                [[pm.get("pass_idx"), pm.get("rem_vis"), pm.get("kl"), pm.get("logit_shift"),
+                  pm.get("resid_l2"), pm.get("norm_retention"), pm.get("cosine_retention")] for pm in pms],
+            ),
+        ]
+        return
+
+    entries = _as_list_of_maps(d, "dose_entries", required=True)
+    lines += [
+        f"- **Visit:** pass={ctx.fmt(d.get('visit_pass'))}, layer={ctx.fmt(d.get('visit_layer'))}, "
+        f"rem_vis={ctx.fmt(d.get('visit_rem_vis'))} | **Lorentz Pareto wins:** "
+        f"{ctx.fmt(d.get('lorentz_dominates_count'))}/{len(entries)}",
+        "",
+        "## Euclidean vs Norm-Preserving Lorentz-Boost Pareto Frontier",
+        "",
+        ctx.table(
+            ["Dose", "Matched ||d||", "Lorentz gain", "Lorentz KL", "p_Lor (Holm)", "Euclidean gain", "Euclidean KL", "p_Euc (Holm)", "Lorentz wins"],
+            [
+                [e.get("dose"), e.get("matched_delta_norm"), e.get("lorentz_target_gain"), e.get("lorentz_collateral_kl"),
+                 e.get("p_lorentz_gain_holm"), e.get("euclidean_target_gain"), e.get("euclidean_collateral_kl"),
+                 e.get("p_euclidean_gain_holm"), e.get("lorentz_pareto_dominates")]
+                for e in entries
+            ],
+        ),
+    ]
+
+
 def _render_compare_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     la = d.get("label_a", "A")
     lb = d.get("label_b", "B")
@@ -1317,6 +1380,8 @@ def _render_markdown_impl(
         _render_geometry_md(ctx, data, lines)
     elif kind == "hybrid":
         _render_hybrid_md(ctx, data, lines)
+    elif kind == "loop":
+        _render_loop_md(ctx, data, lines)
     elif kind == "compare":
         _render_compare_md(ctx, data, lines)
     elif utility_kind == "info":

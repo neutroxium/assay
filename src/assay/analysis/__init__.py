@@ -84,6 +84,17 @@ _EXPORTS = {
     "LaneEntry": "hybrid",
     "ResidualLanesAuditResult": "hybrid",
     "audit_residual_lanes": "hybrid",
+    "LoopVisitEntry": "looped",
+    "LoopVisitTrace": "looped",
+    "record_loop_visits": "looped",
+    "LoopVisitIntervention": "looped",
+    "LoopPassPersistenceEntry": "looped",
+    "LoopPersistenceResult": "looped",
+    "audit_loop_persistence": "looped",
+    "lorentz_boost_residual": "looped",
+    "GeometryDoseEntry": "looped",
+    "LoopGeometryComparisonResult": "looped",
+    "compare_loop_steering_geometries": "looped",
 }
 
 __all__ = list(_EXPORTS)

@@ -337,6 +337,8 @@ def test_prereg_all_14_verbs_pass_end_to_end_via_cli(capsys, tmp_path: Path):
          ["--n-controls", "1", "--seed", "0"]),
         ("hybrid", ["hybrid", "--tiny", "--mode", "state-transfer", "--n-controls", "1", "--seed", "0"],
          ["--mode", "state_transfer", "--n-controls", "1", "--seed", "0"]),
+        ("loop", ["loop", "--tiny", "--mode", "persistence", "--n-controls", "1", "--seed", "0"],
+         ["--mode", "persistence", "--n-controls", "1", "--seed", "0"]),
     ]
     assert {v for v, _, _ in cases} == set(PREREG_VERBS)
 
@@ -356,6 +358,9 @@ def test_prereg_all_14_verbs_pass_end_to_end_via_cli(capsys, tmp_path: Path):
                                       "--feature-idx", "0", "--n-controls", "1", "--n-mixtures", "1", "--seed", "0"],
          ["--mode", "sae", "--n-controls", "1", "--seed", "0"]),
         ("geometry_spectrum", "geometry", ["geometry", "--tiny", "--mode", "spectrum"], ["--mode", "spectrum"]),
+        ("loop_geometry", "loop", ["loop", "--tiny", "--mode", "geometry", "--doses", "0.5,1.0",
+                                   "--n-controls", "1", "--seed", "0"],
+         ["--mode", "geometry", "--n-controls", "1", "--seed", "0"]),
     ]
 
     for tag, verb, run_argv, pre_extra in [(v, v, a, e) for v, a, e in cases] + extra_cases:

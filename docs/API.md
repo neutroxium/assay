@@ -331,6 +331,22 @@ All symbols exported in `assay.__all__`, grouped by their defining module.
 | `ResidualLanesAuditResult` | class | Null-calibrated multi-lane residual-stream (`hc_count > 1`) sufficiency and necessity audit result. |
 | `audit_residual_lanes` | function | Audit multi-lane residual streams (`hc_count > 1`) for lane necessity and sufficiency against matched nulls. |
 
+### Looped / recurrent-depth auditing (`assay.analysis.looped`)
+
+| Symbol | Kind | Summary |
+|---|---|---|
+| `LoopVisitEntry` | class | Hidden-state capture at one `(pass_idx, layer_idx)` visit with remaining visits `rem_vis` to readout. |
+| `LoopVisitTrace` | class | Visit-indexed hidden-state trace across all recurrent passes and physical decoder layers. |
+| `record_loop_visits` | function | Capture visit-indexed `(pass_idx, layer_idx, rem_vis)` hidden states across all recurrent passes. |
+| `LoopVisitIntervention` | class | Single-visit residual-stream intervention at `(pass_idx, layer_idx)` with direction and dose. |
+| `LoopPassPersistenceEntry` | class | Per-pass persistence metrics (`kl`, `logit_shift`, `resid_l2`, `norm_retention`, `cosine_retention`). |
+| `LoopPersistenceResult` | class | Null-calibrated causal intervention persistence across recurrent passes vs matched Haar-orthogonal nulls. |
+| `audit_loop_persistence` | function | Audit causal persistence of a single-visit injection across passes with pre-visit causality barrier and nulls. |
+| `lorentz_boost_residual` | function | Exact norm-preserving `SO+(1, d)` Lorentz/Mobius boost of residual vectors along a unit direction. |
+| `GeometryDoseEntry` | class | Matched-L2-norm Pareto comparison of Euclidean additive vs Lorentz-boost steering at one dose. |
+| `LoopGeometryComparisonResult` | class | Null-calibrated Pareto comparison of Euclidean additive vs norm-preserving Lorentz-boost steering across doses. |
+| `compare_loop_steering_geometries` | function | Compare Euclidean additive vs norm-preserving Lorentz-boost steering against Haar-orthogonal controls across doses. |
+
 ### Markdown & HTML5 reporting (`assay.analysis.report`)
 
 | Symbol | Kind | Summary |
