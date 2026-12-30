@@ -1096,7 +1096,14 @@ def audit_recipe(
         entry_notes.append(f"The recipe repeats a neuron; duplicate terms were merged by summing their doses "
                            f"({recipe.canonical_str}) so every axis audits the same edit.")
     for t in recipe.terms:
-        if not (0 <= t.layer < h.n_layers and 0 <= t.neuron < h.d_mlp):
+        if not (0 <= t.layer < h.n_layers):
+            raise IndexError(f"recipe term {t.to_compact_str()} out of range (n_layers={h.n_layers})")
+        if not h.adapter.has_dense_mlp(t.layer):
+            raise ValueError(
+                f"layer {t.layer} of {h.name!r} is not a dense MLP (e.g. routed MoE block); "
+                "dense recipe auditing only supports dense MLPs — use assay.analysis.moe (assay moe)"
+            )
+        if not (0 <= t.neuron < h.d_mlp):
             raise IndexError(f"recipe term {t.to_compact_str()} out of range (n_layers={h.n_layers}, d_mlp={h.d_mlp})")
     prompts = [prompts] if isinstance(prompts, str) else list(prompts)
     prompts = [p for p in prompts if isinstance(p, str) and p.strip()]

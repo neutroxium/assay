@@ -412,6 +412,27 @@ def _normalize_sae_subfolder(subfolder: str | os.PathLike[str] | None) -> str | 
     return "/".join(parts)
 
 
+def _hf_cache_blobs_dir(root: Path) -> Path | None:
+    """If ``root`` is (or lies inside) a local HF Hub ``.../snapshots/<rev>`` directory, return its sibling ``blobs`` dir."""
+    resolved = root.resolve()
+    for cand in (resolved, *resolved.parents):
+        parent = cand.parent
+        if parent.name == "snapshots" and cand.name not in ("", ".", ".."):
+            blobs_dir = (parent.parent / "blobs").resolve()
+            if blobs_dir.is_dir():
+                return blobs_dir
+            return None
+    return None
+
+
+def _is_within_sae_roots(raw_file: Path, resolved_file: Path, root: Path, blobs_dir: Path | None) -> bool:
+    if resolved_file.is_relative_to(root):
+        return True
+    if blobs_dir is not None and raw_file.is_symlink() and resolved_file.is_relative_to(blobs_dir):
+        return True
+    return False
+
+
 def _resolve_sae_files(
     source: str | os.PathLike[str],
     *,
@@ -457,6 +478,7 @@ def _resolve_sae_files(
         if p.is_dir():
             resolved_dir, _, _ = normalize_model_source(str(p), revision=revision)
             root = Path(resolved_dir).resolve()
+            blobs_dir = _hf_cache_blobs_dir(root)
             if clean_sub is not None:
                 target_dir = (root / clean_sub).resolve()
                 if not target_dir.is_relative_to(root):
@@ -487,7 +509,7 @@ def _resolve_sae_files(
                     )
                 wts_p = st_files[0]
             wts_res = wts_p.resolve()
-            if not wts_res.is_relative_to(root):
+            if not _is_within_sae_roots(wts_p, wts_res, root, blobs_dir):
                 raise ValueError(f"SAE weights file {wts_p.name!r} escapes directory {root}")
             preflight_safetensors(wts_res)
             cfg_p = None
@@ -499,7 +521,7 @@ def _resolve_sae_files(
             cfg_res: Path | None = None
             if cfg_p is not None:
                 cfg_res = cfg_p.resolve()
-                if not cfg_res.is_relative_to(root):
+                if not _is_within_sae_roots(cfg_p, cfg_res, root, blobs_dir):
                     raise ValueError(f"SAE config file {cfg_p.name!r} escapes directory {root}")
             return wts_res, cfg_res, str(target_dir)
 

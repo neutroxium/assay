@@ -267,9 +267,9 @@ All invariants below are enforced by automated offline tests in `tests/`:
 | `gemma3` | `gemma3`, `gemma3_text` | `tiny_model("gemma3")` | post-MLP norm |
 | `gpt2` | `gpt2` | `tiny_model("gpt2")` | `Conv1D` weights; non-gated MLP |
 | `gpt_neox` | `gpt_neox` (Pythia) | `tiny_model("gpt_neox")` | non-gated MLP; parallel residual |
-| `ouro` | `ouro` (looped transformer) | `tiny_looped_model()` | recurrent `total_ut_steps > 1`; `assay loop` & `transplant --ut-step` |
-| `hybrid` | `hybrid` (linear-recurrent + sparse attn) | `tiny_hybrid_model()` | FP32 recurrent state splicing & multi-lane (`hc_count=4`) via `assay hybrid` |
-| `moe` | `moe`, `qwen2_moe`, `qwen3_moe`, `mixtral`, `olmoe`, `deepseek_v2`/`v3` | `tiny_moe_model()` | top-k routed MoE diagnostics, router logit lens, and expert knockout via `assay moe` |
+| `ouro` | `ouro` (looped transformer) | `tiny_looped_model()` | native recurrent-depth (`total_ut_steps > 1`) or wrapper-looped blocks; `assay loop` & `transplant --ut-step` |
+| `hybrid` | `hybrid` (linear-recurrent + sparse attn); plus HF `qwen3_5`, `jamba`, `falcon_h1` caches | `tiny_hybrid_model()` | recurrent-state splicing (`HybridRecurrentCache`, HF `DynamicCache` with `LinearAttentionLayer`, legacy `ssm_states`) & multi-lane (`hc_count >= 2` with `lane_gate` modules) via `assay hybrid` |
+| `moe` | `moe`, `qwen2_moe`, `qwen3_moe`, `mixtral`, `olmoe`, `deepseek_v2`/`v3` | `tiny_moe_model()` | top-k routed MoE diagnostics & knockout across both `nn.ModuleList` and `transformers >= 5.2` packed 3D-tensor `Experts` via `assay moe` |
 
 Dense recipe strings (`assay audit`, `parse_recipe`) reject routed expert terms (`L0E2N3`) explicitly; use `assay moe` for routed Mixture-of-Experts auditing.
 

@@ -728,8 +728,8 @@ def tiny_hybrid_model(
             h_mid = h_in + mix_out
             mlp_out = self.mlp(self.post_attention_layernorm(h_mid))
             delta = mix_out + mlp_out
-            mix_m = self.lane_mix_weight.to(dtype=gated.dtype)
-            mixed_lanes = torch.einsum("ij,btjd->btid", mix_m, gated)
+            mix_m = self.lane_mix_weight.to(dtype=lanes.dtype)
+            mixed_lanes = torch.einsum("ij,btjd->btid", mix_m, lanes)
             write_w = torch.sigmoid(self.lane_write_scale).to(dtype=gated.dtype)
             lanes_next = mixed_lanes + write_w[None, None, :, None] * delta[:, :, None, :]
             h_out = torch.einsum("c,btcd->btd", read_w, lanes_next)

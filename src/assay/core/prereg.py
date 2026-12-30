@@ -879,13 +879,25 @@ def _extract_n_controls(result: Mapping[str, Any], verb: str) -> int | None:
     if verb == "moe":
         if eff_mode == "routing":
             return 0
-        counts_mo: list[int] = []
-        if _is_clean_int(result.get("n_controls")):
-            counts_mo.append(int(result["n_controls"]))
-        for list_k in ("control_random_kls", "control_freq_kls"):
-            if isinstance(result.get(list_k), list):
-                counts_mo.append(len(result[list_k]))
-        return min(counts_mo) if counts_mo else None
+        req = result.get("n_controls")
+        if not _is_clean_int(req):
+            return None
+        req_i = int(req)
+        rand_kls = result.get("control_random_kls")
+        if isinstance(rand_kls, list):
+            # Cap attainable random-control floor at the finite combinatorial pool C(E, k) - 1 so
+            # pre-registered runs do not falsely fail on finite or data-dependent frequency pools,
+            # while still rejecting truncated/spoofed control lists when the pool was large enough.
+            n_exp = result.get("num_experts")
+            tgt = result.get("target_experts")
+            if _is_clean_int(n_exp) and isinstance(tgt, list) and 0 < len(tgt) < int(n_exp):
+                pool_cap = math.comb(int(n_exp), len(tgt)) - 1
+                expected_rand = min(req_i, pool_cap)
+                if len(rand_kls) < expected_rand:
+                    return len(rand_kls)
+            elif len(rand_kls) < req_i:
+                return len(rand_kls)
+        return req_i
     if verb == "ablate":
         counts_ab: list[int] = []
         if _is_clean_int(result.get("n_controls")):

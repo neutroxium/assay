@@ -1348,3 +1348,35 @@ def test_v07_hybrid_loop_and_moe_workbench_end_to_end(shared):
         assert parsed["loop_geometry"]["kind"] == "loop" and parsed["loop_geometry"]["hasSvg"]
         assert parsed["moe_routing"]["kind"] == "moe" and parsed["moe_routing"]["hasSvg"]
         assert parsed["moe_knockout"]["kind"] == "moe" and parsed["moe_knockout"]["hasSvg"]
+
+
+def test_tiny_workbench_cache_key_respects_seed_for_moe_hybrid_and_loop(shared, capsys):
+    """B4: Tiny workbench fixtures whose weights depend on seed reload on seed changes and match CLI output."""
+    # 1. MoE routing seed=0 vs seed=1
+    m0 = finished(shared, "moe", {"tiny": True, "mode": "routing", "seed": 0})
+    m1 = finished(shared, "moe", {"tiny": True, "mode": "routing", "seed": 1})
+    assert m0["status"] == "done" and m1["status"] == "done"
+    assert m0["result"]["model"] == "tiny-moe-s0" and m1["result"]["model"] == "tiny-moe-s1"
+    assert m0["result"]["mean_normalized_entropy"] != m1["result"]["mean_normalized_entropy"]
+    assert cli.main(["moe", "--mode", "routing", "--tiny", "--seed", "1", "--json"]) == 0
+    assert strict(capsys.readouterr().out) == m1["result"]
+
+    # 2. Hybrid state-transfer seed=0 vs seed=1
+    h0 = finished(shared, "hybrid", {"tiny": True, "mode": "state-transfer", "n_controls": 2, "seed": 0})
+    h1 = finished(shared, "hybrid", {"tiny": True, "mode": "state-transfer", "n_controls": 2, "seed": 1})
+    assert h0["status"] == "done" and h1["status"] == "done"
+    assert h0["result"]["model"] == "tiny-hybrid-s0" and h1["result"]["model"] == "tiny-hybrid-s1"
+    assert h0["result"]["donor_logit_gap_recovery"] != h1["result"]["donor_logit_gap_recovery"]
+    assert cli.main(["hybrid", "--mode", "state-transfer", "--tiny", "--n-controls", "2", "--seed", "1", "--json"]) == 0
+    assert strict(capsys.readouterr().out) == h1["result"]
+
+    # 3. Looped persistence seed=0 vs seed=1
+    l0 = finished(shared, "loop", {"tiny": True, "mode": "persistence", "pass_idx": 1, "layer": 0, "n_controls": 2, "seed": 0})
+    l1 = finished(shared, "loop", {"tiny": True, "mode": "persistence", "pass_idx": 1, "layer": 0, "n_controls": 2, "seed": 1})
+    assert l0["status"] == "done" and l1["status"] == "done"
+    assert l0["result"]["model"] == "tiny-ouro-s0" and l1["result"]["model"] == "tiny-ouro-s1"
+    assert l0["result"]["final_kl"] != l1["result"]["final_kl"]
+    assert cli.main([
+        "loop", "--mode", "persistence", "--tiny", "--pass-idx", "1", "--layer", "0", "--n-controls", "2", "--seed", "1", "--json"
+    ]) == 0
+    assert strict(capsys.readouterr().out) == l1["result"]

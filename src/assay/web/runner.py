@@ -542,9 +542,10 @@ def _folder_signature(source: Any) -> tuple:
 
 def _cache_key(ns: argparse.Namespace, kind: str) -> tuple:
     if ns.tiny:
+        seed = getattr(ns, "seed", None)
         if kind == "single_looped":
-            return (kind, "tiny", getattr(ns, "loop_steps", None))
-        return (kind, "tiny")
+            return (kind, "tiny", seed, getattr(ns, "loop_steps", None))
+        return (kind, "tiny", seed)
     names = ["model", "revision", "tokenizer", "family", "adapter", "adapter_revision", "dtype", "device",
              "trust_remote_code", "allow_pickle"]
     if kind == "pair":

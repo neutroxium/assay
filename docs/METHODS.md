@@ -13,7 +13,10 @@ authoritative. Every definition below names the function that implements it, and
 
 **Neuron references and recipes.** `L16 N570 +` names layer 16, neuron 570, positive pole. `L16 N570 +1.3` adds a
 signed dose. A recipe is one or more such terms (`"L13N7956-1.0 L14N8949+1.0"`), or a local Neuronary-style JSON file.
-Only dense MLPs are supported. A routed-MoE reference (`L0E2N3`) is rejected with an error.
+Dense neuron recipes (`audit_recipe`, `parse_recipe`, `verify`) apply only to dense MLPs: routed-MoE syntax (`L0E2N3`)
+and routed MoE layers are rejected explicitly with `ValueError`. For routed Mixture-of-Experts diagnostics and causal
+expert knockout across both legacy `nn.ModuleList` experts and `transformers >= 5.2` packed 3D-tensor `Experts` modules,
+use `assay moe` (Section 18).
 
 **Dose units.** An `add` dose `d` on neuron `n` of layer `L` adds `d * s_n` to `a[n]`, where
 `s_n = residual_unit(h, L) / ||W_down[:, n]||`. `residual_unit` is the median token L2 norm of the residual stream after
@@ -512,6 +515,105 @@ rotation from genuine late computation.
   ridge regression (automatically choosing the primal `d x d` or dual `N x N` solver, verified to agree to `< 1e-11` in
   float64), then evaluates held-out KL reduction `KL(P_final || P_raw) - KL(P_final || P_tuned)` on disjoint eval texts
   with chunked unembedding, 95% bootstrap CIs, and `n_perm` row-shuffled target permutations (Holm-adjusted).
+
+## 16. Hybrid recurrent-state & multi-lane residual auditing (`assay hybrid`; `assay.analysis.hybrid`)
+
+- **Supported caches & error boundary:** Recurrent-state inspection and splicing support Assay's `HybridRecurrentCache`,
+  Hugging Face `transformers >= 5.2` `DynamicCache` instances containing `LinearAttentionLayer` or
+  `LinearAttentionAndFullAttentionLayer` entries (`Qwen3.5`, `Jamba`, `Falcon-H1`), legacy `HybridCache`
+  (`ssm_states`), and plain `dict[int, Tensor]` state mappings. Suffix scoring steps token-by-token on a deep clone so
+  hybrid implementations that read cached SSM states only on `seq_len == 1` decode steps (e.g. `Jamba`) consume the
+  spliced state faithfully. Standalone pure-SSM `Mamba`/`Mamba2` models are not currently wrapped by `wrap_model`, and
+  attention-only models or models lacking inspectable recurrent state tensors raise `UnsupportedArchitectureError`
+  (a `ValueError` subclass).
+- **Deep-cloning, full-cache hashing & reversible splicing (`clone_recurrent_cache`, `splice_recurrent_state`,
+  `cache_state_sha256`, `cache_kv_sha256`, `cache_full_sha256`):** Because Hugging Face `DynamicCache` mutates KV,
+  conv, and recurrent tensors in place even under `use_cache=False`, suffix evaluation always runs on a deep-cloned
+  cache (never aliasing caller tensors). `RecurrentStateSplice` snapshots and SHA-256 hashes both recurrent states
+  (`cache_state_sha256`) and KV/conv/sequence-length state (`cache_kv_sha256`, combined in `cache_full_sha256`) before
+  and after splicing; `caches_restored=True` holds only when both recurrent and KV/conv digests match bit-for-bit.
+- **Decay-isolated state writes (`isolate_state_delta`):** Computes `delta_S = S_after - exp(log_decay_sum) * S_before`
+  in float32 alongside a float64 reference (`f64_parity_ok`, `max_abs_f64_diff`, `rel_f64_diff`). A 1-D per-head
+  `log_decay_sum` tensor is broadcast strictly along `head_axis` (default `1` for `[B, H, D_k, D_v]`), never inferred
+  by matching an arbitrary dimension size (preventing silent mis-alignment when `n_heads == state_dim`).
+- **State transfer audit (`audit_state_transfer`, `--mode state-transfer`):** For each counterfactual tuple
+  `(donor_prefix, clean_prefix, neutral_prefix, suffix)`, splices donor recurrent states `S_l` into a deep clone of
+  the clean cache while preserving clean KV/conv caches intact, scoring normalized logit-gap recovery, `KL(P_clean ||
+  P_spliced)`, and greedy top-1 flip rate. Compares against:
+  1. **Norm-matched scaled neutral placebos** at `placebo_scales` (default `1.0, 1.25, 1.5`), where each neutral state
+     is Frobenius-matched per head to `scale * ||S_donor||`. `beats_all_placebos_gap` and `min_placebo_gap_margin` are
+     **deterministic point-margin checks** against these fixed placebos (not p-values).
+  2. **`n_controls` Frobenius-matched Haar-random Gaussian state draws** (calibrated via `empirical_p_upper` and
+     3-test `holm_bonferroni` across gap recovery, KL, and flip rate, with `assess_holm_power` metadata and 95%
+     bootstrap CIs).
+- **Multi-lane residual auditing (`audit_residual_lanes`, `--mode lanes`):** Requires architectures with
+  `hc_count >= 2` exposing hookable `lane_gate` modules (currently exercised via `tiny_hybrid_model()` or custom wrapped
+  multi-lane models; single-lane models raise `UnsupportedArchitectureError`). Measures per-lane and target-subset
+  necessity KL (zeroing target lanes) and sufficiency retention `1 - KL(keep-only) / max(zero_all_kl, 1e-12)` against
+  both exhaustive discrete subsets of cardinality `k` (p-value floor `1 / C(hc_count, k)`) and `n_controls`
+  Haar-orthogonal rotated `k`-dimensional lane subspaces (`Q P Q^T`, 2-test Holm-Bonferroni). When explicit `layers`
+  are specified, only those layers' `lane_gate` modules are hooked (the final `lane_readout.lane_gate` is included only
+  when `layers is None` or `include_readout=True`).
+
+## 17. Looped / recurrent-depth auditing (`assay loop`; `assay.analysis.looped`)
+
+- **Scope & visit indexing (`record_loop_visits`):** Applies to native recurrent-depth models (`total_ut_steps > 1`,
+  such as Ouro / `tiny_looped_model()`) or wrapper-looped decoder blocks, indexing every hidden state by
+  `(pass_idx, layer_idx)` with remaining visits to readout `rem_vis = (loop_steps * n_layers - 1) - (pass_idx * n_layers + layer_idx)`.
+- **Single-visit persistence (`audit_loop_persistence`, `--mode persistence`):** Injects a residual shift strictly on
+  active (non-padding) tokens at one visit `(inject_pass, inject_layer)` and tracks KL, logit L2 shift, residual L2,
+  norm retention, and cosine retention across passes `p' >= inject_pass`, calibrated against `n_controls`
+  Haar-orthogonal unit directions at the exact same visit and L2 norm. `causality_barrier_ok` and
+  `causality_barrier_max_diff` (aliased as `max_pre_visit_l2`) are **hook-isolation determinism sanity checks**
+  confirming earlier visits `(p, L) < (inject_pass, inject_layer)` are unperturbed (`0.0`), not empirical scientific
+  claims. When injecting on the final pass (`inject_pass == loop_steps - 1`), no subsequent recurrent pass exists to
+  propagate through, so degenerate same-visit `final_resid_l2` and `final_cosine_retention` are marked `None` (`N/A`)
+  and excluded from the Holm-Bonferroni family (`m = 2`: `final_kl`, `final_logit_shift`; otherwise `m = 4`).
+- **Norm-preserving Lorentz boost vs. Euclidean steering (`lorentz_boost_residual`, `compare_loop_steering_geometries`,
+  `--mode geometry`):** `lorentz_boost_residual` applies an exact `SO+(1, d)` Lorentz/Möbius boost of rapidity
+  `|eta| <= 15.0` along a validated unit direction `u` (`| ||u||_2 - 1 | <= 1e-3` unless `normalize=True`) using a
+  cancellation-free float64 formulation `t' = 0.5 * ((1 + c) e^eta + (1 - c) e^-eta)`,
+  `p' = 0.5 * ((1 + c) e^eta - (1 - c) e^-eta)` with `1 - c = 0.5 ||x_hat - u||^2` for `c >= 0` and
+  `1 + c = 0.5 ||x_hat + u||^2` for `c < 0`, preserving `||x'||_2 == ||x||_2` even for near-aligned and anti-aligned
+  vectors. At every dose and for every active (non-padding) token independently, Euclidean steering scales its push
+  per token to match `delta_per_tok = ||h_lor - h||_2` for both target and control directions (recording
+  `max_token_norm_mismatch` across all active tokens and directions, untouched by padding or activation sinks, and
+  emitting an explicit warning whenever quantization mismatch exceeds `1e-3`, e.g., in `bfloat16`). Target
+  and foil tokens are NEVER selected from `direction @ W_U`: they come either from explicit caller-provided
+  `(target_token_id, foil_token_id)` or from the clean forward pass's own mean next-token top-2 logit margin, removing
+  circularity against Haar-orthogonal controls.
+
+## 18. Routed Mixture-of-Experts auditing (`assay moe`; `assay.analysis.moe`)
+
+- **Architecture support:** Supports top-k routed MoE blocks exposing `gate`/`router` and `experts` as either legacy
+  `nn.ModuleList` experts (`tiny_moe_model()`) or `transformers >= 5.2` packed 3D-tensor `Experts` modules
+  (`Mixtral`, `Qwen2-MoE`, `Qwen3-MoE`, `OLMoE`, `DeepSeek-V2`, `DeepSeek-V3`), capturing actual router top-k indices
+  when returned by `*TopKRouter` (including group-limited and bias-corrected routing in DeepSeek-V2/V3).
+- **Routing diagnostics & router logit lens (`audit_moe_routing`, `--mode routing`):** Computes per-layer token-level
+  routing Shannon entropy, normalized entropy `H / ln(E)`, effective experts `mean(exp(H))`, marginal effective
+  experts, active expert count, load-balance Gini and CV, and exact router logit-lens agreement (projecting token
+  embeddings through each layer's pre-MLP norm and `W_router`). Residual-norm Spearman correlations
+  (`resid_norm_router_norm_spearman`, `resid_norm_router_margin_spearman`, `resid_norm_router_entropy_spearman`) hook
+  the **pre-RMSNorm** residual stream entering the MoE/MLP sub-block (input to `post_attention_layernorm`), never the
+  constant-norm post-RMSNorm router input.
+- **Null-calibrated causal expert knockout (`audit_moe_experts`, `--mode knockout`):** Zeroes the target expert subset
+  `T` (`|T| = k`) via forward hooks (down-projection output zeroing on `ModuleList`; `top_k_weights` masking on packed
+  3D `Experts`) and optionally checks reversible compiled `W_down` zeroing (`--compile-check`, zeroing per-expert
+  `down_proj` weights or packed 3D `down_proj[e]` slices and restoring bit-for-bit with `full_weights_sha256`).
+  Controls satisfy three strict invariants:
+  1. **Exchangeable non-target controls:** Every random and frequency-matched control subset `C` satisfies `C != T`
+     (`k < E` required). For `k = 1`, `C != T` is strictly disjoint; for `k >= 2`, allowing distinct partially
+     overlapping subsets preserves permutation exchangeability so dominant single experts do not inflate false-positive
+     rates.
+  2. **Strictly deduplicated & capped:** Control subsets are never repeated and sampling is capped at the exact
+     combinatorial pool size (`C(E, k) - 1`); `empirical_p_upper` divides strictly by `1 + n_unique`, guaranteeing
+     `p_holm >= min_attainable_p_holm` always.
+  3. **Honest frequency-matched null:** Sampled strictly from distinct non-target subsets whose mean routing frequency
+     falls within `±max(freq_match_rtol * target_freq, 0.25 / E)` (active when `target_freq > 0`), never silently padded
+     with unmatched random subsets (`freq_pool_size`, `n_unique_freq_controls`). If the frequency-matched pool is empty
+     or identical to the random control pool (`freq_null_redundant_with_random=True`), the redundant null is not
+     double-counted in the Holm-Bonferroni family (`m = 2` instead of `4`), and `assess_holm_power` uses exact
+     `per_test_n_null` budgets.
 
 ## Controls on the whole model
 

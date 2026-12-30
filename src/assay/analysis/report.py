@@ -1146,7 +1146,10 @@ def _render_hybrid_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -
                 ],
             ),
             "",
-            "## Norm-Matched Scaled Neutral Placebos",
+            "## Norm-Matched Scaled Neutral Placebos (Deterministic Point-Margin Check)",
+            "",
+            f"- **Point-margin check:** beats_all_placebos_gap={ctx.fmt(d.get('beats_all_placebos_gap'))} "
+            f"(min margin={ctx.fmt(d.get('min_placebo_gap_margin'))}); null-calibrated significance comes from Haar p-values above.",
             "",
             ctx.table(
                 ["Scale", "Gap recovery", "KL from clean", "Greedy flip", "Norm ratio"],
@@ -1214,8 +1217,8 @@ def _render_loop_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> 
         pms = _as_list_of_maps(d, "pass_metrics", required=True)
         lines += [
             f"- **Injection visit:** pass={ctx.fmt(d.get('inject_pass'))}, layer={ctx.fmt(d.get('inject_layer'))}, "
-            f"rem_vis={ctx.fmt(d.get('inject_rem_vis'))} | **Causality barrier:** {ctx.fmt(d.get('causality_barrier_ok'))} "
-            f"(max pre L2={ctx.fmt(d.get('max_pre_visit_l2'))})",
+            f"rem_vis={ctx.fmt(d.get('inject_rem_vis'))} | **Hook-isolation determinism check:** "
+            f"{ctx.fmt(d.get('causality_barrier_ok'))} (max diff={ctx.fmt(d.get('causality_barrier_max_diff', d.get('max_pre_visit_l2')))})",
             "",
             "## Final-Pass Persistence vs Haar-Orthogonal Nulls",
             "",
@@ -1247,7 +1250,8 @@ def _render_loop_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> 
     lines += [
         f"- **Visit:** pass={ctx.fmt(d.get('visit_pass'))}, layer={ctx.fmt(d.get('visit_layer'))}, "
         f"rem_vis={ctx.fmt(d.get('visit_rem_vis'))} | **Lorentz Pareto wins:** "
-        f"{ctx.fmt(d.get('lorentz_dominates_count'))}/{len(entries)}",
+        f"{ctx.fmt(d.get('lorentz_dominates_count'))}/{len(entries)} | "
+        f"**Max token norm mismatch:** {ctx.fmt(d.get('max_token_norm_mismatch'))}",
         "",
         "## Euclidean vs Norm-Preserving Lorentz-Boost Pareto Frontier",
         "",
@@ -1294,7 +1298,9 @@ def _render_moe_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> N
 
     lines += [
         f"- **Target:** L{ctx.fmt(d.get('layer'))} experts={ctx.code(d.get('target_experts'))} / {ctx.fmt(d.get('num_experts'))} | "
-        f"**Coverage:** {ctx.fmt(d.get('target_token_coverage'))} | **Controls:** {ctx.fmt(d.get('n_controls'))} | "
+        f"**Coverage:** {ctx.fmt(d.get('target_token_coverage'))} | "
+        f"**Unique controls (rand / freq):** {ctx.fmt(d.get('n_unique_random_controls', d.get('n_controls')))} / "
+        f"{ctx.fmt(d.get('n_unique_freq_controls', d.get('n_controls')))} | "
         f"**Restored:** {ctx.fmt(d.get('restored'))}",
         "",
         "## Causal Expert Knockout vs Random & Frequency-Matched Nulls",

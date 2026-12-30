@@ -280,3 +280,215 @@ def test_hybrid_cli_prereg_report_compare_and_exports(capsys, tmp_path: Path):
         rc = cli.main(bad)
         err = capsys.readouterr().err
         assert rc == 2 and "Traceback" not in err, (bad, rc, err)
+
+
+def test_hybrid_hf_real_caches_and_unsupported_architecture_error():
+    """M1: Real HF Qwen3_5, Jamba, and FalconH1 DynamicCaches work cleanly; dense models raise UnsupportedArchitectureError."""
+    import transformers as tf
+
+    from assay.analysis.hybrid import (
+        UnsupportedArchitectureError,
+        _get_state_mapping,
+        _prefill_cache,
+        _score_suffix_last,
+        cache_full_sha256,
+    )
+    from assay.core.model import wrap_model
+    from assay.core.testing import ByteTokenizer
+
+    # 1. Real HF Qwen3_5 (linear_attention + full_attention DynamicCache) + full-forward parity & N5 partial splice
+
+    h_q35 = tiny_model("qwen3_5", seed=0, n_layers=4, d_model=32, d_mlp=64)
+    prefix, suffix = "Alpha donor 1. ", "Code:"
+    with torch.no_grad():
+        full_lg = h_q35.model(**h_q35.model_inputs([prefix + suffix]), use_cache=False).logits[0, -1].double().cpu()
+    c_q35 = _prefill_cache(h_q35, prefix)
+    cached_lg, _ = _score_suffix_last(h_q35, suffix, c_q35)
+    assert float((cached_lg - full_lg).abs().max().item()) < 1e-4
+
+    # N5: direct splice_recurrent_state(layers=[0]) on real Qwen3_5 cache restores ALL layers after in-context forward
+    c_q35_donor = _prefill_cache(h_q35, "Beta clean 9. ")
+    sha_before = cache_full_sha256(c_q35)
+    ctx_q35 = splice_recurrent_state(c_q35, c_q35_donor, layers=[0])
+    with ctx_q35 as sp_q35:
+        _ = _score_suffix_last(h_q35, suffix, sp_q35)
+        # Also run direct forward that mutates other recurrent layers in place on sp_q35
+        with torch.no_grad():
+            enc_s = h_q35.model_inputs(["x"])
+            h_q35.model(input_ids=enc_s["input_ids"], past_key_values=sp_q35, use_cache=True)
+    assert ctx_q35.restored is True and cache_full_sha256(c_q35) == sha_before
+
+    r_q35 = audit_state_transfer(
+        h_q35,
+        donor_prefixes=["Alpha donor 1. ", "Beta donor 2. "],
+        clean_prefixes=["Alpha clean 9. ", "Beta clean 8. "],
+        suffixes=["Code:", "Code:"],
+        n_controls=2,
+        seed=0,
+    )
+    assert len(r_q35.layers) >= 1 and r_q35.caches_restored is True and r_q35.restored is True
+    assert r_q35.donor_kl_from_clean > 0.0
+    assert math.isfinite(r_q35.min_placebo_gap_margin)
+
+    # 1b. TinyHybridModel full-forward parity
+    h_tiny = tiny_hybrid_model(seed=0, n_layers=4, d_model=32, d_mlp=64, hc_count=4)
+    with torch.no_grad():
+        full_tiny = h_tiny.model(**h_tiny.model_inputs([prefix + suffix]), use_cache=False).logits[0, -1].double().cpu()
+    cached_tiny, _ = _score_suffix_last(h_tiny, suffix, _prefill_cache(h_tiny, prefix))
+    assert float((cached_tiny - full_tiny).abs().max().item()) < 1e-4
+
+    # 2. Real HF Jamba & FalconH1 auto-detected as hybrid, match full forward pass (<1e-4), and show non-zero donor KL
+    for name, cfg, exp_layers in (
+        (
+            "jamba",
+            tf.JambaConfig(
+                vocab_size=260, hidden_size=32, intermediate_size=48, num_hidden_layers=2,
+                num_attention_heads=2, num_key_value_heads=2, attn_layer_period=2, attn_layer_offset=1,
+                expert_layer_period=2, expert_layer_offset=1, num_experts=2, num_experts_per_tok=1,
+                mamba_d_state=8, mamba_d_conv=4, mamba_expand=2, eos_token_id=2, bos_token_id=1, pad_token_id=0,
+            ),
+            [0],
+        ),
+        (
+            "falcon_h1",
+            tf.FalconH1Config(
+                vocab_size=260, hidden_size=32, intermediate_size=48, num_hidden_layers=2,
+                num_attention_heads=2, num_key_value_heads=2, mamba_d_ssm=32, mamba_n_heads=2,
+                mamba_d_head=16, mamba_d_state=8, mamba_d_conv=4, mamba_n_groups=1,
+                eos_token_id=2, bos_token_id=1, pad_token_id=0,
+            ),
+            [0, 1],
+        ),
+    ):
+        torch.manual_seed(0)
+        m = tf.AutoModelForCausalLM.from_config(cfg).eval()
+        # Scale up tiny 0.02-std HF random init so recurrent state diffs stay well above float32 rounding noise
+        with torch.no_grad():
+            for p in m.parameters():
+                if p.dim() >= 2:
+                    p.mul_(10.0)
+        hm = wrap_model(m, ByteTokenizer(), name=f"hf-{name}", dtype="float32")
+        assert hm.family == "hybrid"
+        with torch.no_grad():
+            full_m = hm.model(**hm.model_inputs([prefix + suffix]), use_cache=False).logits[0, -1].double().cpu()
+        c_m = _prefill_cache(hm, prefix)
+        cached_m, _ = _score_suffix_last(hm, suffix, c_m)
+        assert float((cached_m - full_m).abs().max().item()) < 1e-4, name
+        # Verify spliced recurrent state genuinely affects multi-token suffix logits (catches N1 state-ignoring bug!)
+        s_map = {L: torch.ones_like(t) * 10.0 for L, t in _get_state_mapping(c_m).items()}
+        with splice_recurrent_state(c_m, None, state_override=s_map) as sp_m:
+            pert_m, _ = _score_suffix_last(hm, suffix, sp_m)
+        assert float((pert_m - cached_m).abs().max().item()) > 1e-6, f"{name} ignored spliced recurrent state!"
+        rm = audit_state_transfer(
+            hm,
+            donor_prefixes=["Alpha donor 1. ", "Beta donor 2. "],
+            clean_prefixes=["Alpha clean 9. ", "Beta clean 8. "],
+            suffixes=[":", ":"],
+            n_controls=2,
+            seed=0,
+        )
+        assert rm.layers == exp_layers and rm.caches_restored is True and rm.restored is True
+        assert rm.donor_kl_from_clean > 1e-6, f"{name} donor KL too small ({rm.donor_kl_from_clean})"
+
+    # 3. Dense attention-only model raises explicit UnsupportedArchitectureError (ValueError subclass, never TypeError)
+    h_dense = tiny_model("qwen3", seed=0, n_layers=2, d_model=32, d_mlp=64)
+    with pytest.raises(UnsupportedArchitectureError):
+        audit_state_transfer(h_dense, n_controls=1)
+    with pytest.raises(UnsupportedArchitectureError):
+        audit_residual_lanes(h_dense, n_controls=1)
+
+
+def test_hybrid_inplace_growing_kv_cache_isolation_and_hashing():
+    """M5: Deep-clone & SHA-256 hash BOTH recurrent AND KV caches so in-place KV growth never corrupts clean cache."""
+    from assay.analysis.hybrid import cache_full_sha256, cache_kv_sha256
+
+    h_clean_ref = tiny_hybrid_model(seed=0, n_layers=4, d_model=32, d_mlp=64, hc_count=4)
+    r_ref = audit_state_transfer(
+        h_clean_ref,
+        donor_prefixes=["Donor alpha 1. ", "Donor beta 2. "],
+        clean_prefixes=["Clean alpha 9. ", "Clean beta 8. "],
+        suffixes=["Code:", "Code:"],
+        n_controls=3,
+        seed=0,
+    )
+
+    # Wrap h.model.forward so passing past_key_values MUTATES its kv_cache in-place (appending extra tokens!)
+    h_mut = tiny_hybrid_model(seed=0, n_layers=4, d_model=32, d_mlp=64, hc_count=4)
+    orig_forward = h_mut.model.forward
+
+    def _mutating_forward(*args, **kwargs):
+        pkv = kwargs.get("past_key_values")
+        out = orig_forward(*args, **kwargs)
+        if pkv is not None and isinstance(pkv, HybridRecurrentCache):
+            for L, (k_t, v_t) in list(pkv.kv_cache.items()):
+                pkv.kv_cache[L] = (torch.cat([k_t, torch.ones_like(k_t[:, :, :2])], dim=2),
+                                   torch.cat([v_t, torch.ones_like(v_t[:, :, :2])], dim=2))
+            pkv.seq_len += 2
+        return out
+
+    h_mut.model.forward = _mutating_forward
+    r_mut = audit_state_transfer(
+        h_mut,
+        donor_prefixes=["Donor alpha 1. ", "Donor beta 2. "],
+        clean_prefixes=["Clean alpha 9. ", "Clean beta 8. "],
+        suffixes=["Code:", "Code:"],
+        n_controls=3,
+        seed=0,
+    )
+    assert r_mut.caches_restored is True and r_mut.restored is True
+    # Because clean cache was deep-cloned before every suffix forward, gap recovery is bit-identical to non-mutating ref
+    assert r_mut.donor_logit_gap_recovery == pytest.approx(r_ref.donor_logit_gap_recovery, abs=1e-12)
+    assert r_mut.haar_gap_recoveries == pytest.approx(r_ref.haar_gap_recoveries, abs=1e-12)
+
+    # Direct splice_recurrent_state also snapshots & restores mutated KV caches
+    with torch.no_grad():
+        c1 = orig_forward(**h_mut.model_inputs(["clean prefix"]), use_cache=True).past_key_values
+        c2 = orig_forward(**h_mut.model_inputs(["donor prefix"]), use_cache=True).past_key_values
+    kv_before = cache_kv_sha256(c1)
+    full_before = cache_full_sha256(c1)
+    ctx = splice_recurrent_state(c1, c2, layers=[0])
+    with ctx as sp:
+        # Simulate in-place KV growth inside the splice context
+        for L, (k_t, v_t) in list(sp.kv_cache.items()):
+            sp.kv_cache[L] = (torch.cat([k_t, torch.zeros_like(k_t[:, :, :1])], dim=2),
+                              torch.cat([v_t, torch.zeros_like(v_t[:, :, :1])], dim=2))
+        assert cache_kv_sha256(sp) != kv_before
+    assert ctx.kv_restored is True and ctx.restored is True
+    assert cache_kv_sha256(c1) == kv_before and cache_full_sha256(c1) == full_before
+
+
+def test_audit_residual_lanes_layers_filter_no_readout_contamination():
+    """M6: Explicit layers=[0], layers=[3], and layers=None produce distinct zero_all_kl values."""
+    h = tiny_hybrid_model(seed=0, n_layers=4, d_model=32, d_mlp=64, hc_count=4)
+    prompts = ["Alpha beta gamma delta."]
+    r0 = audit_residual_lanes(h, prompts=prompts, layers=[0], n_controls=2, seed=0)
+    r3 = audit_residual_lanes(h, prompts=prompts, layers=[3], n_controls=2, seed=0)
+    r_all = audit_residual_lanes(h, prompts=prompts, layers=None, n_controls=2, seed=0)
+    assert r0.include_readout is False and r3.include_readout is False and r_all.include_readout is True
+    assert len({round(r0.zero_all_kl, 6), round(r3.zero_all_kl, 6), round(r_all.zero_all_kl, 6)}) == 3
+    assert r0.target_necessity_kl != pytest.approx(r3.target_necessity_kl, abs=1e-4)
+
+
+def test_isolate_state_delta_1d_per_head_decay_when_n_heads_equals_state_dim():
+    """Minor 5: 1-D per-head decay broadcasts strictly along head_axis=1 even when B == H == D_k == D_v."""
+    gen = torch.Generator().manual_seed(11)
+    # Deliberately set B == H == D_k == D_v == 4 so axis inference by shape matching would be ambiguous/wrong
+    s0 = torch.randn(4, 4, 4, 4, generator=gen, dtype=torch.float64)
+    decay_1d = torch.tensor([-0.1, -0.5, -1.2, -2.5], dtype=torch.float64)
+    delta_true = torch.randn(4, 4, 4, 4, generator=gen, dtype=torch.float64)
+    s1 = torch.exp(decay_1d).reshape(1, 4, 1, 1) * s0 + delta_true
+
+    res = isolate_state_delta(s0.float(), s1.float(), decay_1d.float())
+    assert res.f64_parity_ok is True
+    torch.testing.assert_close(res.delta.double(), delta_true, atol=1e-5, rtol=1e-5)
+
+    # Explicit head_axis=0 for unbatched [H, D_k, D_v] tensor works too
+    s0_3d = s0[0]
+    delta_3d = delta_true[0]
+    s1_3d = torch.exp(decay_1d).reshape(4, 1, 1) * s0_3d + delta_3d
+    res_3d = isolate_state_delta(s0_3d.float(), s1_3d.float(), decay_1d.float(), head_axis=0)
+    torch.testing.assert_close(res_3d.delta.double(), delta_3d, atol=1e-5, rtol=1e-5)
+
+    # Mismatched 1-D length against head_axis raises ValueError (never silently right-aligns to D_v)
+    with pytest.raises(ValueError, match="head_axis"):
+        isolate_state_delta(torch.zeros(1, 2, 4, 4), torch.zeros(1, 2, 4, 4), torch.zeros(4))

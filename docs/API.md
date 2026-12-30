@@ -1,7 +1,7 @@
 # Assay Python API Reference
 
 `import assay` loads submodules lazily via `__getattr__`, so importing the top-level package stays fast until a symbol is accessed.
-Every public name below is listed in `assay.__all__` (187 symbols total) and can be imported directly from `assay` or from its defining submodule.
+Every public name below is listed in `assay.__all__` (190 symbols total) and can be imported directly from `assay` or from its defining submodule.
 
 ## Recommended Entry Points
 
@@ -30,12 +30,12 @@ Start here for standard workflows. Every causal entry point accepts `seed` and n
 | `assay.audit_sae_feature(h, sae, feature_idx, target_texts, collateral_texts=..., ...)` | Run a 5-axis falsification audit of a pure-safetensors SAE feature with error-term-preserving ablation. |
 | `assay.compare_concept_bases(h, layer, sae=..., preset=..., pos_texts=..., ...)` | Compare Linear Probe, Native MLP Neuron, FastICA, and optional SAE on one shared TRAIN/EVAL split. |
 | `assay.evaluate_tuned_lens(h, train_texts=..., eval_texts=..., layers=..., ridge_alpha=..., ...)` | Fit closed-form ridge Tuned Lens on TRAIN and evaluate KL reduction vs raw logit lens on disjoint EVAL. |
-| `assay.audit_state_transfer(h, pairs=..., layers=..., placebo_scales=..., n_controls=..., ...)` | Audit causal recurrent-state transfer against norm-matched scaled neutral placebos and Haar-random state nulls. |
-| `assay.audit_residual_lanes(h, prompts=..., target_lanes=..., layers=..., n_controls=..., ...)` | Audit multi-lane residual streams (`hc_count > 1`) for lane necessity and sufficiency against matched nulls. |
-| `assay.audit_loop_persistence(h, intervention, prompts=..., loop_steps=..., n_controls=..., ...)` | Measure single-visit causal persistence across recurrent passes with exact pre-visit causality barrier and Haar nulls. |
-| `assay.compare_loop_steering_geometries(h, direction, prompts=..., visit=..., doses=..., ...)` | Compare Euclidean additive vs norm-preserving Lorentz-boost steering at matched L2 norm against Haar controls. |
-| `assay.audit_moe_routing(h, texts=..., layers=...)` | Compute per-layer MoE routing entropy, effective expert count, load-balance Gini/CV, and exact router logit-lens metrics. |
-| `assay.audit_moe_experts(h, layer, experts, prompts=..., n_controls=..., compile_check=..., ...)` | Run null-calibrated causal MoE expert knockout vs random & frequency-matched experts with optional `W_down` compile check. |
+| `assay.audit_state_transfer(h, donor_prefixes=..., clean_prefixes=..., suffixes=..., *, neutral_prefixes=..., layers=..., ...)` | Audit causal recurrent-state transfer against norm-matched scaled neutral placebos and Haar-random state nulls. |
+| `assay.audit_residual_lanes(h, prompts=..., *, target_lanes=..., layers=..., include_readout=..., n_controls=..., ...)` | Audit multi-lane residual streams (`hc_count > 1`) for lane necessity and sufficiency against matched nulls. |
+| `assay.audit_loop_persistence(h, intervention, prompts=..., *, loop_steps=..., n_controls=..., ...)` | Measure single-visit causal persistence across recurrent passes with pre-visit hook-isolation check and Haar nulls. |
+| `assay.compare_loop_steering_geometries(h, direction, prompts=..., *, visit=..., doses=..., target_token_id=..., foil_token_id=..., ...)` | Compare exact per-token norm-matched Euclidean additive vs Lorentz-boost steering against Haar controls. |
+| `assay.audit_moe_routing(h, texts=..., *, layers=...)` | Compute per-layer MoE routing entropy, effective expert count, load-balance Gini/CV, pre-norm residual correlations, and exact router logit-lens metrics. |
+| `assay.audit_moe_experts(h, layer, experts, prompts=..., *, n_controls=..., compile_check=..., ...)` | Run null-calibrated causal MoE expert knockout vs exchangeable non-target random & frequency-matched expert subsets with optional `W_down` compile check. |
 | `assay.render_html_report(result, title=...)` | Render any saved `assay --json` output to standalone zero-script HTML5 with strict CSP. |
 
 ## Full Public API by Module
@@ -324,9 +324,12 @@ All symbols exported in `assay.__all__`, grouped by their defining module.
 
 | Symbol | Kind | Summary |
 |---|---|---|
+| `UnsupportedArchitectureError` | class | `ValueError` subclass raised when a model lacks an inspectable recurrent-state cache or multi-lane `lane_gate` modules. |
 | `HYBRID_STATE_PRESET` | constant | Built-in counterfactual prefix/neutral/suffix suite for recurrent-state transfer auditing. |
-| `cache_state_sha256` | function | Deterministic SHA-256 digest over sorted `(layer, shape, dtype, raw bytes)` of recurrent states in a cache. |
-| `clone_recurrent_cache` | function | Deep-clone a recurrent cache with exact FP32 recurrent-state tensors so mutations never alias the source. |
+| `cache_state_sha256` | function | Deterministic SHA-256 digest over sorted `(layer, shape, dtype, raw bytes)` of recurrent/SSM states in a cache. |
+| `cache_kv_sha256` | function | Deterministic SHA-256 digest over KV cache tensors, conv states, and sequence-length metadata in a cache. |
+| `cache_full_sha256` | function | Combined deterministic SHA-256 digest over both recurrent/SSM states and KV/conv cache tensors. |
+| `clone_recurrent_cache` | function | Deep-clone a recurrent/hybrid cache (both recurrent/SSM states and KV/conv tensors) with zero aliasing. |
 | `RecurrentStateSplice` | class | Reversible context manager splicing per-layer FP32 recurrent states with SHA-256 restoration checks. |
 | `splice_recurrent_state` | function | Return a reversible `RecurrentStateSplice` context manager for per-layer FP32 state splicing. |
 | `StateDeltaResult` | class | Decay-isolated recurrent state write `delta_S = S_after - exp(log_decay_sum) * S_before` with FP64 parity metrics. |

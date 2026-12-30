@@ -1089,3 +1089,99 @@ def test_load_sae_subfolder_local_hub_cli_and_security(tmp_path: Path, monkeypat
     (big_cfg_sub / "cfg.json").write_bytes(b"{" + b" " * (MAX_CONFIG_BYTES + 16) + b"}")
     with pytest.raises(ValueError, match="over the"):
         load_sae(repo_dir, subfolder="bad_big_cfg")
+
+
+def test_load_sae_hf_cache_snapshot_symlinks_allowed_and_escape_rejected(tmp_path: Path, monkeypatch):
+    """M8: Local HF Hub cache snapshots/<rev>/... -> ../../blobs/<hash> loads cleanly while escapes stay rejected."""
+    h = tiny_model("qwen3", seed=3, n_layers=2, d_model=16, d_mlp=32, dtype="float32")
+    sae = tiny_sae(h, layer=1, n_features=32, activation="relu", seed=2)
+    staging = tmp_path / "staging"
+    src_wts = save_sae(sae, staging)
+    src_cfg = staging / "cfg.json"
+    expected_sha = hashlib.sha256(src_wts.read_bytes()).hexdigest()
+
+    # Build canonical HF Hub cache layout: repo_root/{blobs/<hash>, snapshots/<rev>/layer_1/...}
+    repo_root = tmp_path / "models--owner--sae-repo"
+    blobs_dir = repo_root / "blobs"
+    snap_rev = repo_root / "snapshots" / "0123456789abcdef"
+    snap_sub = snap_rev / "layer_1" / "width_32"
+    blobs_dir.mkdir(parents=True)
+    snap_sub.mkdir(parents=True)
+
+    blob_wts = blobs_dir / expected_sha
+    blob_cfg = blobs_dir / "cfg_blob_hash"
+    blob_wts.write_bytes(src_wts.read_bytes())
+    blob_cfg.write_bytes(src_cfg.read_bytes())
+
+    outside_file = tmp_path / "outside_secret.safetensors"
+    outside_file.write_bytes(src_wts.read_bytes())
+
+    # 1. Real symlink test when OS/user permissions allow creating symlinks
+    symlink_wts = snap_sub / "sae_weights.safetensors"
+    symlink_cfg = snap_sub / "cfg.json"
+    created_real_symlinks = False
+    try:
+        symlink_wts.symlink_to(blob_wts)
+        symlink_cfg.symlink_to(blob_cfg)
+        created_real_symlinks = True
+    except OSError:
+        created_real_symlinks = False
+
+    if created_real_symlinks:
+        loaded = load_sae(snap_rev, subfolder="layer_1/width_32", expected_sha256=expected_sha)
+        assert loaded.sha256 == expected_sha and loaded.layer == 1
+        assert torch.allclose(loaded.W_enc, sae.W_enc, atol=1e-6)
+        # Also works when pointing directly at the subfolder under snapshots/<rev>
+        loaded_direct = load_sae(snap_sub, expected_sha256=expected_sha)
+        assert loaded_direct.sha256 == expected_sha
+
+        # Symlink escaping outside both snapshot root and sibling blobs/ MUST still be rejected
+        escape_dir = snap_rev / "escape_case"
+        escape_dir.mkdir()
+        (escape_dir / "sae_weights.safetensors").symlink_to(outside_file)
+        with pytest.raises(ValueError, match="escapes directory"):
+            load_sae(snap_rev, subfolder="escape_case")
+
+    # 2. Portable mocked Path.is_symlink / Path.resolve test (runs identically on Windows without symlink privileges)
+    mock_rev = repo_root / "snapshots" / "mock_rev_999"
+    mock_sub = mock_rev / "layer_1" / "width_32"
+    mock_sub.mkdir(parents=True)
+    mock_wts = mock_sub / "sae_weights.safetensors"
+    mock_cfg = mock_sub / "cfg.json"
+    mock_wts.write_bytes(b"placeholder")
+    mock_cfg.write_bytes(b"placeholder")
+
+    mock_escape = mock_rev / "bad_escape"
+    mock_escape.mkdir()
+    mock_bad_wts = mock_escape / "sae_weights.safetensors"
+    mock_bad_wts.write_bytes(b"placeholder")
+
+    orig_is_symlink = Path.is_symlink
+    orig_resolve = Path.resolve
+    symlink_map = {
+        mock_wts: blob_wts.resolve(),
+        mock_cfg: blob_cfg.resolve(),
+        mock_bad_wts: outside_file.resolve(),
+    }
+
+    def _fake_is_symlink(self: Path) -> bool:
+        if self in symlink_map:
+            return True
+        return orig_is_symlink(self)
+
+    def _fake_resolve(self: Path, strict: bool = False) -> Path:
+        if self in symlink_map:
+            return symlink_map[self]
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "is_symlink", _fake_is_symlink)
+    monkeypatch.setattr(Path, "resolve", _fake_resolve)
+
+    loaded_mock = load_sae(mock_rev, subfolder="layer_1/width_32", expected_sha256=expected_sha)
+    assert loaded_mock.sha256 == expected_sha and loaded_mock.layer == 1
+    assert torch.allclose(loaded_mock.W_dec, sae.W_dec, atol=1e-6)
+
+    with pytest.raises(ValueError, match="escapes directory"):
+        load_sae(mock_rev, subfolder="bad_escape")
+    with pytest.raises(ValueError, match="subfolder"):
+        load_sae(mock_rev, subfolder="../../etc/passwd")

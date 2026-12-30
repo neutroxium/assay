@@ -134,8 +134,8 @@ register_family(
 register_family(
     FamilySpec(
         name="hybrid",
-        model_types=("hybrid",),
-        class_prefixes=("HybridFor",),
+        model_types=("hybrid", "jamba", "falcon_h1"),
+        class_prefixes=("HybridFor", "JambaFor", "FalconH1For"),
         **_LLAMA_LIKE,
     )
 )
@@ -143,7 +143,15 @@ register_family(
     FamilySpec(
         name="moe",
         model_types=("moe", "qwen2_moe", "qwen3_moe", "mixtral", "olmoe", "deepseek_v2", "deepseek_v3"),
-        class_prefixes=("MoEFor", "Qwen2MoeFor", "Qwen3MoeFor", "MixtralFor", "OlmoeFor"),
+        class_prefixes=(
+            "MoEFor",
+            "Qwen2MoeFor",
+            "Qwen3MoeFor",
+            "MixtralFor",
+            "OlmoeFor",
+            "DeepseekV2For",
+            "DeepseekV3For",
+        ),
         **_LLAMA_LIKE,
     )
 )
@@ -373,19 +381,52 @@ class Adapter:
         return self.layers()[i]
 
     def mlp(self, i: int) -> nn.Module:
-        return getattr(self.layer(i), self.spec.mlp_attr)
+        lay = self.layer(i)
+        m = getattr(lay, self.spec.mlp_attr, None)
+        if m is not None:
+            return m
+        for alt in ("block_sparse_moe", "feed_forward"):
+            m = getattr(lay, alt, None)
+            if m is not None:
+                return m
+        raise AttributeError(f"layer {i} of family {self.family!r} has no MLP module {self.spec.mlp_attr!r}")
+
+    def has_dense_mlp(self, i: int = 0) -> bool:
+        """True iff layer ``i`` exposes a dense MLP output projection module (not a routed MoE block)."""
+        try:
+            m = self.mlp(i)
+        except AttributeError:
+            return False
+        down = getattr(m, self.spec.down_attr, None)
+        return isinstance(down, nn.Module) and hasattr(down, "weight") and down.weight.ndim == 2
+
+    def _require_dense_mlp(self, i: int, attr: str) -> nn.Module:
+        m = self.mlp(i)
+        proj = getattr(m, attr, None)
+        if isinstance(proj, nn.Module) and hasattr(proj, "weight") and proj.weight.ndim == 2:
+            return proj
+        if getattr(m, "experts", None) is not None and (
+            getattr(m, "gate", None) is not None or getattr(m, "router", None) is not None
+        ):
+            raise ValueError(
+                f"layer {i} of family {self.family!r} is a routed MoE block (not a dense MLP); "
+                "dense MLP projections/recipes are not supported on routed MoE layers — use assay.analysis.moe (assay moe)"
+            )
+        raise ValueError(
+            f"layer {i} of family {self.family!r} has no dense MLP projection {self.spec.mlp_attr}.{attr}"
+        )
 
     def down_proj(self, i: int) -> nn.Module:
         """Module whose forward *input* is the neuron activation vector [.., d_mlp]."""
-        return getattr(self.mlp(i), self.spec.down_attr)
+        return self._require_dense_mlp(i, self.spec.down_attr)
 
     def up_proj(self, i: int) -> nn.Module:
-        return getattr(self.mlp(i), self.spec.up_attr)
+        return self._require_dense_mlp(i, self.spec.up_attr)
 
     def gate_proj(self, i: int) -> nn.Module | None:
         if self.spec.gate_attr is None:
             return None
-        return getattr(self.mlp(i), self.spec.gate_attr)
+        return self._require_dense_mlp(i, self.spec.gate_attr)
 
     def act_fn(self, i: int) -> nn.Module:
         return getattr(self.mlp(i), self.spec.act_attr)
@@ -520,25 +561,41 @@ class Adapter:
     @property
     def d_mlp(self) -> int:
         m = self.mlp(0)
-        if hasattr(m, self.spec.down_attr):
+        down = getattr(m, self.spec.down_attr, None)
+        if isinstance(down, nn.Module) and hasattr(down, "weight") and down.weight.ndim == 2:
             return int(self.w_down(0).shape[1])
+        experts = getattr(m, "experts", None)
+        if isinstance(experts, nn.ModuleList) and len(experts) > 0:
+            ex0 = experts[0]
+            for attr in (self.spec.down_attr, "w2", "c_proj"):
+                proj = getattr(ex0, attr, None)
+                if proj is not None and hasattr(proj, "weight") and proj.weight.ndim == 2:
+                    w = proj.weight
+                    return int(w.shape[0] if self.spec.conv1d else w.shape[1])
+        elif experts is not None:
+            # transformers >= 5.2 packed 3D-tensor Experts modules (e.g. MixtralExperts, Qwen3MoeExperts,
+            # Qwen2MoeExperts, OlmoeExperts, DeepseekV2Experts, DeepseekV3Experts)
+            for attr in (self.spec.down_attr, "w2", "c_proj"):
+                t = getattr(experts, attr, None)
+                if torch.is_tensor(t) and t.ndim == 3:
+                    return int(t.shape[2])
+            gup = getattr(experts, "gate_up_proj", None)
+            if torch.is_tensor(gup) and gup.ndim == 3 and int(gup.shape[1]) % 2 == 0:
+                return int(gup.shape[1]) // 2
         shared = getattr(m, "shared_expert", None) or getattr(m, "shared_experts", None)
         if shared is not None and hasattr(shared, self.spec.down_attr):
             w = getattr(shared, self.spec.down_attr).weight
             return int(w.shape[0] if self.spec.conv1d else w.shape[1])
-        experts = getattr(m, "experts", None)
-        if experts is not None and len(experts) > 0:
-            ex0 = experts[0]
-            for attr in (self.spec.down_attr, "w2"):
-                if hasattr(ex0, attr):
-                    w = getattr(ex0, attr).weight
-                    return int(w.shape[0] if self.spec.conv1d else w.shape[1])
+        moe_inter = getattr(self.text_config, "moe_intermediate_size", None)
+        if not isinstance(moe_inter, bool) and isinstance(moe_inter, int) and moe_inter > 0:
+            return int(moe_inter)
         return int(getattr(self.text_config, "intermediate_size", 0))
 
     @property
     def d_model(self) -> int:
         m = self.mlp(0)
-        if hasattr(m, self.spec.down_attr):
+        down = getattr(m, self.spec.down_attr, None)
+        if isinstance(down, nn.Module) and hasattr(down, "weight") and down.weight.ndim == 2:
             return int(self.w_down(0).shape[0])
         emb = self.embed()
         if hasattr(emb, "weight"):

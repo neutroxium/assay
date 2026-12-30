@@ -2365,7 +2365,7 @@
           h("p", { class: "subtitle", text: `${text(d.model)} · inject (pass=${fmt(d.inject_pass)}, L${fmt(d.inject_layer)}, `
             + `rem_vis=${fmt(d.inject_rem_vis)}) · ${fmt(d.loop_steps)} passes · ${fmt(d.n_controls)} Haar controls` }),
           h("div", { class: "badges" },
-            check(d.causality_barrier_ok === true, "pre-visit causality barrier exact (0.0)", "causality barrier FAILED"),
+            check(d.causality_barrier_ok === true, "pre-visit hook-isolation check exact (0.0)", "hook-isolation check FAILED"),
             check(d.restored === true, "weights & hooks restored", "restoration FAILED")),
           tiles(
             tile("Final KL", fmt(d.final_kl), `p_Holm ${fmt(d.p_final_kl_holm)}`),

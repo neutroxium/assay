@@ -150,7 +150,8 @@ def _cmd_loop(args: argparse.Namespace) -> int:
         lines = [
             f"Looped persistence audit on {lbl} (inject=(pass={r.inject_pass}, layer={r.inject_layer}, "
             f"rem_vis={r.inject_rem_vis}), {r.loop_steps} passes, {r.n_controls} Haar controls):",
-            f"  causality_barrier_ok={r.causality_barrier_ok} (max_pre_l2={r.max_pre_visit_l2:.3g})  restored={r.restored}",
+            f"  hook-isolation causality check={r.causality_barrier_ok} (max_diff={r.causality_barrier_max_diff:.3g})  "
+            f"restored={r.restored}",
             f"  final KL={r.final_kl:.4g} (holm={_f(r.p_final_kl_holm, '.3g')})  "
             f"logit_shift={r.final_logit_shift:.4g} (holm={_f(r.p_final_logit_shift_holm, '.3g')})  "
             f"cos_ret={r.final_cosine_retention:+.4f} (holm={_f(r.p_final_cosine_holm, '.3g')})",
@@ -239,7 +240,7 @@ def _cmd_moe(args: argparse.Namespace) -> int:
     )
     lines = [
         f"Routed MoE expert knockout on {lbl} (L{r.layer} experts={r.target_experts}/{r.num_experts}, "
-        f"{r.n_prompts} prompt(s), {r.n_controls} controls):",
+        f"{r.n_prompts} prompt(s), unique controls: rand={r.n_unique_random_controls}, freq={r.n_unique_freq_controls}):",
         f"  KL={r.target_kl:.4g} (95% CI [{r.target_kl_ci_95[0]:.4g}, {r.target_kl_ci_95[1]:.4g}], "
         f"p_rand_holm={_f(r.p_kl_random_holm, '.3g')}, p_freq_holm={_f(r.p_kl_freq_matched_holm, '.3g')})",
         f"  logit_shift={r.target_logit_shift:.4g}  flip={r.target_greedy_flip_rate:.1%}  "

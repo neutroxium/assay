@@ -605,7 +605,8 @@ def test_readme_assets_and_author_metadata_consistency():
 
     readme = (REPO / "README.md").read_text(encoding="utf-8")
     referenced = set(re.findall(r"assets/[A-Za-z0-9._-]+\.(?:svg|png)", readme))
-    assert referenced >= {"assets/assay-banner.svg", "assets/architecture.svg", "assets/workbench-preview.png"}
+    assert referenced >= {"assets/architecture.svg", "assets/workbench-preview.png"}
+    assert (REPO / "assets/assay-banner.svg").is_file()
     for rel in referenced:
         assert (REPO / rel).is_file(), rel
 

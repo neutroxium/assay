@@ -175,3 +175,132 @@ def test_loop_exports_visible_on_top_level_assay():
         "lorentz_boost_residual", "LoopVisitIntervention", "LoopPersistenceResult", "LoopGeometryComparisonResult",
     ):
         assert hasattr(assay, sym)
+
+
+def test_lorentz_boost_validation_and_extreme_alignment_stability():
+    """Minor 2: Reject non-unit/zero direction and |eta| > 15; preserve norm tightly on anti-aligned vectors."""
+    u = torch.zeros(16, dtype=torch.float64)
+    u[0] = 1.0
+    x = torch.randn(3, 4, 16, dtype=torch.float64)
+
+    with pytest.raises(ValueError, match="non-zero"):
+        LP.lorentz_boost_residual(x, torch.zeros(16, dtype=torch.float64), 1.0)
+    with pytest.raises(ValueError, match="unit vector"):
+        LP.lorentz_boost_residual(x, 2.5 * u, 1.0)
+    # normalize=True explicitly accepts non-unit direction and matches unit direction
+    torch.testing.assert_close(
+        LP.lorentz_boost_residual(x, 2.5 * u, 1.0, normalize=True),
+        LP.lorentz_boost_residual(x, u, 1.0),
+        atol=1e-13,
+        rtol=1e-13,
+    )
+    for bad_eta in (15.1, -16.0, 711.0, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="rapidity"):
+            LP.lorentz_boost_residual(x, u, bad_eta)
+
+    # Exact and near anti-alignment / near alignment at eta = +/-15.0 stay tightly norm-preserving
+    v = torch.zeros(16, dtype=torch.float64)
+    v[1] = 1.0
+    probes = torch.stack([
+        -3.0 * u,
+        -3.0 * u + 1e-8 * v,
+        -3.0 * u + 1e-4 * v,
+        3.0 * u - 1e-8 * v,
+        3.0 * u,
+    ])
+    for eta in (-15.0, 15.0):
+        y = LP.lorentz_boost_residual(probes, u, eta)
+        assert bool(torch.isfinite(y).all())
+        r0 = torch.linalg.vector_norm(probes, dim=-1)
+        r1 = torch.linalg.vector_norm(y, dim=-1)
+        assert float((r1 - r0).abs().max().item()) < 1e-12
+
+
+def test_geometry_per_token_non_padding_norm_matching_with_padding_and_sink():
+    """B3: Exact per-token, non-padding norm parity holds under heavy padding and 100x first-token activation sinks."""
+    h = tiny_looped_model(seed=4, total_ut_steps=3, n_layers=2)
+    direction = h.adapter.w_down(0)[:, 2].detach().float().cpu()
+    short_p = "Hi."
+    long_p = "A much longer second prompt forcing extensive right-padding tokens on the short row."
+
+    # 1. Adding a longer second prompt preserves exact per-token norm parity (padding never modified or averaged in)
+    r_single = LP.compare_loop_steering_geometries(
+        h, direction, prompts=[short_p], visit=(0, 0), doses=(1.0, 2.0), n_controls=3, seed=0,
+        target_token_id=10, foil_token_id=20,
+    )
+    r_padded = LP.compare_loop_steering_geometries(
+        h, direction, prompts=[short_p, long_p], visit=(0, 0), doses=(1.0, 2.0), n_controls=3, seed=0,
+        target_token_id=10, foil_token_id=20,
+    )
+    assert r_single.max_token_norm_mismatch < 1e-5
+    assert r_padded.max_token_norm_mismatch < 1e-5
+    assert all(de.max_token_norm_mismatch < 1e-5 for de in r_padded.dose_entries)
+
+    # 2. Simulate a 100x massive activation sink on token 0: per-token scaling keeps exact norm match on scored token
+    def _sink_hook(_mod, _args, out):
+        y = out.clone()
+        y[:, 0, :] = y[:, 0, :] * 100.0
+        return y
+
+    hd = h.model.model.embed_tokens.register_forward_hook(_sink_hook)
+    try:
+        r_sink = LP.compare_loop_steering_geometries(
+            h, direction, prompts=[short_p, long_p], visit=(0, 0), doses=(1.5,), n_controls=3, seed=0,
+            target_token_id=10, foil_token_id=20,
+        )
+    finally:
+        hd.remove()
+    assert r_sink.max_token_norm_mismatch < 1e-4
+    assert r_sink.dose_entries[0].lorentz_norm_preservation_err < 1e-5
+
+
+def test_geometry_non_circularity_and_last_pass_persistence_holm():
+    """M2 + Minor 3 + Minor 4: No circular u@W_U target selection, and last-pass persistence excludes degenerate metrics."""
+    h = tiny_looped_model(seed=0, total_ut_steps=3, n_layers=2)
+    prompts = ["Alpha beta.", "Gamma delta."]
+
+    # 1. Default target/foil tokens are derived from clean top-2 margin (identical for any two orthogonal directions)
+    d1 = torch.zeros(h.d_model)
+    d1[0] = 1.0
+    d2 = torch.zeros(h.d_model)
+    d2[1] = 1.0
+    r1 = LP.compare_loop_steering_geometries(h, d1, prompts=prompts, visit=(2, 1), doses=(1.0,), n_controls=4, seed=0)
+    r2 = LP.compare_loop_steering_geometries(h, d2, prompts=prompts, visit=(2, 1), doses=(1.0,), n_controls=4, seed=0)
+    assert r1.target_token_source == "clean_top2_margin" and r2.target_token_source == "clean_top2_margin"
+    assert (r1.target_token_id, r1.foil_token_id) == (r2.target_token_id, r2.foil_token_id)
+
+    # 2. Across 25 random directions on a random-weight model at visit (2, 1), minimal-p rate is calibrated (NOT 93%!)
+    min_p_hits = 0
+    n_trials = 25
+    n_ctrl = 9
+    for s in range(n_trials):
+        g = torch.Generator().manual_seed(500 + s)
+        rand_dir = torch.randn(h.d_model, generator=g)
+        res = LP.compare_loop_steering_geometries(
+            h, rand_dir, prompts=prompts, visit=(2, 1), doses=(1.0,), n_controls=n_ctrl, seed=s
+        )
+        if res.dose_entries[0].p_lorentz_gain <= 1.0 / (n_ctrl + 1) + 1e-12:
+            min_p_hits += 1
+    assert min_p_hits <= 9, f"circularity regression: {min_p_hits}/{n_trials} hit minimal p"
+
+    # 3. Minor 3 + Minor 4: Final-pass injection excludes degenerate resid_l2 & cosine_retention from Holm (m=2)
+    r_final = LP.audit_loop_persistence(
+        h, LP.LoopVisitIntervention(pass_idx=2, layer_idx=1, direction=d1, dose=1.0),
+        prompts=prompts, n_controls=5, seed=0,
+    )
+    assert r_final.has_subsequent_pass is False
+    assert r_final.p_final_resid_l2 is None and r_final.p_final_resid_l2_holm is None
+    assert r_final.p_final_cosine is None and r_final.p_final_cosine_holm is None
+    assert set(r_final.holm_p_values) == {"final_kl", "final_logit_shift"}
+    assert r_final.holm_power["m_tests"] == 2
+    assert r_final.causality_barrier_ok is True and r_final.causality_barrier_max_diff == 0.0
+    assert "hook-isolation" in r_final.caveat
+    assert any("final recurrent pass" in w for w in r_final.warnings)
+
+    # 4. N6: bfloat16 norm-matching mismatch (> 1e-3) emits explicit quantization warning
+    h_bf16 = tiny_looped_model(seed=0, total_ut_steps=2, n_layers=2, d_model=32, d_mlp=64, dtype="bfloat16")
+    r_bf16 = LP.compare_loop_steering_geometries(
+        h_bf16, d1, prompts=["Alpha beta."], visit=(0, 0), doses=(2.0,), n_controls=3, seed=0
+    )
+    if r_bf16.max_token_norm_mismatch > 1e-3:
+        assert any("norm mismatch" in w for w in r_bf16.warnings)

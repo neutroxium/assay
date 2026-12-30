@@ -1,17 +1,26 @@
 """Hybrid recurrent-state and multi-lane residual-stream causal auditing.
 
-Supports hybrid models combining linear-recurrent state layers ``S_l`` (per-head log-decay ``g_t`` + write gate
-``beta_t``), sparse or full attention layers, and multi-lane residual streams (``hc_count > 1``):
-  1. :func:`clone_recurrent_cache` / :func:`splice_recurrent_state` (reversible FP32 splicing with SHA-256 restore).
-  2. :func:`isolate_state_delta` (``S_after - exp(sum(log_decay)) * S_before`` with float64 parity check).
-  3. :func:`audit_state_transfer` (donor state splice vs norm-matched scaled placebos & Haar state nulls).
-  4. :func:`audit_residual_lanes` (multi-lane sufficiency & necessity knockout vs discrete & orthogonal nulls).
+Supports hybrid models combining linear-recurrent / SSM state layers ``S_l`` (per-head log-decay ``g_t`` + write gate
+``beta_t``) and attention layers, across Assay's :class:`HybridRecurrentCache`, Hugging Face ``transformers >= 5.2``
+``DynamicCache`` (with ``LinearAttentionLayer`` / ``LinearAttentionAndFullAttentionLayer`` as used by Qwen3.5, Jamba,
+and Falcon-H1), legacy HF ``HybridCache`` / ``HybridMambaAttentionDynamicCache``
+layouts, and plain ``dict[int, Tensor]`` state mappings, plus multi-lane residual models (``hc_count > 1`` exposing
+``lane_gate`` modules):
+  1. :func:`clone_recurrent_cache` / :func:`splice_recurrent_state` (reversible splicing with full recurrent + KV +
+     conv SHA-256 restoration checks; never mutates caller caches in place).
+  2. :func:`isolate_state_delta` (``S_after - exp(sum(log_decay)) * S_before`` with explicit ``head_axis``
+     broadcasting and float64 parity check).
+  3. :func:`audit_state_transfer` (donor state splice vs norm-matched scaled placebos & Haar state nulls, with
+     explicit separation between the deterministic point-margin check ``beats_all_placebos_gap`` and null-calibrated
+     Haar p-values).
+  4. :func:`audit_residual_lanes` (multi-lane sufficiency & necessity knockout vs discrete & orthogonal nulls,
+     honoring explicit ``layers`` filters without contaminating via the readout gate).
 """
 
 from __future__ import annotations
 
-import copy
 import hashlib
+import inspect
 import itertools
 import math
 from collections.abc import Mapping, Sequence
@@ -28,11 +37,28 @@ from assay.core.model import ModelHandle
 from assay.core.stats import assess_holm_power, bootstrap_ci, empirical_p_upper, holm_bonferroni, json_safe
 
 __all__ = [
-    "HYBRID_STATE_PRESET", "cache_state_sha256", "clone_recurrent_cache", "RecurrentStateSplice",
-    "splice_recurrent_state", "StateDeltaResult", "isolate_state_delta", "PlaceboScaleEntry",
-    "StateTransferAuditResult", "audit_state_transfer", "LaneEntry", "ResidualLanesAuditResult",
+    "UnsupportedArchitectureError",
+    "HYBRID_STATE_PRESET",
+    "cache_state_sha256",
+    "cache_kv_sha256",
+    "cache_full_sha256",
+    "clone_recurrent_cache",
+    "RecurrentStateSplice",
+    "splice_recurrent_state",
+    "StateDeltaResult",
+    "isolate_state_delta",
+    "PlaceboScaleEntry",
+    "StateTransferAuditResult",
+    "audit_state_transfer",
+    "LaneEntry",
+    "ResidualLanesAuditResult",
     "audit_residual_lanes",
 ]
+
+
+class UnsupportedArchitectureError(ValueError):
+    """Raised when a model lacks an inspectable recurrent-state cache or multi-lane ``lane_gate`` modules."""
+
 
 HYBRID_STATE_PRESET: tuple[dict[str, str], ...] = (
     {"clean": "Note: vault alpha code is cedar-nine. ", "donor": "Note: vault alpha code is amber-four. ",
@@ -50,42 +76,290 @@ HYBRID_STATE_PRESET: tuple[dict[str, str], ...] = (
 )
 
 
+def _hf_layer_primary_state(layer_obj: Any) -> tuple[str, Any, torch.Tensor] | None:
+    """Locate the primary recurrent/SSM state tensor inside one HF ``DynamicCache.layers[i]`` entry."""
+    rec = getattr(layer_obj, "recurrent_states", None)
+    if isinstance(rec, Mapping):
+        for key in (0, *sorted(k for k in rec if k != 0)):
+            val = rec.get(key)
+            if torch.is_tensor(val) and val.numel() > 0:
+                return "recurrent_states_map", key, val
+    elif torch.is_tensor(rec) and rec.numel() > 0:
+        return "recurrent_states_attr", None, rec
+    ssm = getattr(layer_obj, "ssm_states", None)
+    if isinstance(ssm, Mapping):
+        for key in (0, *sorted(k for k in ssm if k != 0)):
+            val = ssm.get(key)
+            if torch.is_tensor(val) and val.numel() > 0:
+                return "ssm_states_map", key, val
+    elif torch.is_tensor(ssm) and ssm.numel() > 0:
+        return "ssm_states_attr", None, ssm
+    return None
+
+
 def _get_state_mapping(cache: Any) -> dict[int, torch.Tensor]:
     if isinstance(cache, Mapping):
         out: dict[int, torch.Tensor] = {}
         for k, v in cache.items():
             if not isinstance(k, int) or isinstance(k, bool) or not torch.is_tensor(v):
-                raise TypeError(f"recurrent cache entries must map int -> torch.Tensor, got {type(k).__name__}: {type(v).__name__}")
+                raise TypeError(
+                    f"recurrent cache entries must map int -> torch.Tensor, got {type(k).__name__}: {type(v).__name__}"
+                )
             out[int(k)] = v
         return out
+
+    # 1. Assay HybridRecurrentCache or custom cache with .recurrent_states
     states = getattr(cache, "recurrent_states", None)
     if isinstance(states, Mapping):
         return {int(k): v for k, v in states.items() if torch.is_tensor(v)}
     if isinstance(states, list):
         return {i: v for i, v in enumerate(states) if torch.is_tensor(v)}
-    raise TypeError(f"unsupported recurrent cache type {type(cache).__name__}; expected mapping or .recurrent_states")
+
+    # 2. transformers >= 5.2 DynamicCache (layers list with LinearAttentionLayer / LinearAttentionAndFullAttentionLayer)
+    layers_attr = getattr(cache, "layers", None)
+    if isinstance(layers_attr, list):
+        out = {}
+        for i, layer_obj in enumerate(layers_attr):
+            found = _hf_layer_primary_state(layer_obj)
+            if found is not None:
+                out[i] = found[2]
+        if out:
+            return out
+        raise UnsupportedArchitectureError(
+            f"cache {type(cache).__name__} contains {len(layers_attr)} layer(s) but exposes no inspectable "
+            "recurrent/SSM state tensors (attention-only KV caches do not support recurrent-state splicing)"
+        )
+
+    # 3. Legacy HF HybridMambaAttentionDynamicCache / MambaCache / HybridCache (.ssm_states)
+    ssm = getattr(cache, "ssm_states", None)
+    if isinstance(ssm, Mapping):
+        out = {int(k): v for k, v in ssm.items() if torch.is_tensor(v) and v.numel() > 0}
+        if out:
+            return out
+    elif isinstance(ssm, list):
+        out = {i: v for i, v in enumerate(ssm) if torch.is_tensor(v) and v.numel() > 0}
+        if out:
+            return out
+    elif torch.is_tensor(ssm) and ssm.ndim >= 2 and ssm.numel() > 0:
+        return {i: ssm[i] for i in range(int(ssm.shape[0]))}
+
+    raise UnsupportedArchitectureError(
+        f"unsupported cache type {type(cache).__name__}; recurrent-state auditing requires a cache exposing "
+        "inspectable recurrent/SSM state tensors (HybridRecurrentCache, HF DynamicCache with LinearAttentionLayer, "
+        "legacy HybridCache/MambaCache with ssm_states, or dict[int, Tensor])"
+    )
 
 
 def _set_state_tensor(cache: Any, layer: int, tensor: torch.Tensor) -> None:
-    target = cache if isinstance(cache, dict) else getattr(cache, "recurrent_states", None)
-    if isinstance(target, (dict, list)):
-        target[layer] = tensor
+    if isinstance(cache, dict):
+        cache[layer] = tensor
         return
-    raise TypeError(f"cannot mutate recurrent_states on cache type {type(cache).__name__}")
+    rec = getattr(cache, "recurrent_states", None)
+    if isinstance(rec, (dict, list)):
+        rec[layer] = tensor
+        return
+    layers_attr = getattr(cache, "layers", None)
+    if isinstance(layers_attr, list) and 0 <= layer < len(layers_attr):
+        layer_obj = layers_attr[layer]
+        found = _hf_layer_primary_state(layer_obj)
+        if found is not None:
+            kind, key, _ = found
+            if kind == "recurrent_states_map":
+                layer_obj.recurrent_states[key] = tensor
+                return
+            if kind == "recurrent_states_attr":
+                layer_obj.recurrent_states = tensor
+                return
+            if kind == "ssm_states_map":
+                layer_obj.ssm_states[key] = tensor
+                return
+            if kind == "ssm_states_attr":
+                layer_obj.ssm_states = tensor
+                return
+    ssm = getattr(cache, "ssm_states", None)
+    if isinstance(ssm, (dict, list)):
+        ssm[layer] = tensor
+        return
+    if torch.is_tensor(ssm) and ssm.ndim >= 2 and 0 <= layer < int(ssm.shape[0]):
+        ssm[layer].copy_(tensor.to(device=ssm.device, dtype=ssm.dtype))
+        return
+    raise UnsupportedArchitectureError(f"cannot mutate recurrent state at layer {layer} on cache type {type(cache).__name__}")
+
+
+def _hash_tensor(h: Any, tag: str, t: torch.Tensor) -> None:
+    tc = t.detach().cpu().contiguous()
+    h.update(f"{tag}:{tuple(tc.shape)}:{tc.dtype}:".encode() + tc.view(torch.uint8).numpy().tobytes())
 
 
 def cache_state_sha256(cache: Any) -> str:
-    """Deterministic SHA-256 over sorted ``(layer, shape, dtype, raw bytes)`` of all recurrent states."""
+    """Deterministic SHA-256 over sorted ``(layer, shape, dtype, raw bytes)`` of all recurrent/SSM states."""
     states = _get_state_mapping(cache)
     h = hashlib.sha256()
     for layer in sorted(states):
-        t = states[layer].detach().cpu().contiguous()
-        h.update(f"L{layer}:{tuple(t.shape)}:{t.dtype}:".encode() + t.view(torch.uint8).numpy().tobytes())
+        _hash_tensor(h, f"S{layer}", states[layer])
     return h.hexdigest()
 
 
+def cache_kv_sha256(cache: Any) -> str:
+    """Deterministic SHA-256 over all KV cache tensors, conv states, and sequence-length metadata in ``cache``."""
+    h = hashlib.sha256()
+    if isinstance(cache, Mapping):
+        h.update(b"mapping_no_kv")
+        return h.hexdigest()
+
+    # 1. Assay HybridRecurrentCache.kv_cache + aux tensors
+    kv_dict = getattr(cache, "kv_cache", None)
+    if isinstance(kv_dict, Mapping):
+        for layer in sorted(kv_dict):
+            pair = kv_dict[layer]
+            if isinstance(pair, (tuple, list)) and len(pair) == 2:
+                if torch.is_tensor(pair[0]):
+                    _hash_tensor(h, f"KV_K{layer}", pair[0])
+                if torch.is_tensor(pair[1]):
+                    _hash_tensor(h, f"KV_V{layer}", pair[1])
+    for aux_name in ("log_decays", "write_gates"):
+        aux = getattr(cache, aux_name, None)
+        if isinstance(aux, Mapping):
+            for layer in sorted(aux):
+                if torch.is_tensor(aux[layer]):
+                    _hash_tensor(h, f"{aux_name}{layer}", aux[layer])
+
+    # 2. HF transformers >= 5.2 DynamicCache.layers (keys, values, conv_states, extra recurrent_states)
+    layers_attr = getattr(cache, "layers", None)
+    if isinstance(layers_attr, list):
+        for i, layer_obj in enumerate(layers_attr):
+            k_t = getattr(layer_obj, "keys", None)
+            v_t = getattr(layer_obj, "values", None)
+            if torch.is_tensor(k_t):
+                _hash_tensor(h, f"DL_K{i}", k_t)
+            if torch.is_tensor(v_t):
+                _hash_tensor(h, f"DL_V{i}", v_t)
+            conv = getattr(layer_obj, "conv_states", None)
+            if isinstance(conv, Mapping):
+                for ck in sorted(conv):
+                    if torch.is_tensor(conv[ck]):
+                        _hash_tensor(h, f"DL_C{i}_{ck}", conv[ck])
+            elif torch.is_tensor(conv):
+                _hash_tensor(h, f"DL_C{i}", conv)
+
+    # 3. Legacy HF key_cache / value_cache / conv_states
+    for attr_name, tag in (("key_cache", "KC"), ("value_cache", "VC"), ("conv_states", "CS")):
+        val = getattr(cache, attr_name, None)
+        if isinstance(val, list):
+            for i, item in enumerate(val):
+                if torch.is_tensor(item):
+                    _hash_tensor(h, f"{tag}{i}", item)
+        elif isinstance(val, Mapping):
+            for i in sorted(val):
+                if torch.is_tensor(val[i]):
+                    _hash_tensor(h, f"{tag}{i}", val[i])
+        elif torch.is_tensor(val):
+            _hash_tensor(h, tag, val)
+
+    # 4. Sequence-length / seen-tokens metadata
+    seq_len: int | None = None
+    if hasattr(cache, "seq_len") and isinstance(cache.seq_len, int):
+        seq_len = int(cache.seq_len)
+    elif callable(getattr(cache, "get_seq_length", None)):
+        try:
+            seq_len = int(cache.get_seq_length())
+        except Exception:  # noqa: BLE001
+            seq_len = None
+    if seq_len is not None:
+        h.update(f"seq_len:{seq_len}".encode())
+    return h.hexdigest()
+
+
+def cache_full_sha256(cache: Any) -> str:
+    """Combined deterministic SHA-256 over BOTH recurrent/SSM states AND KV/conv cache tensors."""
+    h = hashlib.sha256()
+    h.update(cache_state_sha256(cache).encode("ascii"))
+    h.update(b":")
+    h.update(cache_kv_sha256(cache).encode("ascii"))
+    return h.hexdigest()
+
+
+def _clone_value(obj: Any, memo: dict[int, Any]) -> Any:
+    """Detach-and-clone recursive deep copy safe for both leaf and non-leaf PyTorch tensors."""
+    if obj is None or isinstance(obj, (bool, int, float, str, bytes)):
+        return obj
+    if torch.is_tensor(obj):
+        return obj.detach().clone()
+    oid = id(obj)
+    if oid in memo:
+        return memo[oid]
+    if isinstance(obj, dict):
+        res: Any = {}
+        memo[oid] = res
+        for k, v in obj.items():
+            res[_clone_value(k, memo)] = _clone_value(v, memo)
+        return res
+    if isinstance(obj, list):
+        res = []
+        memo[oid] = res
+        for item in obj:
+            res.append(_clone_value(item, memo))
+        return res
+    if isinstance(obj, tuple):
+        res = tuple(_clone_value(item, memo) for item in obj)
+        memo[oid] = res
+        return res
+    if isinstance(obj, set):
+        res = {_clone_value(item, memo) for item in obj}
+        memo[oid] = res
+        return res
+    if isinstance(obj, type):
+        return obj
+    # Generic object (e.g. HF DynamicCache, LinearAttentionLayer, DynamicLayer, HybridCache)
+    cls = type(obj)
+    if hasattr(obj, "__dict__"):
+        inst = cls.__new__(cls)
+        memo[oid] = inst
+        for k, v in obj.__dict__.items():
+            setattr(inst, k, _clone_value(v, memo))
+        return inst
+    return obj
+
+
+def _snapshot_cache_kv_and_conv(cache: Any) -> dict[str, Any]:
+    """Deep-clone KV, conv, and seq_len containers from ``cache`` so in-place mutations can be reverted."""
+    snap: dict[str, Any] = {}
+    memo: dict[int, Any] = {}
+    if isinstance(cache, Mapping):
+        return snap
+    for attr in ("kv_cache", "log_decays", "write_gates", "key_cache", "value_cache", "conv_states", "seq_len"):
+        if hasattr(cache, attr):
+            snap[attr] = _clone_value(getattr(cache, attr), memo)
+    layers_attr = getattr(cache, "layers", None)
+    if isinstance(layers_attr, list):
+        layer_snaps: list[dict[str, Any]] = []
+        for layer_obj in layers_attr:
+            ls: dict[str, Any] = {}
+            for a in ("keys", "values", "conv_states", "is_initialized", "has_previous_state"):
+                if hasattr(layer_obj, a):
+                    ls[a] = _clone_value(getattr(layer_obj, a), memo)
+            layer_snaps.append(ls)
+        snap["_layers_kv"] = layer_snaps
+    return snap
+
+
+def _restore_cache_kv_and_conv(cache: Any, snap: dict[str, Any]) -> None:
+    if not snap or isinstance(cache, Mapping):
+        return
+    memo: dict[int, Any] = {}
+    for attr in ("kv_cache", "log_decays", "write_gates", "key_cache", "value_cache", "conv_states", "seq_len"):
+        if attr in snap:
+            setattr(cache, attr, _clone_value(snap[attr], memo))
+    if "_layers_kv" in snap:
+        layers_attr = getattr(cache, "layers", None)
+        if isinstance(layers_attr, list) and len(layers_attr) == len(snap["_layers_kv"]):
+            for layer_obj, ls in zip(layers_attr, snap["_layers_kv"]):
+                for a, v in ls.items():
+                    setattr(layer_obj, a, _clone_value(v, memo))
+
+
 def clone_recurrent_cache(cache: Any) -> Any:
-    """Deep-clone a recurrent cache with exact FP32 recurrent-state tensors (no aliasing with the source)."""
+    """Deep-clone a recurrent/hybrid cache (both recurrent/SSM states AND KV/conv caches, zero aliasing)."""
     states = _get_state_mapping(cache)
     if any(not bool(torch.isfinite(t).all()) for t in states.values()):
         raise FloatingPointError("recurrent state contains NaN or Inf")
@@ -93,7 +367,8 @@ def clone_recurrent_cache(cache: Any) -> Any:
         return {int(k): v.detach().clone().to(dtype=torch.float32) for k, v in states.items()}
     if callable(getattr(cache, "clone", None)):
         return cache.clone()
-    cloned = copy.deepcopy(cache)
+    cloned = _clone_value(cache, {})
+    # Preserve FP32 recurrent states on custom caches with top-level .recurrent_states
     c_states = getattr(cloned, "recurrent_states", None)
     if isinstance(c_states, dict):
         for k, v in list(c_states.items()):
@@ -107,7 +382,7 @@ def clone_recurrent_cache(cache: Any) -> Any:
 
 
 class RecurrentStateSplice:
-    """Reversible context manager splicing per-layer FP32 recurrent states with SHA-256 restoration checks."""
+    """Reversible context manager splicing per-layer recurrent states with full recurrent + KV SHA-256 restoration."""
 
     def __init__(
         self, clean_cache: Any, donor_cache: Any | None, *, layers: Sequence[int] | None = None,
@@ -118,7 +393,7 @@ class RecurrentStateSplice:
         self.clean_cache, self.donor_cache, self.scale = clean_cache, donor_cache, float(scale)
         clean_states = _get_state_mapping(clean_cache)
         if not clean_states:
-            raise ValueError("clean_cache holds no recurrent state tensors")
+            raise UnsupportedArchitectureError("clean_cache holds no recurrent state tensors")
         donor_states = (
             {int(k): v for k, v in state_override.items()} if state_override is not None else _get_state_mapping(donor_cache)
         )
@@ -129,37 +404,57 @@ class RecurrentStateSplice:
         for L in self.layers:
             if L not in clean_states or L not in donor_states:
                 raise IndexError(f"layer {L} missing from clean_cache or donor_cache recurrent states")
+            target_dtype = clean_states[L].dtype if clean_states[L].is_floating_point() else torch.float32
             src = donor_states[L].detach().to(device=clean_states[L].device, dtype=torch.float32)
             if tuple(src.shape) != tuple(clean_states[L].shape):
                 raise ValueError(f"layer {L} state shape mismatch: {tuple(clean_states[L].shape)} vs {tuple(src.shape)}")
-            rep = (src * self.scale).clone()
+            rep = (src * self.scale).to(dtype=target_dtype).clone()
             if not bool(torch.isfinite(rep).all()):
                 raise FloatingPointError(f"spliced recurrent state at layer {L} is non-finite")
             self._replacements[L] = rep
         self._saved: dict[int, torch.Tensor] = {}
+        self._saved_kv: dict[str, Any] = {}
         self.sha256_before = self.sha256_spliced = self.sha256_after = ""
+        self.kv_sha256_before = self.kv_sha256_after = ""
+        self.full_sha256_before = self.full_sha256_after = ""
+        self.kv_restored = False
         self.restored = False
 
     def __enter__(self) -> Any:
         clean_states = _get_state_mapping(self.clean_cache)
         self.sha256_before = cache_state_sha256(self.clean_cache)
-        self._saved = {L: clean_states[L].detach().clone() for L in self.layers}
+        self.kv_sha256_before = cache_kv_sha256(self.clean_cache)
+        self.full_sha256_before = cache_full_sha256(self.clean_cache)
+        self._saved = {L: clean_states[L].detach().clone() for L in sorted(clean_states)}
+        self._saved_kv = _snapshot_cache_kv_and_conv(self.clean_cache)
         for L, rep in self._replacements.items():
             _set_state_tensor(self.clean_cache, L, rep.clone())
         self.sha256_spliced = cache_state_sha256(self.clean_cache)
+        self.kv_restored = False
         self.restored = False
         return self.clean_cache
 
     def __exit__(self, *exc: Any) -> None:
         for L, orig in self._saved.items():
             _set_state_tensor(self.clean_cache, L, orig)
+        _restore_cache_kv_and_conv(self.clean_cache, self._saved_kv)
         self.sha256_after = cache_state_sha256(self.clean_cache)
-        self.restored = self.sha256_before == self.sha256_after
+        self.kv_sha256_after = cache_kv_sha256(self.clean_cache)
+        self.full_sha256_after = cache_full_sha256(self.clean_cache)
+        self.kv_restored = self.kv_sha256_before == self.kv_sha256_after
+        self.restored = (
+            self.sha256_before == self.sha256_after
+            and self.kv_restored
+            and self.full_sha256_before == self.full_sha256_after
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return json_safe({
             "layers": self.layers, "scale": self.scale, "sha256_before": self.sha256_before,
-            "sha256_spliced": self.sha256_spliced, "sha256_after": self.sha256_after, "restored": self.restored,
+            "sha256_spliced": self.sha256_spliced, "sha256_after": self.sha256_after,
+            "kv_sha256_before": self.kv_sha256_before, "kv_sha256_after": self.kv_sha256_after,
+            "full_sha256_before": self.full_sha256_before, "full_sha256_after": self.full_sha256_after,
+            "kv_restored": self.kv_restored, "restored": self.restored,
         })
 
 
@@ -167,7 +462,7 @@ def splice_recurrent_state(
     clean_cache: Any, donor_cache: Any | None, *, layers: Sequence[int] | None = None,
     scale: float = 1.0, state_override: Mapping[int, torch.Tensor] | None = None,
 ) -> RecurrentStateSplice:
-    """Return a reversible :class:`RecurrentStateSplice` context manager for per-layer FP32 state splicing."""
+    """Return a reversible :class:`RecurrentStateSplice` context manager for per-layer state splicing."""
     return RecurrentStateSplice(clean_cache, donor_cache, layers=layers, scale=scale, state_override=state_override)
 
 
@@ -203,16 +498,25 @@ def isolate_state_delta(
     state_after: torch.Tensor,
     log_decay_sum: torch.Tensor | float,
     *,
+    head_axis: int = 1,
     f64_rtol: float = 1e-5,
     f64_atol: float = 1e-6,
 ) -> StateDeltaResult:
-    """Compute exact decay-isolated state write ``delta_S = S_after - exp(log_decay_sum) * S_before`` with FP64 check."""
+    """Compute exact decay-isolated state write ``delta_S = S_after - exp(log_decay_sum) * S_before`` with FP64 check.
+
+    A 1-D per-head ``log_decay_sum`` tensor is broadcast strictly along ``head_axis`` (default ``1``, matching
+    ``[B, H, D_k, D_v]``), never inferred by matching an arbitrary dimension size (which would silently mis-align
+    when ``n_heads == state_dim`` or ``batch == n_heads``). A 2-D ``[B, H]`` tensor broadcasts over trailing dims.
+    """
     if not torch.is_tensor(state_before) or not torch.is_tensor(state_after):
         raise TypeError("state_before and state_after must be torch.Tensor objects")
     if tuple(state_before.shape) != tuple(state_after.shape):
         raise ValueError(f"state_before shape {tuple(state_before.shape)} != state_after {tuple(state_after.shape)}")
     if not bool(torch.isfinite(state_before).all()) or not bool(torch.isfinite(state_after).all()):
         raise FloatingPointError("state_before and state_after must be finite")
+    if isinstance(head_axis, bool) or not isinstance(head_axis, int):
+        raise ValueError(f"head_axis must be an integer, got {head_axis!r}")
+
     decay_t = (
         log_decay_sum.detach().to(device=state_before.device)
         if torch.is_tensor(log_decay_sum)
@@ -220,9 +524,35 @@ def isolate_state_delta(
     )
     if not bool(torch.isfinite(decay_t).all()):
         raise FloatingPointError("log_decay_sum must be finite")
+
     shape = tuple(int(s) for s in state_before.shape)
-    if decay_t.ndim < len(shape) and tuple(decay_t.shape) == shape[: decay_t.ndim]:
-        decay_t = decay_t.reshape(*decay_t.shape, *([1] * (len(shape) - decay_t.ndim)))
+    ndim = len(shape)
+    if decay_t.ndim == 0:
+        pass
+    elif decay_t.ndim == 1 and ndim >= 2:
+        ax = head_axis if head_axis >= 0 else ndim + head_axis
+        if not 0 <= ax < ndim:
+            raise IndexError(f"head_axis {head_axis} out of range for state ndim={ndim}")
+        d0 = int(decay_t.shape[0])
+        if d0 == shape[ax]:
+            target_shape = [1] * ndim
+            target_shape[ax] = d0
+            decay_t = decay_t.reshape(*target_shape)
+        elif d0 == 1:
+            decay_t = decay_t.reshape(*([1] * ndim))
+        else:
+            raise ValueError(
+                f"1-D log_decay_sum length {d0} does not match head_axis={ax} (size {shape[ax]}) of state shape {shape}"
+            )
+    elif decay_t.ndim < ndim:
+        # Prefix broadcast (e.g. [B, H] -> [B, H, 1, 1]): never silently right-align intermediate-rank decay tensors
+        prefix = shape[: decay_t.ndim]
+        if all(int(a) in (1, int(b)) for a, b in zip(decay_t.shape, prefix)):
+            decay_t = decay_t.reshape(*decay_t.shape, *([1] * (ndim - decay_t.ndim)))
+        else:
+            raise ValueError(
+                f"log_decay_sum shape {tuple(decay_t.shape)} is not prefix-broadcastable to state shape {shape}"
+            )
     try:
         torch.broadcast_shapes(tuple(decay_t.shape), shape)
     except RuntimeError as exc:
@@ -257,14 +587,83 @@ def _prefill_cache(h: ModelHandle, text: str) -> Any:
         out = h.model(**h.model_inputs([text]), use_cache=True)
     cache = getattr(out, "past_key_values", None)
     if cache is None:
-        raise ValueError(f"model {h.name!r} did not return past_key_values with use_cache=True")
+        cache = getattr(out, "cache_params", None)
+    if cache is None:
+        raise UnsupportedArchitectureError(
+            f"model {h.name!r} did not return past_key_values/cache_params with use_cache=True"
+        )
     _get_state_mapping(cache)
     return cache
 
 
+def _cache_forward_kwarg(model: Any) -> str:
+    """Return ``'cache'`` for HF ``transformers >= 5.24`` signatures that replaced ``past_key_values``, else ``'past_key_values'``."""
+    try:
+        params = inspect.signature(model.forward).parameters
+    except (TypeError, ValueError):
+        return "past_key_values"
+    if "cache" in params and "past_key_values" not in params:
+        return "cache"
+    return "past_key_values"
+
+
 def _score_suffix_last(h: ModelHandle, suffix: str, cache: Any) -> tuple[torch.Tensor, torch.Tensor]:
+    """Score suffix next-token logits token-by-token on a deep clone of ``cache`` so caller caches stay untouched.
+
+    Stepping token-by-token ensures hybrid SSM architectures whose HF implementations only read cached recurrent
+    states on single-token decode steps (e.g., Jamba's ``seq_len == 1`` fast path) genuinely consume the spliced state.
+    """
+    work_cache = clone_recurrent_cache(cache)
+    tok = getattr(h, "tokenizer", None)
+    if callable(tok):
+        try:
+            raw = tok([suffix], return_tensors="pt", padding=False, add_special_tokens=False)
+            enc = {k: v.to(h.device) for k, v in raw.items() if torch.is_tensor(v)}
+        except TypeError:
+            enc = h.model_inputs([suffix])
+    else:
+        enc = h.model_inputs([suffix])
+    input_ids = enc["input_ids"]
+    seq_len = int(input_ids.shape[1])
+    if seq_len < 1:
+        raise ValueError("suffix tokenized to 0 tokens")
+    past_len = 0
+    if callable(getattr(work_cache, "get_seq_length", None)):
+        try:
+            past_len = int(work_cache.get_seq_length())
+        except Exception:  # noqa: BLE001
+            past_len = 0
+    elif isinstance(getattr(work_cache, "seq_len", None), int):
+        past_len = int(work_cache.seq_len)
+
+    cache_kw = _cache_forward_kwarg(h.model)
+    mask_full = enc.get("attention_mask")
+    out: Any = None
     with torch.no_grad():
-        out = h.model(**h.model_inputs([suffix]), past_key_values=cache, use_cache=False)
+        for step in range(seq_len):
+            step_ids = input_ids[:, step : step + 1]
+            fwd_kw: dict[str, Any] = {
+                "input_ids": step_ids,
+                "use_cache": True,
+                cache_kw: work_cache,
+            }
+            if mask_full is not None:
+                step_mask = mask_full[:, : step + 1]
+                if past_len > 0:
+                    prefix_ones = torch.ones(
+                        (step_mask.shape[0], past_len),
+                        dtype=step_mask.dtype,
+                        device=step_mask.device,
+                    )
+                    fwd_kw["attention_mask"] = torch.cat([prefix_ones, step_mask], dim=1)
+                else:
+                    fwd_kw["attention_mask"] = step_mask
+            out = h.model(**fwd_kw)
+            next_cache = getattr(out, "past_key_values", None)
+            if next_cache is None:
+                next_cache = getattr(out, "cache_params", None)
+            if next_cache is not None:
+                work_cache = next_cache
     lg = out.logits[0, -1].detach().double().cpu()
     if not bool(torch.isfinite(lg).all()):
         raise FloatingPointError("model produced non-finite suffix logits")
@@ -293,7 +692,12 @@ class PlaceboScaleEntry:
 
 @dataclass
 class StateTransferAuditResult:
-    """Null-calibrated causal recurrent-state transfer audit result."""
+    """Null-calibrated causal recurrent-state transfer audit result.
+
+    ``beats_all_placebos_gap`` (and ``min_placebo_gap_margin``) is a deterministic point-margin check comparing donor
+    gap recovery against the fixed scaled neutral-prefix placebos; statistical significance is calibrated strictly by
+    the ``n_controls`` Haar-random state nulls (``p_gap_recovery_holm``, ``beats_haar_gap``).
+    """
 
     kind: str
     hybrid_mode: str
@@ -339,6 +743,7 @@ class StateTransferAuditResult:
     weights_restored: bool
     hooks_clean: bool
     restored: bool
+    min_placebo_gap_margin: float = 0.0
     warnings: list[str] = field(default_factory=list)
     caveat: str = ""
 
@@ -381,14 +786,19 @@ def _build_transfer_contexts(
             eff_layers = sorted(c_states) if layers is None else [int(L) for L in layers]
             if not eff_layers or any(L not in c_states for L in eff_layers):
                 raise IndexError(f"requested recurrent layers {eff_layers} not available in {sorted(c_states)}")
+        c_full_sha = cache_full_sha256(c_cache)
+        d_full_sha = cache_full_sha256(d_cache)
+        # _score_suffix_last clones the cache internally so c_cache and d_cache stay bit-identical
         lg_c, lp_c = _score_suffix_last(h, s_txt, c_cache)
         lg_d, lp_d = _score_suffix_last(h, s_txt, d_cache)
+        if cache_full_sha256(c_cache) != c_full_sha or cache_full_sha256(d_cache) != d_full_sha:
+            raise RuntimeError("baseline suffix scoring unexpectedly mutated a cached recurrent/KV state")
         top1_c, top1_d = int(lg_c.argmax().item()), int(lg_d.argmax().item())
         tgt_id, foil_id = (top1_d, top1_c) if top1_d != top1_c else tuple(int(x) for x in torch.topk(lg_c, k=2).indices.tolist())
         gap_c, gap_d = float((lg_c[tgt_id] - lg_c[foil_id]).item()), float((lg_d[tgt_id] - lg_d[foil_id]).item())
         contexts.append({
             "clean_cache": c_cache, "donor_cache": d_cache, "donor_states": d_states, "neutral_states": n_states,
-            "donor_sha": cache_state_sha256(d_cache), "suffix": s_txt, "lp_c": lp_c, "lp_d": lp_d,
+            "clean_full_sha": c_full_sha, "donor_full_sha": d_full_sha, "suffix": s_txt, "lp_c": lp_c, "lp_d": lp_d,
             "top1_c": top1_c, "top1_d": top1_d, "tgt_id": tgt_id, "foil_id": foil_id, "gap_c": gap_c,
             "base_gap": gap_d - gap_c, "base_kl": float(kl_rows(lp_c.unsqueeze(0), lp_d.unsqueeze(0)).item()),
         })
@@ -403,10 +813,17 @@ def _eval_splice_batch(
     shifts, kls_c, kls_d, flips, matches = [], [], [], [], []
     restored = True
     for p, ov in zip(contexts, overrides):
-        ctx = splice_recurrent_state(p["clean_cache"], p["donor_cache"], layers=layers, state_override=ov)
+        # Always operate on a deep clone of clean_cache so caller KV & recurrent caches are NEVER mutated in place
+        work_cache = clone_recurrent_cache(p["clean_cache"])
+        ctx = splice_recurrent_state(work_cache, p["donor_cache"], layers=layers, state_override=ov)
         with ctx as sp:
             lg_s, lp_s = _score_suffix_last(h, p["suffix"], sp)
-        restored = restored and ctx.restored and (cache_state_sha256(p["donor_cache"]) == p["donor_sha"])
+        restored = (
+            restored
+            and ctx.restored
+            and (cache_full_sha256(p["clean_cache"]) == p["clean_full_sha"])
+            and (cache_full_sha256(p["donor_cache"]) == p["donor_full_sha"])
+        )
         shifts.append(float((lg_s[p["tgt_id"]] - lg_s[p["foil_id"]]).item()) - p["gap_c"])
         kls_c.append(float(kl_rows(p["lp_c"].unsqueeze(0), lp_s.unsqueeze(0)).item()))
         kls_d.append(float(kl_rows(p["lp_d"].unsqueeze(0), lp_s.unsqueeze(0)).item()))
@@ -484,6 +901,7 @@ def audit_state_transfer(
         ["near-zero baseline donor-vs-clean logit gap; gap recovery ratio may be noisy"]
         if abs(mean_base_gap) <= 1e-6 else []
     )
+    min_placebo_margin = float(donor_gap_rec - max(e.logit_gap_recovery for e in placebos))
     w_ok, h_ok = full_weights_sha256(h) == w_before, count_hooks(h) == hooks_before
     return StateTransferAuditResult(
         kind="hybrid", hybrid_mode="state_transfer", model=h.name, family=h.family, layers=eff_layers,
@@ -500,14 +918,17 @@ def audit_state_transfer(
         holm_p_values={"gap_recovery": q_gap, "kl_from_clean": q_kl, "greedy_flip_rate": q_fl},
         holm_power=hp, min_attainable_p_holm=float(hp["min_attainable_p_holm"]),
         power_sufficient=bool(hp["power_sufficient"]), exploratory=not bool(hp["power_sufficient"]),
-        beats_all_placebos_gap=bool(donor_gap_rec > max(e.logit_gap_recovery for e in placebos) + 1e-12),
+        beats_all_placebos_gap=bool(min_placebo_margin > 1e-12),
         beats_haar_gap=bool(q_gap <= alpha and hp["power_sufficient"]),
         caches_restored=bool(all_restored), weights_restored=w_ok, hooks_clean=h_ok,
-        restored=bool(all_restored and w_ok and h_ok), warnings=warnings,
+        restored=bool(all_restored and w_ok and h_ok),
+        min_placebo_gap_margin=min_placebo_margin,
+        warnings=warnings,
         caveat=(
-            "Recurrent-state transfer splices only linear-recurrent state tensors S_l while keeping clean KV caches "
-            "intact. Beating norm-matched scaled placebos and Haar state nulls on a small prompt set does not by "
-            "itself establish general out-of-distribution memory transfer."
+            "Recurrent-state transfer splices only linear-recurrent/SSM state tensors S_l on deep-cloned caches while "
+            "verifying both recurrent and KV/conv cache SHA-256 integrity. beats_all_placebos_gap (and "
+            "min_placebo_gap_margin) is a deterministic point-margin check against the fixed scaled neutral placebos, "
+            "distinct from the null-calibrated Haar state p-values (p_gap_recovery_holm, beats_haar_gap)."
         ),
     )
 
@@ -570,6 +991,7 @@ class ResidualLanesAuditResult:
     weights_restored: bool
     hooks_clean: bool
     restored: bool
+    include_readout: bool = True
     warnings: list[str] = field(default_factory=list)
     caveat: str = ""
 
@@ -577,22 +999,36 @@ class ResidualLanesAuditResult:
         return json_safe(asdict(self))
 
 
-def _lane_gate_modules(h: ModelHandle, layers: Sequence[int] | None) -> tuple[int, list[int], list[torch.nn.Module]]:
+def _lane_gate_modules(
+    h: ModelHandle,
+    layers: Sequence[int] | None,
+    *,
+    include_readout: bool | None = None,
+) -> tuple[int, list[int], list[torch.nn.Module], bool]:
     hc = getattr(h.config, "hc_count", None)
     if hc is None:
         hc = h.meta.get("hc_count")
     if isinstance(hc, bool) or not isinstance(hc, int) or hc < 2:
-        raise ValueError(f"audit_residual_lanes requires a multi-lane model with hc_count >= 2, got {hc!r}")
+        raise UnsupportedArchitectureError(
+            f"audit_residual_lanes requires a multi-lane model with hc_count >= 2, got {hc!r}"
+        )
     eff_layers = list(range(h.n_layers)) if layers is None else [int(L) for L in layers]
     if not eff_layers or any(not 0 <= L < h.n_layers for L in eff_layers):
         raise IndexError(f"layers {eff_layers} out of range [0, {h.n_layers})")
     mods = [g for L in eff_layers if (g := getattr(h.adapter.layer(L), "lane_gate", None)) is not None]
-    readout = getattr(getattr(h.model, "model", h.model), "lane_readout", None)
-    if readout is not None and getattr(readout, "lane_gate", None) is not None:
-        mods.append(readout.lane_gate)
+    # Only include the final readout gate when layers is None (all layers) or caller explicitly sets include_readout=True
+    want_readout = (layers is None) if include_readout is None else bool(include_readout)
+    readout_included = False
+    if want_readout:
+        readout = getattr(getattr(h.model, "model", h.model), "lane_readout", None)
+        if readout is not None and getattr(readout, "lane_gate", None) is not None:
+            mods.append(readout.lane_gate)
+            readout_included = True
     if not mods:
-        raise ValueError(f"model {h.name!r} exposes no hookable lane_gate modules for multi-lane auditing")
-    return hc, eff_layers, mods
+        raise UnsupportedArchitectureError(
+            f"model {h.name!r} exposes no hookable lane_gate modules on layers {eff_layers} for multi-lane auditing"
+        )
+    return hc, eff_layers, mods, readout_included
 
 
 def _eval_lane_matrix(
@@ -654,8 +1090,15 @@ def _eval_orthogonal_lane_nulls(
 
 
 def audit_residual_lanes(
-    h: ModelHandle, prompts: Sequence[str] | None = None, *, target_lanes: Sequence[int] | None = None,
-    layers: Sequence[int] | None = None, n_controls: int = 19, alpha: float = 0.05, seed: int = 0,
+    h: ModelHandle,
+    prompts: Sequence[str] | None = None,
+    *,
+    target_lanes: Sequence[int] | None = None,
+    layers: Sequence[int] | None = None,
+    include_readout: bool | None = None,
+    n_controls: int = 19,
+    alpha: float = 0.05,
+    seed: int = 0,
 ) -> ResidualLanesAuditResult:
     """Audit multi-lane residual streams (``hc_count > 1``) for lane necessity & sufficiency against matched nulls."""
     if isinstance(n_controls, bool) or not isinstance(n_controls, int) or n_controls < 1:
@@ -663,7 +1106,9 @@ def audit_residual_lanes(
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise ValueError(f"seed must be an integer, got {seed!r}")
 
-    hc, eff_layers, gate_mods = _lane_gate_modules(h, layers)
+    hc, eff_layers, gate_mods, readout_included = _lane_gate_modules(
+        h, layers, include_readout=include_readout
+    )
     t_lanes = [0] if target_lanes is None else sorted({int(c) for c in target_lanes})
     if not t_lanes or len(t_lanes) >= hc or any(not 0 <= c < hc for c in t_lanes):
         raise ValueError(f"target_lanes must be a non-empty proper subset of 0..{hc - 1}, got {target_lanes!r}")
@@ -732,10 +1177,12 @@ def audit_residual_lanes(
         min_attainable_p_holm=float(hp["min_attainable_p_holm"]), power_sufficient=bool(hp["power_sufficient"]),
         exploratory=not bool(hp["power_sufficient"]), clean_after_max_abs_diff=max_diff,
         weights_restored=w_ok, hooks_clean=h_ok, restored=bool(max_diff == 0.0 and w_ok and h_ok),
+        include_readout=readout_included,
         warnings=[str(hp["warning"])] if hp["warning"] else [],
         caveat=(
             "Lane knockouts test coordinate-axis lanes against both exhaustive discrete lane subsets and "
-            "Haar-orthogonal rotated lane subspaces of equal dimension. Small discrete lane counts (e.g. hc_count=4) "
-            "floor the discrete permutation p-value at 1 / C(hc_count, k)."
+            "Haar-orthogonal rotated lane subspaces of equal dimension. When explicit layers are passed, only those "
+            "layers' lane_gate modules are hooked (readout gate is included only when layers is None or "
+            "include_readout=True). Small discrete lane counts floor the discrete permutation p-value at 1 / C(hc, k)."
         ),
     )
