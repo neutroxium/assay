@@ -47,6 +47,7 @@ REPORT_KINDS: tuple[str, ...] = (
     "geometry",
     "hybrid",
     "loop",
+    "moe",
     "compare",
 )
 
@@ -1262,6 +1263,65 @@ def _render_loop_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> 
     ]
 
 
+def _render_moe_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
+    mmode = d.get("moe_mode")
+    if mmode not in ("routing", "knockout"):
+        raise ValueError(f"malformed report payload: invalid or missing moe_mode {mmode!r}")
+    lines.append(
+        f"- **Model:** {ctx.code(d.get('model'))} | **Mode:** {ctx.code(mmode)} | **Prompts:** {ctx.fmt(d.get('n_prompts'))}"
+    )
+    if mmode == "routing":
+        les = _as_list_of_maps(d, "layer_entries", required=True)
+        lines += [
+            f"- **Summary:** mean norm_entropy={ctx.fmt(d.get('mean_normalized_entropy'))}, "
+            f"mean Gini={ctx.fmt(d.get('mean_load_balance_gini'))}, "
+            f"mean router-lens top-1={ctx.fmt(d.get('mean_token_lens_top1_agreement'))}",
+            "",
+            "## Per-Layer Routing & Router Logit Lens",
+            "",
+            ctx.table(
+                ["Layer", "Experts", "Entropy", "Eff E", "Active", "Gini", "CV", "Lens top-1", "Lens cos", "Norm rho"],
+                [
+                    [e.get("layer"), f"{e.get('num_experts')} (top-{e.get('top_k')})", e.get("mean_routing_entropy"),
+                     e.get("mean_effective_experts"), e.get("active_experts"), e.get("load_balance_gini"),
+                     e.get("load_balance_cv"), e.get("token_lens_top1_agreement"), e.get("token_lens_logit_cosine"),
+                     e.get("resid_norm_router_norm_spearman")]
+                    for e in les
+                ],
+            ),
+        ]
+        return
+
+    lines += [
+        f"- **Target:** L{ctx.fmt(d.get('layer'))} experts={ctx.code(d.get('target_experts'))} / {ctx.fmt(d.get('num_experts'))} | "
+        f"**Coverage:** {ctx.fmt(d.get('target_token_coverage'))} | **Controls:** {ctx.fmt(d.get('n_controls'))} | "
+        f"**Restored:** {ctx.fmt(d.get('restored'))}",
+        "",
+        "## Causal Expert Knockout vs Random & Frequency-Matched Nulls",
+        "",
+        ctx.table(
+            ["Metric", "Target", "95% CI", "p_rand (Holm)", "p_freq (Holm)"],
+            [
+                ["KL from clean", d.get("target_kl"), _fmt_ci(ctx, d.get("target_kl_ci_95"), "target_kl_ci_95"),
+                 d.get("p_kl_random_holm"), d.get("p_kl_freq_matched_holm")],
+                ["Logit L2 shift", d.get("target_logit_shift"), _fmt_ci(ctx, d.get("target_logit_shift_ci_95"), "target_logit_shift_ci_95"),
+                 d.get("p_shift_random_holm"), d.get("p_shift_freq_matched_holm")],
+            ],
+        ),
+    ]
+    cc = d.get("compile_check")
+    if isinstance(cc, Mapping):
+        lines += [
+            "",
+            "## Compiled W_down Zeroing Parity Check",
+            "",
+            ctx.table(
+                ["Equal", "Max |diff|", "Tolerance", "Weights restored", "Restored"],
+                [[cc.get("equal"), cc.get("max_abs_diff"), cc.get("tolerance"), cc.get("weights_restored"), cc.get("restored")]],
+            ),
+        ]
+
+
 def _render_compare_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> None:
     la = d.get("label_a", "A")
     lb = d.get("label_b", "B")
@@ -1382,6 +1442,8 @@ def _render_markdown_impl(
         _render_hybrid_md(ctx, data, lines)
     elif kind == "loop":
         _render_loop_md(ctx, data, lines)
+    elif kind == "moe":
+        _render_moe_md(ctx, data, lines)
     elif kind == "compare":
         _render_compare_md(ctx, data, lines)
     elif utility_kind == "info":

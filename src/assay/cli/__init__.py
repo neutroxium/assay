@@ -86,6 +86,7 @@ from .commands_v06 import (
 from .commands_v07 import (
     _cmd_hybrid,
     _cmd_loop,
+    _cmd_moe,
 )
 from .common import (
     DEFAULT_MODEL,
@@ -234,6 +235,7 @@ _INTERNAL_COMPAT = (
     _cmd_info,
     _cmd_interactions,
     _cmd_loop,
+    _cmd_moe,
     _cmd_oscilloscope,
     _cmd_patch,
     _cmd_phase,

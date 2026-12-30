@@ -67,6 +67,7 @@ PREREG_VERBS: tuple[str, ...] = (
     "geometry",
     "hybrid",
     "loop",
+    "moe",
 )
 
 DETERMINISTIC_VERBS: frozenset[str] = frozenset({
@@ -594,6 +595,10 @@ def infer_result_kind(result: Mapping[str, Any]) -> str | None:
         k in result for k in ("pass_metrics", "dose_entries")
     ):
         return "loop"
+    if "moe_mode" in result and any(
+        k in result for k in ("layer_entries", "control_random_kls")
+    ):
+        return "moe"
     return None
 
 
@@ -613,6 +618,7 @@ _STOCHASTIC_MODES: frozenset[str] = frozenset({
     "lanes",
     "persistence",
     "geometry",
+    "knockout",
 })
 
 
@@ -628,6 +634,7 @@ def _is_deterministic_result(verb: str, result: Mapping[str, Any], spec_mode: st
         (verb == "scan" and eff_mode in ("weight", "outliers"))
         or (verb == "patch" and eff_mode == "dla")
         or (verb == "geometry" and eff_mode == "spectrum")
+        or (verb == "moe" and eff_mode == "routing")
     )
 
 
@@ -639,6 +646,7 @@ _VERB_MODE_KEYS: dict[str, str] = {
     "scan": "scan_mode",
     "hybrid": "hybrid_mode",
     "loop": "loop_mode",
+    "moe": "moe_mode",
 }
 
 
@@ -646,7 +654,7 @@ def _extract_mode(result: Mapping[str, Any], verb: str | None = None) -> str | N
     ordered_keys: list[str] = []
     if verb in _VERB_MODE_KEYS:
         ordered_keys.append(_VERB_MODE_KEYS[verb])
-    for k in ("patch_mode", "features_mode", "geometry_mode", "hybrid_mode", "loop_mode", "trajectory_mode", "scan_mode", "mode"):
+    for k in ("patch_mode", "features_mode", "geometry_mode", "hybrid_mode", "loop_mode", "moe_mode", "trajectory_mode", "scan_mode", "mode"):
         if k not in ordered_keys:
             ordered_keys.append(k)
     for k in ordered_keys:
@@ -868,6 +876,16 @@ def _extract_n_controls(result: Mapping[str, Any], verb: str) -> int | None:
                 if isinstance(de, Mapping) and isinstance(de.get("control_lorentz_gains"), list):
                     counts_lp.append(len(de["control_lorentz_gains"]))
         return min(counts_lp) if counts_lp else None
+    if verb == "moe":
+        if eff_mode == "routing":
+            return 0
+        counts_mo: list[int] = []
+        if _is_clean_int(result.get("n_controls")):
+            counts_mo.append(int(result["n_controls"]))
+        for list_k in ("control_random_kls", "control_freq_kls"):
+            if isinstance(result.get(list_k), list):
+                counts_mo.append(len(result[list_k]))
+        return min(counts_mo) if counts_mo else None
     if verb == "ablate":
         counts_ab: list[int] = []
         if _is_clean_int(result.get("n_controls")):

@@ -26,6 +26,7 @@ _EXPORTS: dict[str, str] = {
     "tiny_looped_model": "assay.core.testing",
     "tiny_hybrid_model": "assay.core.testing",
     "HybridRecurrentCache": "assay.core.testing",
+    "tiny_moe_model": "assay.core.testing",
     "tiny_transplant_pair": "assay.core.testing",
     "make_control": "assay.core.controls",
     "record": "assay.core.hooks",
@@ -209,6 +210,13 @@ _EXPORTS: dict[str, str] = {
     "GeometryDoseEntry": "assay.analysis.looped",
     "LoopGeometryComparisonResult": "assay.analysis.looped",
     "compare_loop_steering_geometries": "assay.analysis.looped",
+    # routed MoE auditing
+    "MoELayerRoutingEntry": "assay.analysis.moe",
+    "MoERoutingAuditResult": "assay.analysis.moe",
+    "audit_moe_routing": "assay.analysis.moe",
+    "MoECompileCheckResult": "assay.analysis.moe",
+    "MoEExpertKnockoutResult": "assay.analysis.moe",
+    "audit_moe_experts": "assay.analysis.moe",
     # reporting and run comparison
     "render_markdown_report": "assay.analysis.report",
     "render_html_report": "assay.analysis.report",
@@ -218,7 +226,7 @@ _EXPORTS: dict[str, str] = {
 
 __all__ = [
     "__version__", "load_model", "wrap_model", "apply_lora_adapter", "ModelHandle", "tiny_model", "tiny_looped_model",
-    "tiny_hybrid_model", "HybridRecurrentCache", "make_control",
+    "tiny_hybrid_model", "HybridRecurrentCache", "tiny_moe_model", "make_control",
     "record", "record_heads", "record_residual", "intervene", "intervene_heads", "count_hooks", "Intervention",
     "HeadIntervention", "ResidAdd", "ResidProjectOut",
     "PositionGate", "NeuronRef", "HeadRef", "residual_unit", "residual_norms", "Corpus", "ActivationStore",
@@ -260,6 +268,8 @@ __all__ = [
     "LoopVisitEntry", "LoopVisitTrace", "record_loop_visits", "LoopVisitIntervention",
     "LoopPassPersistenceEntry", "LoopPersistenceResult", "audit_loop_persistence", "lorentz_boost_residual",
     "GeometryDoseEntry", "LoopGeometryComparisonResult", "compare_loop_steering_geometries",
+    "MoELayerRoutingEntry", "MoERoutingAuditResult", "audit_moe_routing",
+    "MoECompileCheckResult", "MoEExpertKnockoutResult", "audit_moe_experts",
     "render_markdown_report", "render_html_report", "compare_runs", "RunComparison",
 ]
 
@@ -341,6 +351,14 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
         compare_loop_steering_geometries,
         lorentz_boost_residual,
         record_loop_visits,
+    )
+    from assay.analysis.moe import (
+        MoECompileCheckResult,
+        MoEExpertKnockoutResult,
+        MoELayerRoutingEntry,
+        MoERoutingAuditResult,
+        audit_moe_experts,
+        audit_moe_routing,
     )
     from assay.analysis.oscilloscope import inspect_neuron_oscilloscope
     from assay.analysis.patching import (
@@ -460,6 +478,7 @@ if TYPE_CHECKING:  # pragma: no cover - static analysers see the real names
         tiny_hybrid_model,
         tiny_looped_model,
         tiny_model,
+        tiny_moe_model,
         tiny_transplant_pair,
     )
 

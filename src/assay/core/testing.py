@@ -33,6 +33,7 @@ __all__ = [
     "tiny_model",
     "tiny_looped_model",
     "tiny_hybrid_model",
+    "tiny_moe_model",
     "tiny_transplant_pair",
     "TINY_FAMILIES",
 ]
@@ -818,5 +819,164 @@ def tiny_hybrid_model(
             "hc_count": hc_count,
             "layer_types": list(layer_types),
             "top_k_attn": top_k_attn,
+        },
+    )
+
+
+def tiny_moe_model(
+    seed: int = 0,
+    *,
+    n_layers: int = 2,
+    d_model: int = 32,
+    d_expert: int = 64,
+    num_experts: int = 8,
+    top_k: int = 2,
+    use_shared_expert: bool = True,
+    vocab_size: int = ByteTokenizer.vocab_size,
+    dtype: str | torch.dtype = "float32",
+) -> ModelHandle:
+    """Deterministic tiny top-k routed MoE causal LM (``num_experts`` SwiGLU experts + optional shared expert)."""
+    for name, val, lo in (
+        ("n_layers", n_layers, 1),
+        ("d_model", d_model, 8),
+        ("d_expert", d_expert, 8),
+        ("num_experts", num_experts, 2),
+        ("top_k", top_k, 1),
+    ):
+        if isinstance(val, bool) or not isinstance(val, int) or val < lo:
+            raise ValueError(f"{name} must be an integer >= {lo}, got {val!r}")
+    if top_k > num_experts:
+        raise ValueError(f"top_k ({top_k}) cannot exceed num_experts ({num_experts})")
+    dt = resolve_dtype(dtype)
+    g = torch.Generator().manual_seed(seed)
+
+    def _lin(i: int, o: int, scale: float = 0.25) -> nn.Linear:
+        m = nn.Linear(i, o, bias=False, dtype=torch.float64)
+        with torch.no_grad():
+            m.weight.copy_(torch.randn(o, i, generator=g, dtype=torch.float64) * scale)
+        return m
+
+    class _RMS(nn.Module):
+        def __init__(self, d: int):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(d, dtype=torch.float64))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.weight * x * torch.rsqrt((x * x).mean(-1, keepdim=True) + 1e-6)
+
+    class _Attn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.num_heads = 4
+            self.q_proj, self.k_proj, self.v_proj, self.o_proj = (_lin(d_model, d_model) for _ in range(4))
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            b, t, d = x.shape
+            nh, hd = self.num_heads, d // self.num_heads
+            q = self.q_proj(x).view(b, t, nh, hd).transpose(1, 2)
+            k = self.k_proj(x).view(b, t, nh, hd).transpose(1, 2)
+            v = self.v_proj(x).view(b, t, nh, hd).transpose(1, 2)
+            sc = (q @ k.transpose(-2, -1)) / math.sqrt(hd)
+            mask = torch.triu(torch.ones(t, t, dtype=torch.bool, device=x.device), diagonal=1)
+            sc = sc.masked_fill(mask, float("-inf"))
+            ctx = (torch.softmax(sc, dim=-1) @ v).transpose(1, 2).contiguous().view(b, t, d)
+            return self.o_proj(ctx)
+
+    class _SwiGLU(nn.Module):
+        def __init__(self, d_in: int, d_hid: int):
+            super().__init__()
+            self.gate_proj, self.up_proj, self.down_proj = _lin(d_in, d_hid), _lin(d_in, d_hid), _lin(d_hid, d_in)
+            self.act_fn = nn.SiLU()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
+
+    class _SparseMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.num_experts = num_experts
+            self.top_k = top_k
+            self.gate = _lin(d_model, num_experts, scale=0.35)
+            self.experts = nn.ModuleList([_SwiGLU(d_model, d_expert) for _ in range(num_experts)])
+            self.shared_expert = _SwiGLU(d_model, d_expert) if use_shared_expert else None
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            router_logits = self.gate(x)
+            probs = torch.softmax(router_logits.float(), dim=-1)
+            topk_vals, topk_idx = torch.topk(probs, k=self.top_k, dim=-1)
+            topk_w = (topk_vals / topk_vals.sum(dim=-1, keepdim=True).clamp_min(1e-12)).to(dtype=x.dtype)
+            out = torch.zeros_like(x)
+            for e_idx, expert in enumerate(self.experts):
+                em = topk_idx == e_idx
+                if bool(em.any()):
+                    w_e = (topk_w * em.to(dtype=topk_w.dtype)).sum(dim=-1, keepdim=True)
+                    out = out + w_e * expert(x)
+            if self.shared_expert is not None:
+                out = out + self.shared_expert(x)
+            return out
+
+    class _MoELayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.input_layernorm = _RMS(d_model)
+            self.self_attn = _Attn()
+            self.post_attention_layernorm = _RMS(d_model)
+            self.mlp = _SparseMoE()
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            x = x + self.self_attn(self.input_layernorm(x))
+            x = x + self.mlp(self.post_attention_layernorm(x))
+            return x
+
+    class _MoEInner(nn.Module):
+        def __init__(self, cfg: SimpleNamespace):
+            super().__init__()
+            self.config = cfg
+            self.embed_tokens = nn.Embedding(vocab_size, d_model, dtype=torch.float64)
+            with torch.no_grad():
+                self.embed_tokens.weight.copy_(torch.randn(vocab_size, d_model, generator=g, dtype=torch.float64) * 0.3)
+            self.layers = nn.ModuleList([_MoELayer() for _ in range(n_layers)])
+            self.norm = _RMS(d_model)
+
+        def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
+            h = self.embed_tokens(input_ids)
+            for layer in self.layers:
+                h = layer(h)
+            return self.norm(h)
+
+    class MoEForCausalLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(
+                model_type="moe",
+                vocab_size=vocab_size,
+                hidden_size=d_model,
+                intermediate_size=d_expert,
+                num_hidden_layers=n_layers,
+                num_attention_heads=4,
+                num_experts=num_experts,
+                num_experts_per_tok=top_k,
+                use_shared_expert=use_shared_expert,
+                max_position_embeddings=512,
+            )
+            self.model = _MoEInner(self.config)
+            self.lm_head = _lin(d_model, vocab_size)
+
+        def forward(self, input_ids: torch.Tensor, attention_mask=None, use_cache=False, **kw):
+            return SimpleNamespace(logits=self.lm_head(self.model(input_ids)))
+
+    model = MoEForCausalLM().to(dt).eval()
+    return wrap_model(
+        model,
+        ByteTokenizer(),
+        name=f"tiny-moe-s{seed}",
+        device="cpu",
+        dtype=dt,
+        meta={
+            "tiny": True,
+            "seed": seed,
+            "num_experts": num_experts,
+            "top_k": top_k,
+            "use_shared_expert": use_shared_expert,
         },
     )

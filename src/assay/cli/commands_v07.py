@@ -24,6 +24,14 @@ def _load_looped(args: argparse.Namespace):
     return _load(args)
 
 
+def _load_moe(args: argparse.Namespace):
+    if args.tiny:
+        from assay.core.testing import tiny_moe_model
+
+        return tiny_moe_model(seed=args.seed)
+    return _load(args)
+
+
 def _cmd_hybrid(args: argparse.Namespace) -> int:
     from assay.analysis import hybrid as HY
 
@@ -170,3 +178,69 @@ def _cmd_loop(args: argparse.Namespace) -> int:
     lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
     _emit(args, r, "\n".join(lines))
     return 0 if r.restored else 1
+
+
+def _cmd_moe(args: argparse.Namespace) -> int:
+    from assay.analysis import moe as MO
+
+    mode = args.mode.replace("-", "_")
+    prompts = [t for t in (args.text or []) if t.strip()] or None
+    h = _load_moe(args)
+    lbl = f"{h.name} (random weights)" if args.tiny else _model_label(args, h)
+
+    if mode == "routing":
+        if args.experts:
+            raise CLIError("--experts is only valid with --mode knockout")
+        if args.compile_check:
+            raise CLIError("--compile-check is only valid with --mode knockout")
+        layers = args.layer or None
+        r = MO.audit_moe_routing(h, texts=prompts, layers=layers)
+        lines = [
+            f"Routed MoE diagnostics on {lbl} (layers={r.moe_layers}, {r.n_prompts} prompt(s)):",
+            f"  mean norm_entropy={r.mean_normalized_entropy:.3f}  mean Gini={r.mean_load_balance_gini:.3f}  "
+            f"router_lens top-1={r.mean_token_lens_top1_agreement:.1%}  cos={r.mean_token_lens_logit_cosine:+.3f}",
+        ]
+        for le in r.layer_entries:
+            lines.append(
+                f"  L{le.layer} ({le.num_experts}E top-{le.top_k}): H={le.mean_routing_entropy:.3f} "
+                f"(eff={le.mean_effective_experts:.2f}, active={le.active_experts}/{le.num_experts}, Gini={le.load_balance_gini:.3f}, "
+                f"CV={le.load_balance_cv:.3f})  lens top-1={le.token_lens_top1_agreement:.1%} "
+                f"norm_rho={le.resid_norm_router_norm_spearman:+.3f}"
+            )
+        lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+        _emit(args, r, "\n".join(lines))
+        return 0 if r.hooks_clean else 1
+
+    # knockout mode
+    layer = args.layer[0] if args.layer else 0
+    if args.layer and len(args.layer) > 1:
+        raise CLIError("--mode knockout takes a single --layer index")
+    if args.experts:
+        parts = [p.strip() for p in args.experts.replace(";", ",").split(",") if p.strip()]
+        try:
+            experts = [int(p) for p in parts]
+        except ValueError:
+            raise CLIError(f"--experts must be comma-separated integers, got {args.experts!r}") from None
+    else:
+        experts = [0]
+    r = MO.audit_moe_experts(
+        h, layer=layer, experts=experts, prompts=prompts,
+        n_controls=args.n_controls, seed=args.seed, compile_check=bool(args.compile_check),
+    )
+    lines = [
+        f"Routed MoE expert knockout on {lbl} (L{r.layer} experts={r.target_experts}/{r.num_experts}, "
+        f"{r.n_prompts} prompt(s), {r.n_controls} controls):",
+        f"  KL={r.target_kl:.4g} (95% CI [{r.target_kl_ci_95[0]:.4g}, {r.target_kl_ci_95[1]:.4g}], "
+        f"p_rand_holm={_f(r.p_kl_random_holm, '.3g')}, p_freq_holm={_f(r.p_kl_freq_matched_holm, '.3g')})",
+        f"  logit_shift={r.target_logit_shift:.4g}  flip={r.target_greedy_flip_rate:.1%}  "
+        f"coverage={r.target_token_coverage:.1%}  restored={r.restored}",
+    ]
+    if r.compile_check is not None:
+        cc = r.compile_check
+        lines.append(
+            f"  compile_check: equal={cc.equal} (max_diff={cc.max_abs_diff:.3g} <= {cc.tolerance:.3g})  "
+            f"weights_restored={cc.weights_restored}"
+        )
+    lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
+    _emit(args, r, "\n".join(lines))
+    return 0 if (r.restored and (r.compile_check is None or r.compile_check.equal)) else 1

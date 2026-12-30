@@ -141,6 +141,14 @@ register_family(
 )
 register_family(
     FamilySpec(
+        name="moe",
+        model_types=("moe", "qwen2_moe", "qwen3_moe", "mixtral", "olmoe", "deepseek_v2", "deepseek_v3"),
+        class_prefixes=("MoEFor", "Qwen2MoeFor", "Qwen3MoeFor", "MixtralFor", "OlmoeFor"),
+        **_LLAMA_LIKE,
+    )
+)
+register_family(
+    FamilySpec(
         name="gemma",
         model_types=("gemma",),
         class_prefixes=("GemmaFor",),
@@ -511,11 +519,31 @@ class Adapter:
 
     @property
     def d_mlp(self) -> int:
-        return int(self.w_down(0).shape[1])
+        m = self.mlp(0)
+        if hasattr(m, self.spec.down_attr):
+            return int(self.w_down(0).shape[1])
+        shared = getattr(m, "shared_expert", None) or getattr(m, "shared_experts", None)
+        if shared is not None and hasattr(shared, self.spec.down_attr):
+            w = getattr(shared, self.spec.down_attr).weight
+            return int(w.shape[0] if self.spec.conv1d else w.shape[1])
+        experts = getattr(m, "experts", None)
+        if experts is not None and len(experts) > 0:
+            ex0 = experts[0]
+            for attr in (self.spec.down_attr, "w2"):
+                if hasattr(ex0, attr):
+                    w = getattr(ex0, attr).weight
+                    return int(w.shape[0] if self.spec.conv1d else w.shape[1])
+        return int(getattr(self.text_config, "intermediate_size", 0))
 
     @property
     def d_model(self) -> int:
-        return int(self.w_down(0).shape[0])
+        m = self.mlp(0)
+        if hasattr(m, self.spec.down_attr):
+            return int(self.w_down(0).shape[0])
+        emb = self.embed()
+        if hasattr(emb, "weight"):
+            return int(emb.weight.shape[1])
+        return int(getattr(self.text_config, "hidden_size", 0))
 
     # ------------------------------------------------------- norm / embed / head
     def final_norm(self) -> nn.Module:

@@ -59,6 +59,7 @@ All symbols exported in `assay.__all__`, grouped by their defining module.
 | `tiny_looped_model` | function | Deterministic Ouro-style looped causal LM (`n_layers` physical layers x `total_ut_steps` passes). |
 | `tiny_hybrid_model` | function | Deterministic hybrid causal LM with linear-recurrent state layers, sparse attention, and multi-lane residuals. |
 | `HybridRecurrentCache` | class | Mutable per-layer FP32 recurrent-state and KV cache for hybrid recurrent/attention models. |
+| `tiny_moe_model` | function | Deterministic tiny top-k routed MoE causal LM (`num_experts=8`, `top_k=2`, SwiGLU experts + optional shared expert). |
 | `tiny_transplant_pair` | function | A tiny Base model and a synthetic "fine-tuned" Target with a known, structured diff (no network). |
 
 ### Model-level control baselines (`assay.core.controls`)
@@ -346,6 +347,17 @@ All symbols exported in `assay.__all__`, grouped by their defining module.
 | `GeometryDoseEntry` | class | Matched-L2-norm Pareto comparison of Euclidean additive vs Lorentz-boost steering at one dose. |
 | `LoopGeometryComparisonResult` | class | Null-calibrated Pareto comparison of Euclidean additive vs norm-preserving Lorentz-boost steering across doses. |
 | `compare_loop_steering_geometries` | function | Compare Euclidean additive vs norm-preserving Lorentz-boost steering against Haar-orthogonal controls across doses. |
+
+### Routed MoE auditing (`assay.analysis.moe`)
+
+| Symbol | Kind | Summary |
+|---|---|---|
+| `MoELayerRoutingEntry` | class | Per-layer MoE routing entropy, effective expert count, load-balance Gini/CV, and router logit-lens metrics. |
+| `MoERoutingAuditResult` | class | Complete per-layer routed MoE diagnostic report across all MoE layers with zero leaked hooks. |
+| `audit_moe_routing` | function | Measure per-layer MoE routing entropy, load balance, and exact router logit-lens predictability. |
+| `MoECompileCheckResult` | class | Reversible compiled `W_down` zeroing parity and SHA-256 weight restoration check for expert knockout. |
+| `MoEExpertKnockoutResult` | class | Null-calibrated causal MoE expert knockout result vs random and frequency-matched same-layer experts. |
+| `audit_moe_experts` | function | Audit causal MoE expert knockout vs matched random & frequency-matched experts with optional compiled check. |
 
 ### Markdown & HTML5 reporting (`assay.analysis.report`)
 

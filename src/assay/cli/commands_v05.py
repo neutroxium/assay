@@ -433,6 +433,7 @@ def _cmd_prereg(args: argparse.Namespace) -> int:
             (norm_verb in default_zero_verbs and norm_mode not in ("contrastive", "tuned_lens"))
             or (norm_verb == "patch" and norm_mode == "dla")
             or (norm_verb == "geometry" and norm_mode == "spectrum")
+            or (norm_verb == "moe" and norm_mode == "routing")
         )
         n_controls = (0 if is_zero_mode else 19) if args.n_controls is None else args.n_controls
         try:

@@ -61,6 +61,7 @@ _EXPORTS = {
     "tiny_looped_model": "testing",
     "tiny_hybrid_model": "testing",
     "HybridRecurrentCache": "testing",
+    "tiny_moe_model": "testing",
     "PreregSpec": "prereg",
     "PreregVerification": "prereg",
     "verify_result_against_prereg": "prereg",

@@ -95,6 +95,12 @@ _EXPORTS = {
     "GeometryDoseEntry": "looped",
     "LoopGeometryComparisonResult": "looped",
     "compare_loop_steering_geometries": "looped",
+    "MoELayerRoutingEntry": "moe",
+    "MoERoutingAuditResult": "moe",
+    "audit_moe_routing": "moe",
+    "MoECompileCheckResult": "moe",
+    "MoEExpertKnockoutResult": "moe",
+    "audit_moe_experts": "moe",
 }
 
 __all__ = list(_EXPORTS)

@@ -490,6 +490,25 @@ def _register_v07_parsers(sub: Any) -> None:
     _add_model_flags(lp)
     lp.set_defaults(func=_resolve_cmd("_cmd_loop"))
 
+    mo = sub.add_parser(
+        "moe",
+        help="routed MoE diagnostics (entropy, load balance, router logit lens) and null-calibrated expert knockout",
+    )
+    mo.add_argument(
+        "--mode",
+        choices=["routing", "knockout"],
+        default="routing",
+        help="routing (default) or knockout",
+    )
+    mo.add_argument("--layer", type=_int_in(0, 100_000), action="append", help="target MoE layer index(es) (default: all MoE layers for routing, 0 for knockout)")
+    mo.add_argument("--experts", default=None, help='comma-separated expert indices for --mode knockout (default "0")')
+    mo.add_argument("--compile-check", action="store_true", help="verify hooked knockout against reversible compiled W_down zeroing with SHA-256 restore")
+    mo.add_argument("--text", action="append", help="prompt passage (repeatable)")
+    mo.add_argument("--n-controls", type=_int_in(1, 10_000), default=19, help="matched random & frequency-matched expert controls (default 19)")
+    mo.add_argument("--seed", type=int, default=0)
+    _add_model_flags(mo)
+    mo.set_defaults(func=_resolve_cmd("_cmd_moe"))
+
 
 def build_parser() -> argparse.ArgumentParser:
     """Build the top-level ``assay`` CLI parser."""
