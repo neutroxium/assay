@@ -531,3 +531,56 @@ def test_tiny_flag_visible_in_model_command_help(capsys):
         assert cli.main([cmd, "--help"]) == 0
         out = " ".join(capsys.readouterr().out.split())
         assert "--tiny" in out and "deterministic tiny random-weight model" in out, (cmd, out)
+
+
+def test_doctor_json_flat_schema_and_strict_rfc8259(capsys, tmp_path, monkeypatch):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    import assay
+
+    cache_root = tmp_path / "doc_cache"
+    monkeypatch.setenv("ASSAY_CACHE_DIR", str(cache_root))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+
+    assert cli.main(["doctor", "--json"]) == 0
+    raw = capsys.readouterr().out
+    doc = json.loads(raw, parse_constant=lambda c: pytest.fail(f"non-RFC 8259 constant {c!r}"))
+    expected_keys = {
+        "python", "platform", "torch", "transformers", "cuda_available",
+        "ram_gb", "offline_env", "cache_dir", "version", "families_count", "ok",
+    }
+    assert expected_keys <= set(doc)
+    assert doc["ok"] is True and doc["version"] == assay.__version__
+    assert isinstance(doc["python"], str) and isinstance(doc["platform"], str)
+    assert isinstance(doc["torch"], str) and isinstance(doc["transformers"], str)
+    assert isinstance(doc["cuda_available"], bool)
+    assert isinstance(doc["ram_gb"], (int, float)) and doc["ram_gb"] > 0
+    assert doc["offline_env"] == {"HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1"}
+    assert doc["cache_dir"] == str(cache_root)
+    assert isinstance(doc["families_count"], int) and doc["families_count"] == doc["families"]["count"]
+
+    # Default human-readable doctor output remains intact
+    assert cli.main(["doctor"]) == 0
+    text_out = capsys.readouterr().out
+    assert "Assay doctor: OK" in text_out and "platform:" in text_out
+
+    # Subprocess python -m assay doctor --json exits 0 with identical strict JSON schema
+    repo = Path(__file__).resolve().parents[1]
+    env = dict(
+        os.environ,
+        PYTHONPATH=os.pathsep.join([str(repo / "src"), os.environ.get("PYTHONPATH", "")]),
+        HF_HUB_OFFLINE="1",
+        TRANSFORMERS_OFFLINE="1",
+        PYTHONDONTWRITEBYTECODE="1",
+    )
+    pr = subprocess.run(
+        [sys.executable, "-m", "assay", "doctor", "--json"],
+        capture_output=True, text=True, env=env, encoding="utf-8", timeout=60,
+    )
+    assert pr.returncode == 0, pr.stderr
+    sub_doc = json.loads(pr.stdout, parse_constant=lambda c: pytest.fail(f"non-RFC 8259 constant {c!r}"))
+    assert expected_keys <= set(sub_doc) and sub_doc["ok"] is True

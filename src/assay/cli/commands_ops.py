@@ -130,14 +130,30 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         )
     }
     ok = all(deps[k] is not None for k in required)
+    cuda_available = bool(torch.cuda.is_available())
+    py_ver = platform.python_version()
+    plat = platform.platform()
+    offline_env = {
+        "HF_HUB_OFFLINE": env_vars["HF_HUB_OFFLINE"],
+        "TRANSFORMERS_OFFLINE": env_vars["TRANSFORMERS_OFFLINE"],
+    }
     payload = {
         "kind": "doctor",
         "ok": ok,
+        "version": __version__,
         "assay_version": __version__,
-        "python_version": platform.python_version(),
-        "platform": platform.platform(),
+        "python": py_ver,
+        "python_version": py_ver,
+        "platform": plat,
+        "torch": deps["torch"],
+        "transformers": deps["transformers"],
+        "cuda_available": cuda_available,
+        "torch_cuda_available": cuda_available,
+        "ram_gb": ram["budget_gb"],
+        "offline_env": offline_env,
+        "cache_dir": str(cdir),
+        "families_count": len(FAMILIES),
         "dependencies": deps,
-        "torch_cuda_available": bool(torch.cuda.is_available()),
         "ram": ram,
         "cache": {
             "assay_cache_dir": str(cdir),
