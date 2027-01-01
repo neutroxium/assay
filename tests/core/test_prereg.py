@@ -802,3 +802,57 @@ def test_prereg_verifies_realized_control_counts_and_rejects_collapsed_pools_and
     ])
     err_item = capsys.readouterr().err
     assert rc_dup_item != 0 and "duplicate JSON key" in err_item
+
+
+def test_prereg_moe_knockout_rejects_missing_nan_and_empty_freq_controls():
+    from assay.analysis.moe import audit_moe_experts
+    from assay.core.testing import tiny_moe_model
+
+    # 1. Genuine 8-expert run (finite combinatorial pool C(8,1)-1 = 7 < n_controls=19) passes prereg cleanly
+    h8 = tiny_moe_model(seed=0, n_layers=1, d_model=16, d_expert=32, num_experts=8, top_k=2)
+    r8 = audit_moe_experts(h8, layer=0, experts=0, prompts=["Alpha beta.", "Gamma delta."], n_controls=19, seed=0)
+    d8 = r8.to_dict()
+    spec8 = PreregSpec(verb="moe", mode="knockout", model=d8["model"], n_controls=19, seed=0)
+    assert verify_result_against_prereg(d8, spec8).passed is True
+
+    # 2. Genuine 64-expert run (pool C(64,1)-1 = 63 >= n_controls=19) passes prereg cleanly
+    h64 = tiny_moe_model(seed=0, n_layers=1, d_model=16, d_expert=16, num_experts=64, top_k=2)
+    r64 = audit_moe_experts(h64, layer=0, experts=0, prompts=["Alpha beta.", "Gamma delta."], n_controls=19, seed=0)
+    d64 = r64.to_dict()
+    spec64 = PreregSpec(verb="moe", mode="knockout", model=d64["model"], n_controls=19, seed=0)
+    assert len(d64["control_random_kls"]) == 19
+    assert verify_result_against_prereg(d64, spec64).passed is True
+
+    # 3. Missing control_random_kls rejected
+    d_missing = dict(d64)
+    d_missing.pop("control_random_kls")
+    assert verify_result_against_prereg(d_missing, spec64).passed is False
+
+    # 4. NaN / "nan" / bool-padded control_random_kls rejected
+    for bad_val in (float("nan"), float("inf"), "nan", True, None):
+        d_bad_r = dict(d64)
+        d_bad_r["control_random_kls"] = [0.1] * 18 + [bad_val]
+        assert verify_result_against_prereg(d_bad_r, spec64).passed is False, bad_val
+
+    # 5. Mismatched n_unique_random_controls vs len(control_random_kls) rejected
+    d_mismatch = {**d64, "n_unique_random_controls": 18}
+    assert verify_result_against_prereg(d_mismatch, spec64).passed is False
+
+    # 6. Emptied or truncated control_freq_kls when freq_pool_size > 0 and non-redundant rejected
+    d_nonred = {
+        **d64,
+        "freq_pool_size": 10,
+        "freq_null_redundant_with_random": False,
+        "n_unique_freq_controls": 10,
+        "control_freq_kls": [0.1] * 10,
+    }
+    assert verify_result_against_prereg(d_nonred, spec64).passed is True
+
+    d_empty_freq = {**d_nonred, "n_unique_freq_controls": 0, "control_freq_kls": []}
+    assert verify_result_against_prereg(d_empty_freq, spec64).passed is False
+
+    d_trunc_freq = {**d_nonred, "n_unique_freq_controls": 4, "control_freq_kls": [0.1] * 4}
+    assert verify_result_against_prereg(d_trunc_freq, spec64).passed is False
+
+    d_nan_freq = {**d_nonred, "control_freq_kls": [0.1] * 9 + [float("nan")]}
+    assert verify_result_against_prereg(d_nan_freq, spec64).passed is False

@@ -880,23 +880,49 @@ def _extract_n_controls(result: Mapping[str, Any], verb: str) -> int | None:
         if eff_mode == "routing":
             return 0
         req = result.get("n_controls")
-        if not _is_clean_int(req):
+        if not _is_clean_int(req) or int(req) < 0:
             return None
         req_i = int(req)
         rand_kls = result.get("control_random_kls")
-        if isinstance(rand_kls, list):
-            # Cap attainable random-control floor at the finite combinatorial pool C(E, k) - 1 so
-            # pre-registered runs do not falsely fail on finite or data-dependent frequency pools,
-            # while still rejecting truncated/spoofed control lists when the pool was large enough.
-            n_exp = result.get("num_experts")
-            tgt = result.get("target_experts")
-            if _is_clean_int(n_exp) and isinstance(tgt, list) and 0 < len(tgt) < int(n_exp):
-                pool_cap = math.comb(int(n_exp), len(tgt)) - 1
-                expected_rand = min(req_i, pool_cap)
-                if len(rand_kls) < expected_rand:
-                    return len(rand_kls)
-            elif len(rand_kls) < req_i:
-                return len(rand_kls)
+        if not isinstance(rand_kls, list) or not all(_is_finite_number(v) for v in rand_kls):
+            return None
+        if "n_unique_random_controls" in result:
+            n_uniq_r = result.get("n_unique_random_controls")
+            if not _is_clean_int(n_uniq_r) or len(rand_kls) != int(n_uniq_r):
+                return None
+        # Cap attainable random-control floor at the finite combinatorial pool C(E, k) - 1 so
+        # pre-registered runs do not falsely fail on finite or data-dependent frequency pools,
+        # while still rejecting missing, non-finite, mismatched, or truncated control lists.
+        n_exp = result.get("num_experts")
+        tgt = result.get("target_experts")
+        if _is_clean_int(n_exp) and isinstance(tgt, list) and 0 < len(tgt) < int(n_exp):
+            pool_cap = math.comb(int(n_exp), len(tgt)) - 1
+            expected_rand = min(req_i, pool_cap)
+        else:
+            expected_rand = req_i
+        if len(rand_kls) < expected_rand:
+            return 0
+
+        freq_kls = result.get("control_freq_kls")
+        if "control_freq_kls" in result:
+            if not isinstance(freq_kls, list) or not all(_is_finite_number(v) for v in freq_kls):
+                return None
+            if "n_unique_freq_controls" in result:
+                n_uniq_f = result.get("n_unique_freq_controls")
+                if not _is_clean_int(n_uniq_f) or len(freq_kls) != int(n_uniq_f):
+                    return None
+        freq_pool = result.get("freq_pool_size")
+        freq_redundant = result.get("freq_null_redundant_with_random", False)
+        if not isinstance(freq_redundant, bool):
+            return None
+        if freq_pool is not None:
+            if not _is_clean_int(freq_pool) or int(freq_pool) < 0:
+                return None
+            if int(freq_pool) > 0 and not freq_redundant:
+                if not isinstance(freq_kls, list) or not all(_is_finite_number(v) for v in freq_kls):
+                    return None
+                if len(freq_kls) < min(req_i, int(freq_pool)):
+                    return 0
         return req_i
     if verb == "ablate":
         counts_ab: list[int] = []
@@ -969,6 +995,15 @@ def _strict_value_equal(actual: Any, expected: Any) -> bool:
 
 def _is_clean_int(v: Any) -> bool:
     return isinstance(v, int) and not isinstance(v, bool)
+
+
+def _is_finite_number(v: Any) -> bool:
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(float(v))
+    except OverflowError:
+        return False
 
 
 def _extract_prompts(result: Mapping[str, Any]) -> tuple[list[str] | None, int | None]:
