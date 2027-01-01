@@ -117,6 +117,29 @@ def test_example_07_tuned_lens_and_cka_geometry(tmp_path, capsys):
     assert "# Closed-Form Tuned Lens Evaluation Report" in md and "## Closed-Form Tuned Lens vs Raw Logit Lens" in md
 
 
+def test_example_08_hybrid_loop_moe_tour(tmp_path, capsys):
+    mod = _load_example("08_hybrid_loop_moe_tour.py")
+    code = mod.main(["--out-dir", str(tmp_path), "--n-controls", "3", "--seed", "0", "--json"])
+    out = capsys.readouterr().out
+    assert code == 0
+    summary = json.loads(out)
+    assert summary["hybrid_state_transfer"]["restored"] is True
+    assert summary["loop_persistence"]["causality_barrier_ok"] is True
+    assert summary["loop_persistence"]["matrix_shape"] == [3, 2]
+    assert summary["loop_geometry"]["restored"] is True
+    assert summary["moe_routing"]["hooks_clean"] is True
+    assert summary["moe_knockout"]["compile_equal"] is True and summary["moe_knockout"]["restored"] is True
+
+    data = json.loads((tmp_path / "hybrid_loop_moe_tour.json").read_text(encoding="utf-8"))
+    assert set(data) == {"state_transfer", "loop_persistence", "loop_geometry", "moe_routing", "moe_knockout"}
+    md = (tmp_path / "moe_routing_report.md").read_text(encoding="utf-8")
+    assert "# Routed MoE Diagnostics Report" in md and "Margin mean" in md
+
+    assert mod.main(["--n-controls", "2", "--seed", "0"]) == 0
+    text_out = capsys.readouterr().out
+    assert "Hybrid transfer" in text_out and "MoE knockout" in text_out
+
+
 def test_readme_python_api_workflow_offline(tmp_path):
     """Execute the exact README Python API sequence offline on tiny fixtures."""
     import assay

@@ -630,13 +630,14 @@ def test_all_examples_and_cli_commands_registered():
         "05_head_patching_and_circuit.py",
         "06_lrh_and_sae_ica_showdown.py",
         "07_tuned_lens_and_cka_geometry.py",
+        "08_hybrid_loop_moe_tour.py",
     ]
     parser = cli.build_parser()
     sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
     expected_cmds = {
         "audit", "ablate", "steer", "phase", "interactions", "decompose", "oscilloscope", "verify",
         "transplant", "serve", "ui", "prereg", "scan", "erase", "trajectory", "patch", "features", "geometry",
-        "report", "compare", "info", "doctor", "cache",
+        "hybrid", "loop", "moe", "report", "compare", "info", "doctor", "cache",
     }
     assert expected_cmds <= set(sub.choices)
 
