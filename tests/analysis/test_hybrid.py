@@ -492,3 +492,52 @@ def test_isolate_state_delta_1d_per_head_decay_when_n_heads_equals_state_dim():
     # Mismatched 1-D length against head_axis raises ValueError (never silently right-aligns to D_v)
     with pytest.raises(ValueError, match="head_axis"):
         isolate_state_delta(torch.zeros(1, 2, 4, 4), torch.zeros(1, 2, 4, 4), torch.zeros(4))
+
+
+def test_recurrent_state_splice_restores_extra_cache_and_layer_dict_attrs():
+    """Regression for transformers >= 5.25 extra counters/tensors on cache and cache.layers[i]."""
+    from assay.analysis.hybrid import _prefill_cache, cache_full_sha256, cache_kv_sha256
+
+    h_q35 = tiny_model("qwen3_5", seed=0, n_layers=4, d_model=32, d_mlp=64)
+    c_clean = _prefill_cache(h_q35, "Alpha clean 1. ")
+    c_donor = _prefill_cache(h_q35, "Beta donor 2. ")
+
+    # Seed realistic transformers >= 5.25 counters/tensors before entering the splice context
+    c_clean._seen_tokens = 15
+    c_clean.extra_cache_buf = torch.tensor([1.0, 2.0, 3.0])
+    for idx, layer_obj in enumerate(c_clean.layers):
+        layer_obj.cumulative_length = 15 + idx
+        layer_obj.extra_layer_buf = torch.full((2,), float(idx + 1))
+
+    kv_before = cache_kv_sha256(c_clean)
+    full_before = cache_full_sha256(c_clean)
+    orig_layer_count = len(c_clean.layers)
+
+    ctx = splice_recurrent_state(c_clean, c_donor, layers=[0])
+    with ctx as sp:
+        # Mutate pre-existing extra counters/tensors AND add new dynamic attributes inside the block
+        sp._seen_tokens = 99
+        sp.extra_cache_buf.add_(10.0)
+        sp.dynamic_cache_flag = True
+        sp.dynamic_cache_tensor = torch.ones(4)
+        for layer_obj in sp.layers:
+            layer_obj.cumulative_length += 7
+            layer_obj.extra_layer_buf.mul_(3.0)
+            layer_obj.dynamic_layer_counter = 42
+            layer_obj.dynamic_layer_tensor = torch.arange(3, dtype=torch.float32)
+        sp.layers.append(object())
+        assert cache_kv_sha256(sp) != kv_before
+
+    assert ctx.kv_restored is True and ctx.restored is True
+    assert cache_kv_sha256(c_clean) == kv_before
+    assert cache_full_sha256(c_clean) == full_before
+    assert len(c_clean.layers) == orig_layer_count
+    assert c_clean._seen_tokens == 15
+    torch.testing.assert_close(c_clean.extra_cache_buf, torch.tensor([1.0, 2.0, 3.0]))
+    assert not hasattr(c_clean, "dynamic_cache_flag")
+    assert not hasattr(c_clean, "dynamic_cache_tensor")
+    for idx, layer_obj in enumerate(c_clean.layers):
+        assert layer_obj.cumulative_length == 15 + idx
+        torch.testing.assert_close(layer_obj.extra_layer_buf, torch.full((2,), float(idx + 1)))
+        assert not hasattr(layer_obj, "dynamic_layer_counter")
+        assert not hasattr(layer_obj, "dynamic_layer_tensor")

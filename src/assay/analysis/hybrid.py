@@ -200,65 +200,93 @@ def cache_state_sha256(cache: Any) -> str:
     return h.hexdigest()
 
 
+_RECURRENT_STATE_ATTRS: frozenset[str] = frozenset({"recurrent_states", "ssm_states"})
+_CACHE_EXCLUDED_KV_ATTRS: frozenset[str] = frozenset({"layers", "recurrent_states", "ssm_states"})
+
+
+def _iter_slot_names(obj: Any) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    for cls in type(obj).__mro__:
+        slots = cls.__dict__.get("__slots__", ())
+        if isinstance(slots, str):
+            slots = (slots,)
+        for s in slots:
+            if s not in ("__dict__", "__weakref__") and s not in seen:
+                seen.add(s)
+                names.append(s)
+    return names
+
+
+def _hash_value(h: Any, tag: str, val: Any, *, depth: int = 0) -> None:
+    if depth > 4:
+        return
+    if val is None:
+        h.update(f"{tag}:None;".encode())
+    elif isinstance(val, bool):
+        h.update(f"{tag}:bool:{int(val)};".encode())
+    elif isinstance(val, int):
+        h.update(f"{tag}:int:{val};".encode())
+    elif isinstance(val, float):
+        h.update(f"{tag}:float:{val!r};".encode())
+    elif isinstance(val, str):
+        h.update(f"{tag}:str:".encode() + val.encode("utf-8") + b";")
+    elif isinstance(val, bytes):
+        h.update(f"{tag}:bytes:{len(val)}:".encode() + val + b";")
+    elif torch.is_tensor(val):
+        _hash_tensor(h, tag, val)
+    elif isinstance(val, np.ndarray):
+        arr = np.ascontiguousarray(val)
+        h.update(f"{tag}:np:{arr.shape}:{arr.dtype}:".encode() + arr.tobytes())
+    elif isinstance(val, Mapping):
+        h.update(f"{tag}:map:{len(val)};".encode())
+        for k in sorted(val.keys(), key=lambda x: (type(x).__qualname__, repr(x))):
+            _hash_value(h, f"{tag}[{k!r}]", val[k], depth=depth + 1)
+    elif isinstance(val, (list, tuple)):
+        h.update(f"{tag}:{type(val).__name__}:{len(val)};".encode())
+        for idx, item in enumerate(val):
+            _hash_value(h, f"{tag}[{idx}]", item, depth=depth + 1)
+
+
+def _hash_obj_non_recurrent(h: Any, prefix: str, obj: Any, *, exclude: frozenset[str]) -> None:
+    attrs: dict[str, Any] = {}
+    if hasattr(obj, "__dict__"):
+        for k, v in obj.__dict__.items():
+            if k not in exclude:
+                attrs[k] = v
+    for s in _iter_slot_names(obj):
+        if s not in exclude and s not in attrs and hasattr(obj, s):
+            attrs[s] = getattr(obj, s)
+    for k in sorted(attrs):
+        _hash_value(h, f"{prefix}.{k}", attrs[k])
+
+
 def cache_kv_sha256(cache: Any) -> str:
-    """Deterministic SHA-256 over all KV cache tensors, conv states, and sequence-length metadata in ``cache``."""
+    """Deterministic SHA-256 over all KV cache tensors, conv states, and non-recurrent metadata in ``cache``."""
     h = hashlib.sha256()
     if isinstance(cache, Mapping):
         h.update(b"mapping_no_kv")
         return h.hexdigest()
 
-    # 1. Assay HybridRecurrentCache.kv_cache + aux tensors
-    kv_dict = getattr(cache, "kv_cache", None)
-    if isinstance(kv_dict, Mapping):
-        for layer in sorted(kv_dict):
-            pair = kv_dict[layer]
-            if isinstance(pair, (tuple, list)) and len(pair) == 2:
-                if torch.is_tensor(pair[0]):
-                    _hash_tensor(h, f"KV_K{layer}", pair[0])
-                if torch.is_tensor(pair[1]):
-                    _hash_tensor(h, f"KV_V{layer}", pair[1])
-    for aux_name in ("log_decays", "write_gates"):
-        aux = getattr(cache, aux_name, None)
-        if isinstance(aux, Mapping):
-            for layer in sorted(aux):
-                if torch.is_tensor(aux[layer]):
-                    _hash_tensor(h, f"{aux_name}{layer}", aux[layer])
+    # 1. Top-level cache attributes (kv_cache, log_decays, write_gates, key_cache, value_cache, conv_states,
+    #    seq_len, _seen_tokens, cumulative_length, and any custom/future transformers attributes).
+    if hasattr(cache, "__dict__") or _iter_slot_names(cache):
+        _hash_obj_non_recurrent(h, "C", cache, exclude=_CACHE_EXCLUDED_KV_ATTRS)
+    else:
+        for attr_name in ("kv_cache", "log_decays", "write_gates", "key_cache", "value_cache", "conv_states", "seq_len"):
+            if hasattr(cache, attr_name):
+                _hash_value(h, f"C.{attr_name}", getattr(cache, attr_name))
 
-    # 2. HF transformers >= 5.2 DynamicCache.layers (keys, values, conv_states, extra recurrent_states)
+    # 2. Per-layer attributes on HF transformers >= 5.2 DynamicCache.layers
     layers_attr = getattr(cache, "layers", None)
     if isinstance(layers_attr, list):
+        h.update(f"layers:{len(layers_attr)};".encode())
         for i, layer_obj in enumerate(layers_attr):
-            k_t = getattr(layer_obj, "keys", None)
-            v_t = getattr(layer_obj, "values", None)
-            if torch.is_tensor(k_t):
-                _hash_tensor(h, f"DL_K{i}", k_t)
-            if torch.is_tensor(v_t):
-                _hash_tensor(h, f"DL_V{i}", v_t)
-            conv = getattr(layer_obj, "conv_states", None)
-            if isinstance(conv, Mapping):
-                for ck in sorted(conv):
-                    if torch.is_tensor(conv[ck]):
-                        _hash_tensor(h, f"DL_C{i}_{ck}", conv[ck])
-            elif torch.is_tensor(conv):
-                _hash_tensor(h, f"DL_C{i}", conv)
+            _hash_obj_non_recurrent(h, f"L{i}", layer_obj, exclude=_RECURRENT_STATE_ATTRS)
 
-    # 3. Legacy HF key_cache / value_cache / conv_states
-    for attr_name, tag in (("key_cache", "KC"), ("value_cache", "VC"), ("conv_states", "CS")):
-        val = getattr(cache, attr_name, None)
-        if isinstance(val, list):
-            for i, item in enumerate(val):
-                if torch.is_tensor(item):
-                    _hash_tensor(h, f"{tag}{i}", item)
-        elif isinstance(val, Mapping):
-            for i in sorted(val):
-                if torch.is_tensor(val[i]):
-                    _hash_tensor(h, f"{tag}{i}", val[i])
-        elif torch.is_tensor(val):
-            _hash_tensor(h, tag, val)
-
-    # 4. Sequence-length / seen-tokens metadata
+    # 3. Sequence-length / seen-tokens metadata (via get_seq_length when exposed)
     seq_len: int | None = None
-    if hasattr(cache, "seq_len") and isinstance(cache.seq_len, int):
+    if hasattr(cache, "seq_len") and isinstance(cache.seq_len, int) and not isinstance(cache.seq_len, bool):
         seq_len = int(cache.seq_len)
     elif callable(getattr(cache, "get_seq_length", None)):
         try:
@@ -281,10 +309,16 @@ def cache_full_sha256(cache: Any) -> str:
 
 def _clone_value(obj: Any, memo: dict[int, Any]) -> Any:
     """Detach-and-clone recursive deep copy safe for both leaf and non-leaf PyTorch tensors."""
-    if obj is None or isinstance(obj, (bool, int, float, str, bytes)):
+    if (
+        obj is None
+        or isinstance(obj, (bool, int, float, str, bytes, torch.device, torch.dtype, torch.Size, type, torch.nn.Module))
+        or inspect.isroutine(obj)
+    ):
         return obj
     if torch.is_tensor(obj):
         return obj.detach().clone()
+    if isinstance(obj, np.ndarray):
+        return obj.copy()
     oid = id(obj)
     if oid in memo:
         return memo[oid]
@@ -308,38 +342,69 @@ def _clone_value(obj: Any, memo: dict[int, Any]) -> Any:
         res = {_clone_value(item, memo) for item in obj}
         memo[oid] = res
         return res
-    if isinstance(obj, type):
-        return obj
     # Generic object (e.g. HF DynamicCache, LinearAttentionLayer, DynamicLayer, HybridCache)
     cls = type(obj)
-    if hasattr(obj, "__dict__"):
-        inst = cls.__new__(cls)
+    slot_names = _iter_slot_names(obj)
+    if hasattr(obj, "__dict__") or slot_names:
+        try:
+            inst = cls.__new__(cls)
+        except TypeError:
+            return obj
         memo[oid] = inst
-        for k, v in obj.__dict__.items():
-            setattr(inst, k, _clone_value(v, memo))
+        if hasattr(obj, "__dict__"):
+            for k, v in obj.__dict__.items():
+                inst.__dict__[k] = _clone_value(v, memo)
+        for s in slot_names:
+            if hasattr(obj, s):
+                setattr(inst, s, _clone_value(getattr(obj, s), memo))
         return inst
     return obj
 
 
+def _snapshot_obj_state(obj: Any, memo: dict[int, Any], *, exclude: frozenset[str] = frozenset()) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    if hasattr(obj, "__dict__"):
+        out["dict"] = {k: _clone_value(v, memo) for k, v in obj.__dict__.items() if k not in exclude}
+    slot_names = _iter_slot_names(obj)
+    if slot_names:
+        out["slots"] = {s: _clone_value(getattr(obj, s), memo) for s in slot_names if s not in exclude and hasattr(obj, s)}
+    return out
+
+
+def _restore_obj_state(
+    obj: Any, state: Mapping[str, Any], memo: dict[int, Any], *, exclude: frozenset[str] = frozenset()
+) -> None:
+    if "dict" in state and hasattr(obj, "__dict__"):
+        saved_dict = state["dict"]
+        for k in list(obj.__dict__.keys()):
+            if k not in exclude and k not in saved_dict:
+                del obj.__dict__[k]
+        for k, v in saved_dict.items():
+            obj.__dict__[k] = _clone_value(v, memo)
+    if "slots" in state:
+        saved_slots = state["slots"]
+        for s in _iter_slot_names(obj):
+            if s in exclude:
+                continue
+            if s in saved_slots:
+                setattr(obj, s, _clone_value(saved_slots[s], memo))
+            elif hasattr(obj, s):
+                delattr(obj, s)
+
+
 def _snapshot_cache_kv_and_conv(cache: Any) -> dict[str, Any]:
-    """Deep-clone KV, conv, and seq_len containers from ``cache`` so in-place mutations can be reverted."""
+    """Deep-clone full cache and per-layer ``__dict__`` / ``__slots__`` state so in-place mutations revert cleanly."""
     snap: dict[str, Any] = {}
     memo: dict[int, Any] = {}
     if isinstance(cache, Mapping):
         return snap
-    for attr in ("kv_cache", "log_decays", "write_gates", "key_cache", "value_cache", "conv_states", "seq_len"):
-        if hasattr(cache, attr):
-            snap[attr] = _clone_value(getattr(cache, attr), memo)
     layers_attr = getattr(cache, "layers", None)
-    if isinstance(layers_attr, list):
-        layer_snaps: list[dict[str, Any]] = []
-        for layer_obj in layers_attr:
-            ls: dict[str, Any] = {}
-            for a in ("keys", "values", "conv_states", "is_initialized", "has_previous_state"):
-                if hasattr(layer_obj, a):
-                    ls[a] = _clone_value(getattr(layer_obj, a), memo)
-            layer_snaps.append(ls)
-        snap["_layers_kv"] = layer_snaps
+    has_layers_list = isinstance(layers_attr, list)
+    exclude = frozenset({"layers"}) if has_layers_list else frozenset()
+    snap["_cache_state"] = _snapshot_obj_state(cache, memo, exclude=exclude)
+    if has_layers_list:
+        snap["_layers_list"] = list(layers_attr)
+        snap["_layers_states"] = [_snapshot_obj_state(layer_obj, memo) for layer_obj in layers_attr]
     return snap
 
 
@@ -347,15 +412,19 @@ def _restore_cache_kv_and_conv(cache: Any, snap: dict[str, Any]) -> None:
     if not snap or isinstance(cache, Mapping):
         return
     memo: dict[int, Any] = {}
-    for attr in ("kv_cache", "log_decays", "write_gates", "key_cache", "value_cache", "conv_states", "seq_len"):
-        if attr in snap:
-            setattr(cache, attr, _clone_value(snap[attr], memo))
-    if "_layers_kv" in snap:
+    has_layers = "_layers_list" in snap
+    exclude = frozenset({"layers"}) if has_layers else frozenset()
+    if "_cache_state" in snap:
+        _restore_obj_state(cache, snap["_cache_state"], memo, exclude=exclude)
+    if has_layers:
+        orig_layers: list[Any] = snap["_layers_list"]
         layers_attr = getattr(cache, "layers", None)
-        if isinstance(layers_attr, list) and len(layers_attr) == len(snap["_layers_kv"]):
-            for layer_obj, ls in zip(layers_attr, snap["_layers_kv"]):
-                for a, v in ls.items():
-                    setattr(layer_obj, a, _clone_value(v, memo))
+        if isinstance(layers_attr, list):
+            layers_attr[:] = orig_layers
+        else:
+            cache.layers = list(orig_layers)
+        for layer_obj, l_state in zip(orig_layers, snap["_layers_states"]):
+            _restore_obj_state(layer_obj, l_state, memo)
 
 
 def clone_recurrent_cache(cache: Any) -> Any:
@@ -435,9 +504,9 @@ class RecurrentStateSplice:
         return self.clean_cache
 
     def __exit__(self, *exc: Any) -> None:
-        for L, orig in self._saved.items():
-            _set_state_tensor(self.clean_cache, L, orig)
         _restore_cache_kv_and_conv(self.clean_cache, self._saved_kv)
+        for L, orig in self._saved.items():
+            _set_state_tensor(self.clean_cache, L, orig.detach().clone())
         self.sha256_after = cache_state_sha256(self.clean_cache)
         self.kv_sha256_after = cache_kv_sha256(self.clean_cache)
         self.full_sha256_after = cache_full_sha256(self.clean_cache)
