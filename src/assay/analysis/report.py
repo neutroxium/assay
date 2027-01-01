@@ -1284,11 +1284,15 @@ def _render_moe_md(ctx: _RenderCtx, d: Mapping[str, Any], lines: list[str]) -> N
             "## Per-Layer Routing & Router Logit Lens",
             "",
             ctx.table(
-                ["Layer", "Experts", "Entropy", "Eff E", "Active", "Gini", "CV", "Lens top-1", "Lens cos", "Norm rho"],
+                [
+                    "Layer", "Experts", "Entropy", "Eff E", "Active", "Gini", "CV",
+                    "Margin mean", "Margin p10", "Lens top-1", "Lens cos", "Norm rho",
+                ],
                 [
                     [e.get("layer"), f"{e.get('num_experts')} (top-{e.get('top_k')})", e.get("mean_routing_entropy"),
                      e.get("mean_effective_experts"), e.get("active_experts"), e.get("load_balance_gini"),
-                     e.get("load_balance_cv"), e.get("token_lens_top1_agreement"), e.get("token_lens_logit_cosine"),
+                     e.get("load_balance_cv"), e.get("router_margin_mean"), e.get("router_margin_p10"),
+                     e.get("token_lens_top1_agreement"), e.get("token_lens_logit_cosine"),
                      e.get("resid_norm_router_norm_spearman")]
                     for e in les
                 ],

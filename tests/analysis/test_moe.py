@@ -379,3 +379,47 @@ def test_moe_routing_hooks_pre_rmsnorm_residual_norms():
     post_std = float(torch.linalg.vector_norm(cap[0]["router_in"][mask].double(), dim=-1).std().item())
     pre_std = float(torch.linalg.vector_norm(cap[0]["pre_norm"][mask].double(), dim=-1).std().item())
     assert post_std < 1e-5 and pre_std > 1e-2
+
+
+def test_moe_routing_top1_top2_margin_stats_and_report_rendering(capsys):
+    import numpy as np
+    import torch
+
+    h = tiny_moe_model(seed=0, n_layers=2, num_experts=8, top_k=2)
+    texts = ["The quick brown fox jumps over the lazy dog.", "Alpha beta gamma delta."]
+    rt = MO.audit_moe_routing(h, texts)
+
+    batch = h.model_inputs(texts)
+    mask = batch["attention_mask"].bool().cpu()
+    cap, _ = MO._capture_router_io(h, batch, [0, 1])
+
+    for le in rt.layer_entries:
+        assert math.isfinite(le.router_margin_mean) and le.router_margin_mean >= 0.0
+        assert math.isfinite(le.router_margin_std) and le.router_margin_std >= 0.0
+        assert math.isfinite(le.router_margin_p10) and le.router_margin_p10 >= 0.0
+        z_real = cap[le.layer]["router_logits"][mask].double()
+        top2 = torch.topk(z_real, k=2, dim=-1).values
+        diffs = (top2[:, 0] - top2[:, 1]).numpy()
+        assert le.router_margin_mean == pytest.approx(float(np.mean(diffs)), abs=1e-12)
+        assert le.router_margin_std == pytest.approx(float(np.std(diffs)), abs=1e-12)
+        assert le.router_margin_p10 == pytest.approx(float(np.percentile(diffs, 10.0)), abs=1e-12)
+
+    # Strict JSON, CLI human-readable output, and Markdown/HTML report rendering
+    payload = json.loads(json.dumps(rt.to_dict(), allow_nan=False))
+    assert {"router_margin_mean", "router_margin_std", "router_margin_p10"} <= set(payload["layer_entries"][0])
+
+    assert cli.main(["moe", "--mode", "routing", "--tiny"]) == 0
+    cli_text = capsys.readouterr().out
+    assert "margin=" in cli_text and "p10=" in cli_text
+
+    md = render_markdown_report(payload)
+    html_doc = render_html_report(payload)
+    assert "Margin mean" in md and "Margin p10" in md
+    assert "Margin mean" in html_doc and "Margin p10" in html_doc and "<script" not in html_doc.lower()
+
+    # Backward compat: legacy payload missing margin fields still renders cleanly
+    legacy = json.loads(json.dumps(payload))
+    for le_d in legacy["layer_entries"]:
+        for k in ("router_margin_mean", "router_margin_std", "router_margin_p10"):
+            le_d.pop(k, None)
+    assert "Margin mean" in render_markdown_report(legacy)

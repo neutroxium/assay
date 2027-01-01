@@ -308,6 +308,14 @@ def _score_layer_routing(
     logit_norms = torch.linalg.vector_norm(z_real, dim=-1).numpy()
     logit_margin = (z_real.max(dim=-1).values - z_real.mean(dim=-1)).numpy()
     ent_np = ent_tok.numpy()
+    if n_tok > 0 and n_exp >= 2:
+        top2_vals = torch.topk(z_real, k=2, dim=-1).values
+        top12_margins = (top2_vals[:, 0] - top2_vals[:, 1]).clamp_min(0.0).numpy()
+        margin_mean = float(np.mean(top12_margins))
+        margin_std = float(np.std(top12_margins))
+        margin_p10 = float(np.percentile(top12_margins, 10.0))
+    else:
+        margin_mean = margin_std = margin_p10 = 0.0
     return MoELayerRoutingEntry(
         layer=layer, num_experts=n_exp, top_k=top_k, n_tokens=n_tok,
         has_shared_expert=bool(
@@ -324,12 +332,15 @@ def _score_layer_routing(
         resid_norm_router_entropy_spearman=_safe_spearman(resid_norms, ent_np),
         pre_norm_resid_norm_mean=float(np.mean(resid_norms)) if resid_norms.size else 0.0,
         pre_norm_resid_norm_std=float(np.std(resid_norms)) if resid_norms.size else 0.0,
+        router_margin_mean=margin_mean,
+        router_margin_std=margin_std,
+        router_margin_p10=margin_p10,
     )
 
 
 @dataclass
 class MoELayerRoutingEntry:
-    """Routing entropy, load balance, router logit-lens, and pre-norm residual-norm diagnostics for one MoE layer."""
+    """Routing entropy, load balance, router logit-lens, confidence margin, and pre-norm residual diagnostics."""
 
     layer: int
     num_experts: int
@@ -352,6 +363,9 @@ class MoELayerRoutingEntry:
     resid_norm_router_entropy_spearman: float = 0.0
     pre_norm_resid_norm_mean: float = 0.0
     pre_norm_resid_norm_std: float = 0.0
+    router_margin_mean: float = 0.0
+    router_margin_std: float = 0.0
+    router_margin_p10: float = 0.0
 
 
 @dataclass

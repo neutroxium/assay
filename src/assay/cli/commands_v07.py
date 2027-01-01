@@ -215,8 +215,8 @@ def _cmd_moe(args: argparse.Namespace) -> int:
             lines.append(
                 f"  L{le.layer} ({le.num_experts}E top-{le.top_k}): H={le.mean_routing_entropy:.3f} "
                 f"(eff={le.mean_effective_experts:.2f}, active={le.active_experts}/{le.num_experts}, Gini={le.load_balance_gini:.3f}, "
-                f"CV={le.load_balance_cv:.3f})  lens top-1={le.token_lens_top1_agreement:.1%} "
-                f"norm_rho={le.resid_norm_router_norm_spearman:+.3f}"
+                f"CV={le.load_balance_cv:.3f}, margin={le.router_margin_mean:.3f}, p10={le.router_margin_p10:.3f})  "
+                f"lens top-1={le.token_lens_top1_agreement:.1%} norm_rho={le.resid_norm_router_norm_spearman:+.3f}"
             )
         lines += [f"warning: {w}" for w in r.warnings] + ["", r.caveat]
         _emit(args, r, "\n".join(lines))
