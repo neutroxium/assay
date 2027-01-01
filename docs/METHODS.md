@@ -520,18 +520,21 @@ rotation from genuine late computation.
 
 - **Supported caches & error boundary:** Recurrent-state inspection and splicing support Assay's `HybridRecurrentCache`,
   Hugging Face `transformers >= 5.2` `DynamicCache` instances containing `LinearAttentionLayer` or
-  `LinearAttentionAndFullAttentionLayer` entries (`Qwen3.5`, `Jamba`, `Falcon-H1`), legacy `HybridCache`
-  (`ssm_states`), and plain `dict[int, Tensor]` state mappings. Suffix scoring steps token-by-token on a deep clone so
-  hybrid implementations that read cached SSM states only on `seq_len == 1` decode steps (e.g. `Jamba`) consume the
-  spliced state faithfully. Standalone pure-SSM `Mamba`/`Mamba2` models are not currently wrapped by `wrap_model`, and
-  attention-only models or models lacking inspectable recurrent state tensors raise `UnsupportedArchitectureError`
-  (a `ValueError` subclass).
+  `LinearAttentionAndFullAttentionLayer` entries (`Qwen3.5`, `Jamba`, `Falcon-H1`, standalone `Mamba`, and `Mamba2`),
+  legacy `HybridCache`/`MambaCache` (`ssm_states`), and plain `dict[int, Tensor]` state mappings. Forward calls prefer
+  the `cache` keyword argument and `.cache` output attribute on `transformers >= 5.24` before falling back to
+  `past_key_values`/`cache_params`. Suffix scoring steps token-by-token on a deep clone (matching `[B, 1]` attention
+  masks on pure-SSM caches) so implementations that read cached SSM states only on `seq_len == 1` decode steps consume
+  the spliced state faithfully. Attention-only models or models lacking inspectable recurrent state tensors raise
+  `UnsupportedArchitectureError` (a `ValueError` subclass).
 - **Deep-cloning, full-cache hashing & reversible splicing (`clone_recurrent_cache`, `splice_recurrent_state`,
   `cache_state_sha256`, `cache_kv_sha256`, `cache_full_sha256`):** Because Hugging Face `DynamicCache` mutates KV,
-  conv, and recurrent tensors in place even under `use_cache=False`, suffix evaluation always runs on a deep-cloned
-  cache (never aliasing caller tensors). `RecurrentStateSplice` snapshots and SHA-256 hashes both recurrent states
-  (`cache_state_sha256`) and KV/conv/sequence-length state (`cache_kv_sha256`, combined in `cache_full_sha256`) before
-  and after splicing; `caches_restored=True` holds only when both recurrent and KV/conv digests match bit-for-bit.
+  conv, counter, and recurrent attributes in place even under `use_cache=False`, suffix evaluation always runs on a
+  deep-cloned cache (never aliasing caller tensors). `RecurrentStateSplice` snapshots and restores all `__dict__` and
+  `__slots__` entries on both the cache object and every entry in `cache.layers` (removing attributes added inside the
+  context), and SHA-256 hashes both recurrent states (`cache_state_sha256`) and KV/conv/metadata (`cache_kv_sha256`,
+  combined in `cache_full_sha256`) before and after splicing; `caches_restored=True` holds only when both digests match
+  bit-for-bit.
 - **Decay-isolated state writes (`isolate_state_delta`):** Computes `delta_S = S_after - exp(log_decay_sum) * S_before`
   in float32 alongside a float64 reference (`f64_parity_ok`, `max_abs_f64_diff`, `rel_f64_diff`). A 1-D per-head
   `log_decay_sum` tensor is broadcast strictly along `head_axis` (default `1` for `[B, H, D_k, D_v]`), never inferred
@@ -545,7 +548,8 @@ rotation from genuine late computation.
      **deterministic point-margin checks** against these fixed placebos (not p-values).
   2. **`n_controls` Frobenius-matched Haar-random Gaussian state draws** (calibrated via `empirical_p_upper` and
      3-test `holm_bonferroni` across gap recovery, KL, and flip rate, with `assess_holm_power` metadata and 95%
-     bootstrap CIs).
+     bootstrap CIs). If donor, placebo, and Haar splices all yield `0.0` KL, `warnings` records an explicit
+     `ZERO_STATE_EFFECT` diagnostic.
 - **Multi-lane residual auditing (`audit_residual_lanes`, `--mode lanes`):** Requires architectures with
   `hc_count >= 2` exposing hookable `lane_gate` modules (currently exercised via `tiny_hybrid_model()` or custom wrapped
   multi-lane models; single-lane models raise `UnsupportedArchitectureError`). Measures per-lane and target-subset
@@ -569,6 +573,8 @@ rotation from genuine late computation.
   claims. When injecting on the final pass (`inject_pass == loop_steps - 1`), no subsequent recurrent pass exists to
   propagate through, so degenerate same-visit `final_resid_l2` and `final_cosine_retention` are marked `None` (`N/A`)
   and excluded from the Holm-Bonferroni family (`m = 2`: `final_kl`, `final_logit_shift`; otherwise `m = 4`).
+  `pass_layer_l2_matrix` (`[loop_steps, n_layers]`) exposes the mean last-token residual L2 shift at every `(pass, layer)`
+  visit (`0.0` strictly before the injection visit).
 - **Norm-preserving Lorentz boost vs. Euclidean steering (`lorentz_boost_residual`, `compare_loop_steering_geometries`,
   `--mode geometry`):** `lorentz_boost_residual` applies an exact `SO+(1, d)` Lorentz/Möbius boost of rapidity
   `|eta| <= 15.0` along a validated unit direction `u` (`| ||u||_2 - 1 | <= 1e-3` unless `normalize=True`) using a
@@ -591,8 +597,9 @@ rotation from genuine late computation.
   when returned by `*TopKRouter` (including group-limited and bias-corrected routing in DeepSeek-V2/V3).
 - **Routing diagnostics & router logit lens (`audit_moe_routing`, `--mode routing`):** Computes per-layer token-level
   routing Shannon entropy, normalized entropy `H / ln(E)`, effective experts `mean(exp(H))`, marginal effective
-  experts, active expert count, load-balance Gini and CV, and exact router logit-lens agreement (projecting token
-  embeddings through each layer's pre-MLP norm and `W_router`). Residual-norm Spearman correlations
+  experts, active expert count, load-balance Gini and CV, router top-1 minus top-2 confidence margins
+  (`router_margin_mean`, `router_margin_std`, `router_margin_p10`), and exact router logit-lens agreement (projecting
+  token embeddings through each layer's pre-MLP norm and `W_router`). Residual-norm Spearman correlations
   (`resid_norm_router_norm_spearman`, `resid_norm_router_margin_spearman`, `resid_norm_router_entropy_spearman`) hook
   the **pre-RMSNorm** residual stream entering the MoE/MLP sub-block (input to `post_attention_layernorm`), never the
   constant-norm post-RMSNorm router input.

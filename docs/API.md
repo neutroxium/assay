@@ -34,7 +34,7 @@ Start here for standard workflows. Every causal entry point accepts `seed` and n
 | `assay.audit_residual_lanes(h, prompts=..., *, target_lanes=..., layers=..., include_readout=..., n_controls=..., ...)` | Audit multi-lane residual streams (`hc_count > 1`) for lane necessity and sufficiency against matched nulls. |
 | `assay.audit_loop_persistence(h, intervention, prompts=..., *, loop_steps=..., n_controls=..., ...)` | Measure single-visit causal persistence across recurrent passes with pre-visit hook-isolation check and Haar nulls. |
 | `assay.compare_loop_steering_geometries(h, direction, prompts=..., *, visit=..., doses=..., target_token_id=..., foil_token_id=..., ...)` | Compare exact per-token norm-matched Euclidean additive vs Lorentz-boost steering against Haar controls. |
-| `assay.audit_moe_routing(h, texts=..., *, layers=...)` | Compute per-layer MoE routing entropy, effective expert count, load-balance Gini/CV, pre-norm residual correlations, and exact router logit-lens metrics. |
+| `assay.audit_moe_routing(h, texts=..., *, layers=...)` | Compute per-layer MoE routing entropy, effective expert count, load-balance Gini/CV, router top-1/top-2 margins, pre-norm residual correlations, and exact router logit-lens metrics. |
 | `assay.audit_moe_experts(h, layer, experts, prompts=..., *, n_controls=..., compile_check=..., ...)` | Run null-calibrated causal MoE expert knockout vs exchangeable non-target random & frequency-matched expert subsets with optional `W_down` compile check. |
 | `assay.render_html_report(result, title=...)` | Render any saved `assay --json` output to standalone zero-script HTML5 with strict CSP. |
 
@@ -327,7 +327,7 @@ All symbols exported in `assay.__all__`, grouped by their defining module.
 | `UnsupportedArchitectureError` | class | `ValueError` subclass raised when a model lacks an inspectable recurrent-state cache or multi-lane `lane_gate` modules. |
 | `HYBRID_STATE_PRESET` | constant | Built-in counterfactual prefix/neutral/suffix suite for recurrent-state transfer auditing. |
 | `cache_state_sha256` | function | Deterministic SHA-256 digest over sorted `(layer, shape, dtype, raw bytes)` of recurrent/SSM states in a cache. |
-| `cache_kv_sha256` | function | Deterministic SHA-256 digest over KV cache tensors, conv states, and sequence-length metadata in a cache. |
+| `cache_kv_sha256` | function | Deterministic SHA-256 digest over KV cache tensors, conv states, and non-recurrent cache/layer metadata. |
 | `cache_full_sha256` | function | Combined deterministic SHA-256 digest over both recurrent/SSM states and KV/conv cache tensors. |
 | `clone_recurrent_cache` | function | Deep-clone a recurrent/hybrid cache (both recurrent/SSM states and KV/conv tensors) with zero aliasing. |
 | `RecurrentStateSplice` | class | Reversible context manager splicing per-layer FP32 recurrent states with SHA-256 restoration checks. |
@@ -350,7 +350,7 @@ All symbols exported in `assay.__all__`, grouped by their defining module.
 | `record_loop_visits` | function | Capture visit-indexed `(pass_idx, layer_idx, rem_vis)` hidden states across all recurrent passes. |
 | `LoopVisitIntervention` | class | Single-visit residual-stream intervention at `(pass_idx, layer_idx)` with direction and dose. |
 | `LoopPassPersistenceEntry` | class | Per-pass persistence metrics (`kl`, `logit_shift`, `resid_l2`, `norm_retention`, `cosine_retention`). |
-| `LoopPersistenceResult` | class | Null-calibrated causal intervention persistence across recurrent passes vs matched Haar-orthogonal nulls. |
+| `LoopPersistenceResult` | class | Null-calibrated causal intervention persistence across recurrent passes (with `pass_layer_l2_matrix`) vs matched Haar-orthogonal nulls. |
 | `audit_loop_persistence` | function | Audit causal persistence of a single-visit injection across passes with pre-visit causality barrier and nulls. |
 | `lorentz_boost_residual` | function | Exact norm-preserving `SO+(1, d)` Lorentz/Mobius boost of residual vectors along a unit direction. |
 | `GeometryDoseEntry` | class | Matched-L2-norm Pareto comparison of Euclidean additive vs Lorentz-boost steering at one dose. |
@@ -361,7 +361,7 @@ All symbols exported in `assay.__all__`, grouped by their defining module.
 
 | Symbol | Kind | Summary |
 |---|---|---|
-| `MoELayerRoutingEntry` | class | Per-layer MoE routing entropy, effective expert count, load-balance Gini/CV, and router logit-lens metrics. |
+| `MoELayerRoutingEntry` | class | Per-layer MoE routing entropy, effective expert count, load-balance Gini/CV, top-1/top-2 confidence margins, and router logit-lens metrics. |
 | `MoERoutingAuditResult` | class | Complete per-layer routed MoE diagnostic report across all MoE layers with zero leaked hooks. |
 | `audit_moe_routing` | function | Measure per-layer MoE routing entropy, load balance, and exact router logit-lens predictability. |
 | `MoECompileCheckResult` | class | Reversible compiled `W_down` zeroing parity and SHA-256 weight restoration check for expert knockout. |

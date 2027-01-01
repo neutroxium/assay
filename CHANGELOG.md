@@ -7,6 +7,27 @@ contain breaking changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- Snapshot and restore full cache and per-layer `__dict__`/`__slots__` state in `RecurrentStateSplice` (removing dynamically added attributes on exit) for `transformers >= 5.25` compatibility.
+- Prefer the `cache` forward kwarg and `.cache` output attribute over deprecated `past_key_values` on `transformers >= 5.24`.
+- Harden MoE knockout control verification in `verify_result_against_prereg` against missing, non-finite, mismatched, or truncated `control_random_kls` and `control_freq_kls`.
+
+### Added
+
+- Standalone `Mamba` and `Mamba2` support in the `hybrid` family (wrapping, token-by-token suffix parity, reversible state splicing, and `audit_state_transfer`).
+- `ZERO_STATE_EFFECT` warning in `audit_state_transfer` when donor, placebo, and Haar state splices all produce `0.0` KL.
+- Router top-1/top-2 confidence margin summary stats (`router_margin_mean`, `router_margin_std`, `router_margin_p10`) in `audit_moe_routing`, CLI output, and Markdown/HTML reports.
+- Pass-by-layer residual L2 shift matrix (`pass_layer_l2_matrix`) on `LoopPersistenceResult`.
+- Top-level flat JSON summary fields (`python`, `platform`, `torch`, `transformers`, `cuda_available`, `ram_gb`, `offline_env`, `cache_dir`, `version`, `families_count`, `ok`) on `assay doctor --json`.
+- Offline walkthrough `examples/08_hybrid_loop_moe_tour.py` covering hybrid, looped, and routed-MoE instruments.
+
+### Changed
+
+- Surfaced `--tiny` in `--help` for all model commands.
+- Upgraded GitHub Actions CI to Node 24-native `actions/checkout@v7.0.1` and `actions/setup-python@v7.1.0`.
+- Refreshed `notebooks/assay_v06_real_models_colab.ipynb` SHA-256 pins and synced documentation.
+
 ## [0.7.0] - 2026-12-30
 
 Adds auditing for hybrid recurrent/multi-lane models, looped transformers, and routed MoE models, plus Hub-subfolder SAE loading and Windows CI.

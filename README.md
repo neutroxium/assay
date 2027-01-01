@@ -9,7 +9,7 @@ Assay runs offline on CPU (or GPU when available), emits strict RFC 8259 JSON, a
 [![CI](https://img.shields.io/github/actions/workflow/status/neutroxium/assay/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/neutroxium/assay/actions/workflows/ci.yml)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776ab?style=flat-square)
 ![License Apache-2.0](https://img.shields.io/badge/license-Apache--2.0-2d6a4f?style=flat-square)
-![Offline Tests](https://img.shields.io/badge/offline%20tests-1058%20passing-2d6a4f?style=flat-square)
+![Offline Tests](https://img.shields.io/badge/offline%20tests-1069%20passing-2d6a4f?style=flat-square)
 
 ## Install
 
@@ -28,7 +28,7 @@ Optional setup scripts live at [scripts/setup.sh](scripts/setup.sh) and [scripts
 Run these offline commands with `--tiny` to verify the install with random weights and zero downloads:
 
 ```bash
-assay doctor                                            # or: python -m assay doctor
+assay doctor --json                                     # or: python -m assay doctor --json
 assay audit "L1 N5 +1.0 L2 N9 -0.5" --tiny
 assay patch --mode circuit --preset ioi --compile-check --tiny
 assay features --mode lrh --layer 1 --preset factual_vs_math --tiny
@@ -74,7 +74,7 @@ cir = assay.discover_and_verify_circuit(
 assert cir.compile_check.equal and cir.compile_check.restored
 ```
 
-Seven offline runnable scripts live in [examples/](examples/) and run in CI.
+Eight offline runnable scripts live in [examples/](examples/) and run in CI.
 
 ## Commands and nulls
 
@@ -108,7 +108,7 @@ Exit codes are `0` for success, `1` for a failed run or check, and `2` for inval
 | `assay compare A.json B.json` | Compare two saved JSON runs | Scalar `(rtol, atol)`, verdict, and setting diffs |
 | `assay report RUN.json` | Export Markdown or standalone HTML5 | Escaped Markdown, zero-script CSP HTML5 |
 | `assay serve` | Launch local loopback workbench | Stdlib HTTP server, 21 verbs, pure DOM/SVG charts |
-| `assay info \| doctor \| cache` | Inspect models, setup, and cache | Offline diagnostics, bounded disk cache control |
+| `assay info \| doctor \| cache` | Inspect models, setup, and cache | Offline diagnostics (`--json`), bounded disk cache control |
 
 ## Local workbench
 
@@ -168,7 +168,7 @@ It complements general hooking libraries like [TransformerLens](https://github.c
 - **Small built-in corpora:** Built-in passages split into 60 calibration and 60 evaluation slots. Pass your own prompts with `--text` or `--prompt` for real studies.
 - **Dense recipes vs. MoE:** Dense recipes (`assay audit`, `parse_recipe`) reject routed expert terms (`L0E2N3`), and dense MLP tools raise `ValueError` on MoE blocks. Use `assay moe` instead. Gemma2, Gemma3, OLMo2, and OLMo3 apply norms after the MLP, so doses are exact at MLP output and approximate in the residual stream.
 - **Scope (`hybrid`, `loop`, `moe`):**
-  - `assay hybrid --mode state-transfer` supports `tiny_hybrid_model()`, HF `DynamicCache` hybrids (`Qwen3.5`, `Jamba`, `Falcon-H1`), and legacy `HybridCache`, stepping suffixes token-by-token. Standalone `Mamba`/`Mamba2` models are not wrapped yet, and attention-only models raise `UnsupportedArchitectureError`.
+  - `assay hybrid --mode state-transfer` supports `tiny_hybrid_model()`, HF `DynamicCache` hybrids (`Qwen3.5`, `Jamba`, `Falcon-H1`), standalone SSMs (`Mamba`, `Mamba2`), and legacy `HybridCache`/`MambaCache`, stepping suffixes token-by-token. Attention-only models raise `UnsupportedArchitectureError`.
   - `assay hybrid --mode lanes` requires multi-lane models (`hc_count >= 2`) with `lane_gate` modules (`tiny_hybrid_model()` or custom wrappers). Single-lane models raise `UnsupportedArchitectureError`.
   - `assay loop` targets native recurrent-depth models (`total_ut_steps > 1`, such as Ouro or `tiny_looped_model()`) or wrapper-looped blocks. Single-pass models run with `loop_steps = 1`.
   - `assay moe` supports `nn.ModuleList` and `transformers >= 5.2` packed 3D `Experts` (Mixtral, Qwen2-MoE, Qwen3-MoE, OLMoE, DeepSeek-V2, DeepSeek-V3) with deduplicated exchangeable controls (`C != T`). See [docs/METHODS.md](docs/METHODS.md) for details.
@@ -186,7 +186,7 @@ python scripts/build_v06_colab_notebook.py --check
 pytest
 ```
 
-All 1,058 tests run offline on random-weight tiny models (`HF_HUB_OFFLINE=1`, `OMP_NUM_THREADS=1`).
+All 1,069 tests run offline on random-weight tiny models (`HF_HUB_OFFLINE=1`, `OMP_NUM_THREADS=1`).
 Docs: [docs/API.md](docs/API.md), [ARCHITECTURE.md](ARCHITECTURE.md), [docs/METHODS.md](docs/METHODS.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), [CHANGELOG.md](CHANGELOG.md).
 
 ## Citing and license
