@@ -524,3 +524,10 @@ def test_python_m_assay_entrypoint_runs_offline():
     assert pr.returncode == 0, pr.stderr
     data = json.loads(pr.stdout)
     assert data["kind"] == "doctor" and data["ok"] is True
+
+
+def test_tiny_flag_visible_in_model_command_help(capsys):
+    for cmd in ("audit", "moe", "hybrid", "loop"):
+        assert cli.main([cmd, "--help"]) == 0
+        out = " ".join(capsys.readouterr().out.split())
+        assert "--tiny" in out and "deterministic tiny random-weight model" in out, (cmd, out)

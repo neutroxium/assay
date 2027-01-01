@@ -62,7 +62,11 @@ def _add_model_flags(
     g.add_argument("--trust-remote-code", action="store_true", help="run the checkpoint's own Python code (off by default)")
     g.add_argument("--json", action="store_true", help="print the full result as strict JSON")
     g.add_argument("--out", metavar="PATH", help="also write the JSON result to PATH")
-    g.add_argument("--tiny", action="store_true", help=argparse.SUPPRESS)
+    g.add_argument(
+        "--tiny",
+        action="store_true",
+        help="Run offline on a deterministic tiny random-weight model (no downloads).",
+    )
 
 
 def _register_core_parsers(sub: Any) -> None:
