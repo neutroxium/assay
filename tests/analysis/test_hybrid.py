@@ -582,3 +582,40 @@ def test_cache_forward_kwarg_prefers_cache_without_deprecation_warnings():
             h_q3.model(input_ids=enc["input_ids"][:, :1], **{_cache_forward_kwarg(h_q3.model): cache_q3}, use_cache=True)
     dep_warns = [w for w in caught if "past_key_values" in str(w.message)]
     assert dep_warns == [], [str(w.message) for w in dep_warns]
+
+
+def test_audit_state_transfer_warns_zero_state_effect_on_cache_ignoring_model():
+    """Warn explicitly when donor, placebo, and Haar splices all yield 0.0 KL (cache ignored)."""
+    h_normal = tiny_hybrid_model(seed=0, n_layers=2, d_model=16, d_mlp=32, hc_count=2)
+    r_normal = audit_state_transfer(
+        h_normal,
+        donor_prefixes=["Alpha donor 1. ", "Beta donor 2. "],
+        clean_prefixes=["Alpha clean 9. ", "Beta clean 8. "],
+        suffixes=["Code:", "Code:"],
+        n_controls=2,
+        seed=0,
+    )
+    assert r_normal.donor_kl_from_clean > 0.0
+    assert not any("ZERO_STATE_EFFECT" in w for w in r_normal.warnings)
+
+    h_ign = tiny_hybrid_model(seed=0, n_layers=2, d_model=16, d_mlp=32, hc_count=2)
+    orig_forward = h_ign.model.forward
+
+    def _ignore_cache_forward(*args, **kwargs):
+        if kwargs.get("past_key_values") is not None:
+            kw2 = dict(kwargs)
+            kw2["past_key_values"] = None
+            return orig_forward(*args, **kw2)
+        return orig_forward(*args, **kwargs)
+
+    h_ign.model.forward = _ignore_cache_forward
+    r_ign = audit_state_transfer(
+        h_ign,
+        donor_prefixes=["Alpha donor 1. ", "Beta donor 2. "],
+        clean_prefixes=["Alpha clean 9. ", "Beta clean 8. "],
+        suffixes=["Code:", "Code:"],
+        n_controls=2,
+        seed=0,
+    )
+    assert r_ign.donor_kl_from_clean == 0.0
+    assert any("ZERO_STATE_EFFECT:" in w for w in r_ign.warnings)

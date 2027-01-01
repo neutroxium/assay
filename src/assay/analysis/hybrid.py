@@ -980,6 +980,15 @@ def audit_state_transfer(
         ["near-zero baseline donor-vs-clean logit gap; gap recovery ratio may be noisy"]
         if abs(mean_base_gap) <= 1e-6 else []
     )
+    if (
+        donor_kl_c == 0.0
+        and max(haar_kls, default=0.0) == 0.0
+        and max((e.kl_from_clean for e in placebos), default=0.0) == 0.0
+    ):
+        warnings.append(
+            "ZERO_STATE_EFFECT: donor, placebo, and Haar recurrent-state splices produced 0.0 KL; "
+            "verify the model consumes cached recurrent states during suffix scoring."
+        )
     min_placebo_margin = float(donor_gap_rec - max(e.logit_gap_recovery for e in placebos))
     w_ok, h_ok = full_weights_sha256(h) == w_before, count_hooks(h) == hooks_before
     return StateTransferAuditResult(
