@@ -503,11 +503,13 @@ def test_recurrent_state_splice_restores_extra_cache_and_layer_dict_attrs():
     c_clean = _prefill_cache(h_q35, "Alpha clean 1. ")
     c_donor = _prefill_cache(h_q35, "Beta donor 2. ")
 
-    # Seed realistic transformers >= 5.25 counters/tensors before entering the splice context
+    # Seed realistic transformers >= 5.25 / 5.27 counters and 0-D / empty tensors before entering the splice context
     c_clean._seen_tokens = 15
     c_clean.extra_cache_buf = torch.tensor([1.0, 2.0, 3.0])
+    c_clean.empty_cache_buf = torch.empty((0, 4), dtype=torch.float32)
     for idx, layer_obj in enumerate(c_clean.layers):
         layer_obj.cumulative_length = 15 + idx
+        layer_obj.cumulative_length_linear = torch.tensor(15 + idx, dtype=torch.long)
         layer_obj.extra_layer_buf = torch.full((2,), float(idx + 1))
 
     kv_before = cache_kv_sha256(c_clean)
@@ -523,6 +525,7 @@ def test_recurrent_state_splice_restores_extra_cache_and_layer_dict_attrs():
         sp.dynamic_cache_tensor = torch.ones(4)
         for layer_obj in sp.layers:
             layer_obj.cumulative_length += 7
+            layer_obj.cumulative_length_linear.add_(7)
             layer_obj.extra_layer_buf.mul_(3.0)
             layer_obj.dynamic_layer_counter = 42
             layer_obj.dynamic_layer_tensor = torch.arange(3, dtype=torch.float32)
@@ -539,6 +542,7 @@ def test_recurrent_state_splice_restores_extra_cache_and_layer_dict_attrs():
     assert not hasattr(c_clean, "dynamic_cache_tensor")
     for idx, layer_obj in enumerate(c_clean.layers):
         assert layer_obj.cumulative_length == 15 + idx
+        assert int(layer_obj.cumulative_length_linear.item()) == 15 + idx
         torch.testing.assert_close(layer_obj.extra_layer_buf, torch.full((2,), float(idx + 1)))
         assert not hasattr(layer_obj, "dynamic_layer_counter")
         assert not hasattr(layer_obj, "dynamic_layer_tensor")
@@ -684,6 +688,17 @@ def test_standalone_mamba_and_mamba2_hybrid_support(arch_name, cfg_factory):
     c_donor = _prefill_cache(h, "Beta clean 9. ")
     cached_lg, _ = _score_suffix_last(h, suffix, c_clean)
     assert float((cached_lg - full_lg).abs().max().item()) < 1e-4, arch_name
+
+    # Emulate transformers >= 5.27 LinearAttentionLayer.get_seq_length() returning a non-zero 0-D Long tensor:
+    # pure-SSM caches still must not prepend past_len ones to the single-token attention_mask.
+    orig_get_seq_len = getattr(c_clean, "get_seq_length", None)
+    try:
+        c_clean.get_seq_length = lambda layer_idx=0: torch.tensor(len(prefix), dtype=torch.long)
+        cached_lg_527, _ = _score_suffix_last(h, suffix, c_clean)
+        assert float((cached_lg_527 - full_lg).abs().max().item()) < 1e-4, arch_name
+    finally:
+        if orig_get_seq_len is not None:
+            del c_clean.get_seq_length
 
     # Reversible splice restores exact cache_full_sha256 even after in-context forward mutation
     sha_before = cache_full_sha256(c_clean)

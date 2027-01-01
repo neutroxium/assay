@@ -188,7 +188,8 @@ def _set_state_tensor(cache: Any, layer: int, tensor: torch.Tensor) -> None:
 
 def _hash_tensor(h: Any, tag: str, t: torch.Tensor) -> None:
     tc = t.detach().cpu().contiguous()
-    h.update(f"{tag}:{tuple(tc.shape)}:{tc.dtype}:".encode() + tc.view(torch.uint8).numpy().tobytes())
+    raw = b"" if tc.numel() == 0 else tc.reshape(-1).view(torch.uint8).numpy().tobytes()
+    h.update(f"{tag}:{tuple(tc.shape)}:{tc.dtype}:".encode() + raw)
 
 
 def cache_state_sha256(cache: Any) -> str:
@@ -688,6 +689,27 @@ def _cache_forward_kwarg(model: Any) -> str:
     return "past_key_values"
 
 
+def _cache_has_kv_attention(cache: Any) -> bool:
+    """Return True when ``cache`` holds at least one attention KV cache tensor (as opposed to pure SSM/recurrent states)."""
+    kv_attr = getattr(cache, "kv_cache", None)
+    if isinstance(kv_attr, Mapping) and len(kv_attr) > 0:
+        return True
+    if isinstance(kv_attr, (list, tuple)) and any(x is not None for x in kv_attr):
+        return True
+    key_cache = getattr(cache, "key_cache", None)
+    if isinstance(key_cache, Mapping) and any(torch.is_tensor(x) and x.numel() > 0 for x in key_cache.values()):
+        return True
+    if isinstance(key_cache, (list, tuple)) and any(torch.is_tensor(x) and x.numel() > 0 for x in key_cache):
+        return True
+    layers_attr = getattr(cache, "layers", None)
+    if isinstance(layers_attr, (list, tuple)):
+        for layer_obj in layers_attr:
+            keys = getattr(layer_obj, "keys", None)
+            if torch.is_tensor(keys) and keys.numel() > 0:
+                return True
+    return False
+
+
 def _score_suffix_last(h: ModelHandle, suffix: str, cache: Any) -> tuple[torch.Tensor, torch.Tensor]:
     """Score suffix next-token logits token-by-token on a deep clone of ``cache`` so caller caches stay untouched.
 
@@ -717,6 +739,7 @@ def _score_suffix_last(h: ModelHandle, suffix: str, cache: Any) -> tuple[torch.T
     elif isinstance(getattr(work_cache, "seq_len", None), int):
         past_len = int(work_cache.seq_len)
 
+    has_kv_attention = _cache_has_kv_attention(work_cache)
     cache_kw = _cache_forward_kwarg(h.model)
     mask_full = enc.get("attention_mask")
     out: Any = None
@@ -729,7 +752,7 @@ def _score_suffix_last(h: ModelHandle, suffix: str, cache: Any) -> tuple[torch.T
                 cache_kw: work_cache,
             }
             if mask_full is not None:
-                if past_len > 0:
+                if past_len > 0 and has_kv_attention:
                     step_mask = mask_full[:, : step + 1]
                     prefix_ones = torch.ones(
                         (step_mask.shape[0], past_len),
@@ -739,7 +762,8 @@ def _score_suffix_last(h: ModelHandle, suffix: str, cache: Any) -> tuple[torch.T
                     fwd_kw["attention_mask"] = torch.cat([prefix_ones, step_mask], dim=1)
                 else:
                     # Pure SSM/recurrent caches (e.g. Mamba / Mamba2) have no attention KV length;
-                    # keep attention_mask width aligned with the single-token step input [B, 1].
+                    # keep attention_mask width aligned with the single-token step input [B, 1],
+                    # even when transformers >= 5.27 reports non-zero linear cumulative_length.
                     fwd_kw["attention_mask"] = mask_full[:, step : step + 1]
             out = h.model(**fwd_kw)
             next_cache = _extract_output_cache(out)
