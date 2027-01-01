@@ -651,28 +651,40 @@ def isolate_state_delta(
     )
 
 
+def _extract_output_cache(out: Any) -> Any:
+    """Read returned cache preferring ``.cache`` (transformers >= 5.24) over deprecated ``past_key_values`` / ``cache_params``."""
+    cache = getattr(out, "cache", None)
+    if cache is None:
+        cache = getattr(out, "past_key_values", None)
+    if cache is None:
+        cache = getattr(out, "cache_params", None)
+    return cache
+
+
 def _prefill_cache(h: ModelHandle, text: str) -> Any:
     with torch.no_grad():
         out = h.model(**h.model_inputs([text]), use_cache=True)
-    cache = getattr(out, "past_key_values", None)
-    if cache is None:
-        cache = getattr(out, "cache_params", None)
+    cache = _extract_output_cache(out)
     if cache is None:
         raise UnsupportedArchitectureError(
-            f"model {h.name!r} did not return past_key_values/cache_params with use_cache=True"
+            f"model {h.name!r} did not return cache/past_key_values/cache_params with use_cache=True"
         )
     _get_state_mapping(cache)
     return cache
 
 
 def _cache_forward_kwarg(model: Any) -> str:
-    """Return ``'cache'`` for HF ``transformers >= 5.24`` signatures that replaced ``past_key_values``, else ``'past_key_values'``."""
+    """Prefer ``'cache'`` whenever ``model.forward`` accepts it (transformers >= 5.24), else ``'past_key_values'`` / ``'cache_params'``."""
     try:
         params = inspect.signature(model.forward).parameters
     except (TypeError, ValueError):
         return "past_key_values"
-    if "cache" in params and "past_key_values" not in params:
+    if "cache" in params:
         return "cache"
+    if "past_key_values" in params:
+        return "past_key_values"
+    if "cache_params" in params:
+        return "cache_params"
     return "past_key_values"
 
 
@@ -728,9 +740,7 @@ def _score_suffix_last(h: ModelHandle, suffix: str, cache: Any) -> tuple[torch.T
                 else:
                     fwd_kw["attention_mask"] = step_mask
             out = h.model(**fwd_kw)
-            next_cache = getattr(out, "past_key_values", None)
-            if next_cache is None:
-                next_cache = getattr(out, "cache_params", None)
+            next_cache = _extract_output_cache(out)
             if next_cache is not None:
                 work_cache = next_cache
     lg = out.logits[0, -1].detach().double().cpu()

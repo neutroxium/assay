@@ -288,6 +288,7 @@ def test_hybrid_hf_real_caches_and_unsupported_architecture_error():
 
     from assay.analysis.hybrid import (
         UnsupportedArchitectureError,
+        _cache_forward_kwarg,
         _get_state_mapping,
         _prefill_cache,
         _score_suffix_last,
@@ -315,7 +316,7 @@ def test_hybrid_hf_real_caches_and_unsupported_architecture_error():
         # Also run direct forward that mutates other recurrent layers in place on sp_q35
         with torch.no_grad():
             enc_s = h_q35.model_inputs(["x"])
-            h_q35.model(input_ids=enc_s["input_ids"], past_key_values=sp_q35, use_cache=True)
+            h_q35.model(input_ids=enc_s["input_ids"], **{_cache_forward_kwarg(h_q35.model): sp_q35}, use_cache=True)
     assert ctx_q35.restored is True and cache_full_sha256(c_q35) == sha_before
 
     r_q35 = audit_state_transfer(
@@ -541,3 +542,43 @@ def test_recurrent_state_splice_restores_extra_cache_and_layer_dict_attrs():
         torch.testing.assert_close(layer_obj.extra_layer_buf, torch.full((2,), float(idx + 1)))
         assert not hasattr(layer_obj, "dynamic_layer_counter")
         assert not hasattr(layer_obj, "dynamic_layer_tensor")
+
+
+def test_cache_forward_kwarg_prefers_cache_without_deprecation_warnings():
+    """Prefer cache= over deprecated past_key_values= on transformers >= 5.24."""
+    import warnings
+
+    from assay.analysis.hybrid import _cache_forward_kwarg, _prefill_cache, _score_suffix_last
+
+    class _BothArgs:
+        def forward(self, input_ids, cache=None, past_key_values=None, use_cache=False):
+            return None
+
+    class _LegacyPkv:
+        def forward(self, input_ids, past_key_values=None, use_cache=False):
+            return None
+
+    class _LegacyCacheParams:
+        def forward(self, input_ids, cache_params=None, use_cache=False):
+            return None
+
+    assert _cache_forward_kwarg(_BothArgs()) == "cache"
+    assert _cache_forward_kwarg(_LegacyPkv()) == "past_key_values"
+    assert _cache_forward_kwarg(_LegacyCacheParams()) == "cache_params"
+
+    h_q3 = tiny_model("qwen3", seed=0, n_layers=2, d_model=32, d_mlp=64)
+    h_q35 = tiny_model("qwen3_5", seed=0, n_layers=2, d_model=32, d_mlp=64)
+    assert _cache_forward_kwarg(h_q3.model) == "cache"
+    assert _cache_forward_kwarg(h_q35.model) == "cache"
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        c_q35 = _prefill_cache(h_q35, "Alpha prefix ")
+        _score_suffix_last(h_q35, "end", c_q35)
+        with torch.no_grad():
+            enc = h_q3.model_inputs(["Hello"])
+            out_q3 = h_q3.model(**enc, use_cache=True)
+            cache_q3 = getattr(out_q3, "cache", None) or getattr(out_q3, "past_key_values", None)
+            h_q3.model(input_ids=enc["input_ids"][:, :1], **{_cache_forward_kwarg(h_q3.model): cache_q3}, use_cache=True)
+    dep_warns = [w for w in caught if "past_key_values" in str(w.message)]
+    assert dep_warns == [], [str(w.message) for w in dep_warns]
