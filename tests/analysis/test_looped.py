@@ -304,3 +304,34 @@ def test_geometry_non_circularity_and_last_pass_persistence_holm():
     )
     if r_bf16.max_token_norm_mismatch > 1e-3:
         assert any("norm mismatch" in w for w in r_bf16.warnings)
+
+
+def test_loop_persistence_exposes_pass_layer_l2_matrix():
+    h = tiny_looped_model(seed=1, total_ut_steps=3, n_layers=2)
+    direction = h.adapter.w_down(1)[:, 0].detach().float().cpu()
+    prompts = ["Alpha beta gamma.", "Delta epsilon zeta.", "One two three."]
+    iv = LP.LoopVisitIntervention(pass_idx=1, layer_idx=1, direction=direction, dose=1.2)
+    res = LP.audit_loop_persistence(h, iv, prompts=prompts, n_controls=3, seed=0)
+
+    mat = res.pass_layer_l2_matrix
+    assert len(mat) == res.loop_steps == 3
+    assert all(len(row) == res.n_layers == 2 for row in mat)
+
+    # Strict pre-visit zeros matching causality_barrier_max_diff == 0.0
+    for p in range(res.loop_steps):
+        for L in range(res.n_layers):
+            if (p, L) < (res.inject_pass, res.inject_layer):
+                assert mat[p][L] == 0.0
+            else:
+                assert mat[p][L] > 0.0
+
+    # Exact match at injection visit and every pass_metrics entry
+    assert mat[res.inject_pass][res.inject_layer] == pytest.approx(res.inject_norm, rel=1e-5)
+    for pm in res.pass_metrics:
+        assert mat[pm.pass_idx][pm.layer_idx] == pytest.approx(pm.resid_l2, abs=1e-12)
+
+    # Verify against independent visit capture
+    clean_trace = LP.record_loop_visits(h, prompts)
+    assert len(clean_trace.visits) == res.loop_steps * res.n_layers
+    parsed = json.loads(json.dumps(res.to_dict(), allow_nan=False))
+    assert parsed["pass_layer_l2_matrix"] == mat

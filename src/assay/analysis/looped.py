@@ -401,6 +401,7 @@ class LoopPersistenceResult:
     restored: bool
     causality_barrier_max_diff: float = 0.0
     has_subsequent_pass: bool = True
+    pass_layer_l2_matrix: list[list[float]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     caveat: str = ""
 
@@ -425,8 +426,8 @@ def _score_persistence_run(
     h: ModelHandle, batch: dict[str, torch.Tensor], steps: int, p0: int, L0: int,
     clean_cap: Mapping[tuple[int, int], torch.Tensor], clean_pass_lg: Mapping[int, torch.Tensor],
     clean_pass_lp: Mapping[int, torch.Tensor], b_idx: torch.Tensor, last_idx: torch.Tensor,
-    u_unit: torch.Tensor, scale_mag: float,
-) -> tuple[list[LoopPassPersistenceEntry], dict[str, np.ndarray], float]:
+    u_unit: torch.Tensor, scale_mag: float, *, compute_matrix: bool = False,
+) -> tuple[list[LoopPassPersistenceEntry], dict[str, np.ndarray], float, list[list[float]]]:
     active_mask = batch["attention_mask"].bool()
 
     def _add_fn(hs: torch.Tensor) -> torch.Tensor:
@@ -437,11 +438,18 @@ def _score_persistence_run(
     cap, logits = _run_with_visit_capture(h, batch, steps, inject_visit=(p0, L0), inject_fn=_add_fn)
     total_visits = steps * h.n_layers
     pre_max = 0.0
+    l2_matrix: list[list[float]] = []
     for p in range(steps):
+        row_l2: list[float] = []
         for L in range(h.n_layers):
             if (p, L) < (p0, L0):
                 d_pre = (cap[(p, L)] - clean_cap[(p, L)]).double()
                 pre_max = max(pre_max, float(torch.linalg.vector_norm(d_pre, dim=-1).max().item()))
+            if compute_matrix:
+                d_pl = (cap[(p, L)][b_idx, last_idx] - clean_cap[(p, L)][b_idx, last_idx]).double()
+                row_l2.append(float(torch.linalg.vector_norm(d_pl, dim=-1).mean().item()))
+        if compute_matrix:
+            l2_matrix.append(row_l2)
 
     d0 = (cap[(p0, L0)][b_idx, last_idx] - clean_cap[(p0, L0)][b_idx, last_idx]).double()
     d0_norms = torch.linalg.vector_norm(d0, dim=-1)
@@ -465,7 +473,7 @@ def _score_persistence_run(
         ))
         if p == steps - 1:
             final_vecs = {"kl": kl_vec, "shift": sh_vec, "l2": l2_vec, "cos": cos_vec}
-    return entries, final_vecs, pre_max
+    return entries, final_vecs, pre_max, l2_matrix
 
 
 def audit_loop_persistence(
@@ -491,12 +499,13 @@ def audit_loop_persistence(
     for p in range(p0, steps):
         clean_pass_lg[p], clean_pass_lp[p] = _pass_readout_logits(h, clean_cap, clean_logits, p, steps, b_idx, last_idx)
 
-    entries, fvecs, pre_max = _score_persistence_run(
-        h, batch, steps, p0, L0, clean_cap, clean_pass_lg, clean_pass_lp, b_idx, last_idx, u_unit, scale_mag
+    entries, fvecs, pre_max, l2_matrix = _score_persistence_run(
+        h, batch, steps, p0, L0, clean_cap, clean_pass_lg, clean_pass_lp, b_idx, last_idx, u_unit, scale_mag,
+        compute_matrix=True,
     )
     ctrl = {"kl": [], "shift": [], "l2": [], "cos": []}
     for u_c in _haar_orthogonal_directions(u_unit, n_controls, seed):
-        _, c_vecs, c_pre = _score_persistence_run(
+        _, c_vecs, c_pre, _ = _score_persistence_run(
             h, batch, steps, p0, L0, clean_cap, clean_pass_lg, clean_pass_lp, b_idx, last_idx, u_c, scale_mag
         )
         pre_max = max(pre_max, c_pre)
@@ -554,6 +563,7 @@ def audit_loop_persistence(
         n_prompts=len(prompt_list), n_controls=n_controls, alpha=float(alpha), seed=seed,
         causality_barrier_ok=bool(pre_max == 0.0), max_pre_visit_l2=pre_max,
         causality_barrier_max_diff=pre_max, has_subsequent_pass=has_subsequent,
+        pass_layer_l2_matrix=l2_matrix,
         pass_metrics=entries,
         final_kl=f_kl, final_kl_ci_95=bootstrap_ci(fvecs["kl"], seed=seed),
         final_logit_shift=f_sh, final_logit_shift_ci_95=bootstrap_ci(fvecs["shift"], seed=seed),
