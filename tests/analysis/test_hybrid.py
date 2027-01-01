@@ -619,3 +619,94 @@ def test_audit_state_transfer_warns_zero_state_effect_on_cache_ignoring_model():
     )
     assert r_ign.donor_kl_from_clean == 0.0
     assert any("ZERO_STATE_EFFECT:" in w for w in r_ign.warnings)
+
+
+@pytest.mark.parametrize(
+    "arch_name,cfg_factory",
+    [
+        (
+            "mamba",
+            lambda tf: tf.MambaConfig(
+                vocab_size=260, hidden_size=32, state_size=8, num_hidden_layers=2,
+                conv_kernel=4, expand=2, eos_token_id=2, bos_token_id=1, pad_token_id=0,
+            ),
+        ),
+        (
+            "mamba2",
+            lambda tf: tf.Mamba2Config(
+                vocab_size=260, hidden_size=32, state_size=8, num_hidden_layers=2,
+                num_heads=4, head_dim=16, n_groups=1, conv_kernel=4, expand=2,
+                eos_token_id=2, bos_token_id=1, pad_token_id=0,
+            ),
+        ),
+    ],
+)
+def test_standalone_mamba_and_mamba2_hybrid_support(arch_name, cfg_factory):
+    """Standalone HF Mamba and Mamba2 wrap cleanly into hybrid family with full-forward parity and state transfer."""
+    import transformers as tf
+
+    from assay.analysis.audit import audit_recipe
+    from assay.analysis.hybrid import (
+        UnsupportedArchitectureError,
+        _cache_forward_kwarg,
+        _get_state_mapping,
+        _prefill_cache,
+        _score_suffix_last,
+        cache_full_sha256,
+    )
+    from assay.core.model import wrap_model
+    from assay.core.testing import ByteTokenizer
+
+    torch.manual_seed(0)
+    model = tf.AutoModelForCausalLM.from_config(cfg_factory(tf)).eval()
+    # Scale tiny random HF weights so SSM state diffs stay well above float32 rounding noise
+    with torch.no_grad():
+        for p in model.parameters():
+            if p.dim() >= 2:
+                p.mul_(5.0)
+
+    h = wrap_model(model, ByteTokenizer(), name=f"hf-{arch_name}", dtype="float32")
+    assert h.family == "hybrid" and h.n_layers == 2 and h.d_model == 32
+    summary = h.summary()
+    assert summary["family"] == "hybrid" and summary["n_layers"] == 2 and summary["d_model"] == 32
+    assert summary["n_heads"] is None
+
+    # Dense MLP recipes and multi-lane audits fail cleanly with ValueError / UnsupportedArchitectureError
+    with pytest.raises(ValueError, match="dense MLP"):
+        audit_recipe(h, "L0 N0 +1.0")
+    with pytest.raises(UnsupportedArchitectureError):
+        audit_residual_lanes(h, n_controls=1)
+
+    prefix, suffix = "Alpha donor 1. ", "Code:"
+    with torch.no_grad():
+        full_lg = h.model(**h.model_inputs([prefix + suffix]), use_cache=False).logits[0, -1].double().cpu()
+    c_clean = _prefill_cache(h, prefix)
+    c_donor = _prefill_cache(h, "Beta clean 9. ")
+    cached_lg, _ = _score_suffix_last(h, suffix, c_clean)
+    assert float((cached_lg - full_lg).abs().max().item()) < 1e-4, arch_name
+
+    # Reversible splice restores exact cache_full_sha256 even after in-context forward mutation
+    sha_before = cache_full_sha256(c_clean)
+    ctx = splice_recurrent_state(c_clean, c_donor, layers=[0])
+    with ctx as sp:
+        pert_lg, _ = _score_suffix_last(h, suffix, sp)
+        assert float((pert_lg - cached_lg).abs().max().item()) > 1e-5
+        with torch.no_grad():
+            enc_s = h.model_inputs(["x"])
+            h.model(input_ids=enc_s["input_ids"], **{_cache_forward_kwarg(h.model): sp}, use_cache=True)
+    assert ctx.restored is True and cache_full_sha256(c_clean) == sha_before
+
+    # Full state-transfer audit runs cleanly with non-zero donor KL and zero ZERO_STATE_EFFECT warning
+    res = audit_state_transfer(
+        h,
+        donor_prefixes=["Alpha donor 1. ", "Beta donor 2. "],
+        clean_prefixes=["Alpha clean 9. ", "Beta clean 8. "],
+        suffixes=["Code:", "Code:"],
+        n_controls=2,
+        seed=0,
+    )
+    assert res.layers == sorted(_get_state_mapping(c_clean)) == [0, 1]
+    assert res.caches_restored is True and res.weights_restored is True and res.restored is True
+    assert res.donor_kl_from_clean > 1e-6
+    assert not any("ZERO_STATE_EFFECT" in w for w in res.warnings)
+    json.dumps(res.to_dict(), allow_nan=False)

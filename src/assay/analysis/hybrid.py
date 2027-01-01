@@ -1,10 +1,10 @@
 """Hybrid recurrent-state and multi-lane residual-stream causal auditing.
 
 Supports hybrid models combining linear-recurrent / SSM state layers ``S_l`` (per-head log-decay ``g_t`` + write gate
-``beta_t``) and attention layers, across Assay's :class:`HybridRecurrentCache`, Hugging Face ``transformers >= 5.2``
-``DynamicCache`` (with ``LinearAttentionLayer`` / ``LinearAttentionAndFullAttentionLayer`` as used by Qwen3.5, Jamba,
-and Falcon-H1), legacy HF ``HybridCache`` / ``HybridMambaAttentionDynamicCache``
-layouts, and plain ``dict[int, Tensor]`` state mappings, plus multi-lane residual models (``hc_count > 1`` exposing
+``beta_t``) and attention layers, plus standalone SSM models, across Assay's :class:`HybridRecurrentCache`, Hugging Face
+``transformers >= 5.2`` ``DynamicCache`` (with ``LinearAttentionLayer`` / ``LinearAttentionAndFullAttentionLayer`` as
+used by Qwen3.5, Jamba, Falcon-H1, Mamba, and Mamba2), legacy HF ``HybridCache`` / ``HybridMambaAttentionDynamicCache``
+/ ``MambaCache`` layouts, and plain ``dict[int, Tensor]`` state mappings, plus multi-lane residual models (``hc_count > 1`` exposing
 ``lane_gate`` modules):
   1. :func:`clone_recurrent_cache` / :func:`splice_recurrent_state` (reversible splicing with full recurrent + KV +
      conv SHA-256 restoration checks; never mutates caller caches in place).
@@ -729,8 +729,8 @@ def _score_suffix_last(h: ModelHandle, suffix: str, cache: Any) -> tuple[torch.T
                 cache_kw: work_cache,
             }
             if mask_full is not None:
-                step_mask = mask_full[:, : step + 1]
                 if past_len > 0:
+                    step_mask = mask_full[:, : step + 1]
                     prefix_ones = torch.ones(
                         (step_mask.shape[0], past_len),
                         dtype=step_mask.dtype,
@@ -738,7 +738,9 @@ def _score_suffix_last(h: ModelHandle, suffix: str, cache: Any) -> tuple[torch.T
                     )
                     fwd_kw["attention_mask"] = torch.cat([prefix_ones, step_mask], dim=1)
                 else:
-                    fwd_kw["attention_mask"] = step_mask
+                    # Pure SSM/recurrent caches (e.g. Mamba / Mamba2) have no attention KV length;
+                    # keep attention_mask width aligned with the single-token step input [B, 1].
+                    fwd_kw["attention_mask"] = mask_full[:, step : step + 1]
             out = h.model(**fwd_kw)
             next_cache = _extract_output_cache(out)
             if next_cache is not None:

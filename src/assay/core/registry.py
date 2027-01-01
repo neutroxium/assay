@@ -134,9 +134,32 @@ register_family(
 register_family(
     FamilySpec(
         name="hybrid",
-        model_types=("hybrid", "jamba", "falcon_h1"),
-        class_prefixes=("HybridFor", "JambaFor", "FalconH1For"),
-        **_LLAMA_LIKE,
+        model_types=("hybrid", "jamba", "falcon_h1", "mamba", "mamba2"),
+        class_prefixes=("HybridFor", "JambaFor", "FalconH1For", "MambaFor", "Mamba2For"),
+        layers_paths=(
+            "model.layers",
+            "backbone.layers",
+            "model.language_model.layers",
+            "language_model.model.layers",
+        ),
+        mlp_attr="mlp",
+        down_attr="down_proj",
+        up_attr="up_proj",
+        gate_attr="gate_proj",
+        act_attr="act_fn",
+        norm_paths=(
+            "model.norm",
+            "backbone.norm_f",
+            "model.language_model.norm",
+            "language_model.model.norm",
+        ),
+        embed_paths=(
+            "model.embed_tokens",
+            "backbone.embeddings",
+            "model.language_model.embed_tokens",
+            "language_model.model.embed_tokens",
+        ),
+        lm_head_paths=("lm_head", "language_model.lm_head"),
     )
 )
 register_family(
@@ -249,6 +272,10 @@ FAMILY_ALIASES = {
     "olmo3": "olmo",
     "gemma3_text": "gemma3",
     "qwen3_5_text": "qwen3_5",
+    "mamba": "hybrid",
+    "mamba2": "hybrid",
+    "jamba": "hybrid",
+    "falcon_h1": "hybrid",
 }
 
 
@@ -401,7 +428,13 @@ class Adapter:
         return isinstance(down, nn.Module) and hasattr(down, "weight") and down.weight.ndim == 2
 
     def _require_dense_mlp(self, i: int, attr: str) -> nn.Module:
-        m = self.mlp(i)
+        try:
+            m = self.mlp(i)
+        except AttributeError as exc:
+            raise ValueError(
+                f"layer {i} of family {self.family!r} has no dense MLP module {self.spec.mlp_attr!r} "
+                "(e.g. standalone SSM / Mamba block); dense MLP projections are not supported"
+            ) from exc
         proj = getattr(m, attr, None)
         if isinstance(proj, nn.Module) and hasattr(proj, "weight") and proj.weight.ndim == 2:
             return proj
@@ -560,7 +593,13 @@ class Adapter:
 
     @property
     def d_mlp(self) -> int:
-        m = self.mlp(0)
+        try:
+            m = self.mlp(0)
+        except AttributeError:
+            inter = getattr(self.text_config, "intermediate_size", None)
+            if not isinstance(inter, bool) and isinstance(inter, int) and inter > 0:
+                return int(inter)
+            return 0
         down = getattr(m, self.spec.down_attr, None)
         if isinstance(down, nn.Module) and hasattr(down, "weight") and down.weight.ndim == 2:
             return int(self.w_down(0).shape[1])
@@ -593,10 +632,14 @@ class Adapter:
 
     @property
     def d_model(self) -> int:
-        m = self.mlp(0)
-        down = getattr(m, self.spec.down_attr, None)
-        if isinstance(down, nn.Module) and hasattr(down, "weight") and down.weight.ndim == 2:
-            return int(self.w_down(0).shape[0])
+        try:
+            m = self.mlp(0)
+        except AttributeError:
+            m = None
+        if m is not None:
+            down = getattr(m, self.spec.down_attr, None)
+            if isinstance(down, nn.Module) and hasattr(down, "weight") and down.weight.ndim == 2:
+                return int(self.w_down(0).shape[0])
         emb = self.embed()
         if hasattr(emb, "weight"):
             return int(emb.weight.shape[1])
